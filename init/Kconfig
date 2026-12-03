@@ -294,6 +294,13 @@ config LOCALVERSION_AUTO
 
 	  which is done within the script "scripts/setlocalversion".)
 
+config ROTHKO_KERNEL_RELEASE
+	string "Rothko kernel release for Android userspace"
+	depends on MTK_ROTHKO_SOCINFO
+	help
+	  Set the release reported to userspace and used in module metadata.
+	  Leave empty to derive it from the source version and local suffix.
+
 config BUILD_SALT
 	string "Build ID Salt"
 	default ""

@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 MiTEE FF-A transport ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2021, 2023 Linaro Limited
  */
 
@@ -389,32 +398,36 @@ static int optee_ffa_shm_register(struct tee_context *ctx, struct tee_shm *shm,
 
 static int optee_ffa_shm_unregister(struct tee_context *ctx, struct tee_shm *shm)
 {
- struct optee *optee = tee_get_drvdata(ctx->teedev);
- struct optee_shm_arg_entry *entry;
- struct optee_msg_arg *arg;
- struct tee_shm *arg_shm;
- u64 handle = shm->sec_world_id;
- u_int offs;
- int rc;
+	struct optee *optee = tee_get_drvdata(ctx->teedev);
+	const struct ffa_mem_ops *mem_ops = optee->ffa.ffa_dev->ops->mem_ops;
+	struct optee_shm_arg_entry *entry;
+	struct optee_msg_arg *arg;
+	struct tee_shm *arg_shm;
+	u64 handle = shm->sec_world_id;
+	u_int offs;
+	int rc;
 
- arg = optee_get_msg_arg(ctx, 1, &entry, &arg_shm, &offs);
- if (IS_ERR(arg))
-  return PTR_ERR(arg);
- arg->cmd = OPTEE_MSG_CMD_UNREGISTER_SHM;
- arg->params[0].attr = OPTEE_MSG_ATTR_TYPE_FMEM_INPUT;
- arg->params[0].u.fmem.global_id = handle;
- rc = optee_ffa_do_call_with_arg(ctx, arg_shm, offs, false);
- if (!rc && arg->ret != TEEC_SUCCESS)
-  rc = -EIO;
- optee_free_msg_arg(ctx, entry, offs);
- if (rc)
-  return rc;
- rc = optee->ffa.ffa_dev->ops->mem_ops->memory_reclaim(handle, 0);
- if (rc)
-  return rc;
- optee_shm_rem_ffa_handle(optee, handle);
- shm->sec_world_id = 0;
- return 0;
+	/* The TEE core releases the object even when unregister fails. */
+	optee_shm_rem_ffa_handle(optee, handle);
+	shm->sec_world_id = 0;
+
+	arg = optee_get_msg_arg(ctx, 1, &entry, &arg_shm, &offs);
+	if (IS_ERR(arg))
+		return PTR_ERR(arg);
+
+	arg->cmd = OPTEE_MSG_CMD_UNREGISTER_SHM;
+	arg->params[0].attr = OPTEE_MSG_ATTR_TYPE_FMEM_INPUT;
+	arg->params[0].u.fmem.global_id = handle;
+	rc = optee_ffa_do_call_with_arg(ctx, arg_shm, offs, false);
+	if (rc)
+		pr_err_ratelimited("unregister shared memory transport failed: %d\n",
+				   rc);
+
+	/* MiTEE reports ownership release through FF-A MEM_RECLAIM. */
+	rc = mem_ops->memory_reclaim(handle, 0);
+	optee_free_msg_arg(ctx, entry, offs);
+
+	return rc;
 }
 
 static int optee_ffa_shm_unregister_supp(struct tee_context *ctx,

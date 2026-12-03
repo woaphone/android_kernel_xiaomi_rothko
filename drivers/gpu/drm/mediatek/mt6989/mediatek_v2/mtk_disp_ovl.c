@@ -2645,6 +2645,16 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 		dim_color = 0xff000000;
 	}
 
+	/* A failed MML submission must not leave a raw YUV layer on OVL. */
+	if (priv->data->mmsys_id == MMSYS_MT6989 && crtc_idx == 0 &&
+	    !pending->pq_loop_type && mtk_drm_format_is_semiplanar(fmt)) {
+		lye_idx = state->comp_state.comp_id ? state->comp_state.lye_id : idx;
+		ext_lye_idx = state->comp_state.comp_id ? state->comp_state.ext_lye_id : 0;
+		pending->enable = false;
+		mtk_ovl_layer_off(comp, lye_idx, ext_lye_idx, handle);
+		return;
+	}
+
 	/* handle buffer de-compression */
 	if (ovl->data->compr_info && ovl->data->compr_info->l_config) {
 		if (ovl->data->compr_info->l_config(comp,

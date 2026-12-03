@@ -1838,18 +1838,6 @@ init_conntrack(const struct nf_hook_state *state, struct nf_conn *tmpl,
 	if (!exp && tmpl)
 		__nf_ct_try_assign_helper(ct, tmpl, GFP_ATOMIC);
 
-#if IS_ENABLED(CONFIG_ROTHKO_MINET)
-	/* Reserve storage before handing out the first reference. The minet
-	 * hook only writes the UID, including on already confirmed entries.
-	 */
-	if (READ_ONCE(nf_ct_minet_active) && net_eq(net, &init_net) &&
-	    state->hook == NF_INET_LOCAL_OUT && !exp &&
-	    (state->pf == NFPROTO_IPV4 || state->pf == NFPROTO_IPV6) &&
-	    (tuple->dst.protonum == IPPROTO_TCP ||
-	     tuple->dst.protonum == IPPROTO_UDP))
-		nf_ct_ext_add(ct, NF_CT_EXT_MINET, GFP_ATOMIC);
-#endif
-
 	/* Other CPU might have obtained a pointer to this object before it was
 	 * released.  Because refcount is 0, refcount_inc_not_zero() will fail.
 	 *

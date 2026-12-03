@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 GPUFreq v2 core ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (C) 2021 MediaTek Inc.
  */
 
@@ -1990,4 +1999,5 @@ module_exit(gpufreq_wrapper_exit);
 
 MODULE_DEVICE_TABLE(of, g_gpufreq_wrapper_of_match);
 MODULE_DESCRIPTION("MediaTek GPU-DVFS wrapper driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

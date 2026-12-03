@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 MTU3 3-state dual-role / OTG controller adapted by woaphone.
+ */
+/*
  * mtu3_dr.c - dual role switch and host glue layer
  *
  * Copyright (C) 2016 MediaTek Inc.
@@ -11,6 +15,7 @@
 #include "mtu3.h"
 #include "mtu3_dr.h"
 #include "mtu3_debug.h"
+#include <linux/rothko_hwid.h>
 
 #define USB2_PORT 2
 #define USB3_PORT 3
@@ -80,8 +85,12 @@ static void switch_port_to_host(struct ssusb_mtk *ssusb)
 
 	ssusb_check_clocks(ssusb, check_clk);
 
-	/* after all clocks are stable */
-	toggle_opstate(ssusb);
+	/*
+	 * On MT6989 (or whenever device IP is powered down after mtu3_stop()),
+	 * touching mac_base in toggle_opstate() causes an AXI hang.
+	 */
+	if (!ssusb->mt6989 && ssusb->u3d && ssusb->u3d->is_active)
+		toggle_opstate(ssusb);
 }
 
 static void switch_port_to_device(struct ssusb_mtk *ssusb)
@@ -104,25 +113,24 @@ int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
 {
 	struct ssusb_mtk *ssusb = otg_sx_to_ssusb(otg_sx);
 	struct regulator *vbus = otg_sx->vbus;
-	int ret;
+	bool enable = !!is_on;
+	int ret = 0;
 
-	/* vbus is optional */
 	if (!vbus)
 		return 0;
 
-	dev_dbg(ssusb->dev, "%s: turn %s\n", __func__, str_on_off(is_on));
-
-	if (is_on) {
-		ret = regulator_enable(vbus);
-		if (ret) {
-			dev_err(ssusb->dev, "vbus regulator enable failed\n");
-			return ret;
-		}
-	} else {
-		regulator_disable(vbus);
+	mutex_lock(&otg_sx->vbus_lock);
+	if (enable != otg_sx->vbus_enabled) {
+		ret = enable ? regulator_enable(vbus) : regulator_disable(vbus);
+		if (ret)
+			dev_err(ssusb->dev, "failed to turn VBUS %s: %d\n",
+				str_on_off(enable), ret);
+		else
+			otg_sx->vbus_enabled = enable;
 	}
+	mutex_unlock(&otg_sx->vbus_lock);
 
-	return 0;
+	return ret;
 }
 
 static void ssusb_mode_sw_work(struct work_struct *work)
@@ -132,47 +140,63 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	struct ssusb_mtk *ssusb = otg_sx_to_ssusb(otg_sx);
 	struct mtu3 *mtu = ssusb->u3d;
 	enum usb_role desired_role = otg_sx->desired_role;
-	enum usb_role current_role;
+	enum usb_role current_role = otg_sx->current_role;
+	unsigned long flags;
 	int ret;
-
-	current_role = ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
-
-	if (desired_role == USB_ROLE_NONE) {
-		/* the default mode is host as probe does */
-		desired_role = USB_ROLE_HOST;
-		if (otg_sx->default_role == USB_ROLE_DEVICE)
-			desired_role = USB_ROLE_DEVICE;
-	}
 
 	if (current_role == desired_role)
 		return;
 
-	dev_dbg(ssusb->dev, "set role : %s\n", usb_role_string(desired_role));
+	dev_info(ssusb->dev, "set role: %s -> %s\n",
+		 usb_role_string(current_role), usb_role_string(desired_role));
 	mtu3_dbg_trace(ssusb->dev, "set role : %s", usb_role_string(desired_role));
 	pm_runtime_get_sync(ssusb->dev);
 
 	switch (desired_role) {
 	case USB_ROLE_HOST:
+		spin_lock_irqsave(&mtu->lock, flags);
+		if (mtu->is_active) {
+			mtu3_stop(mtu);
+			mtu3_gadget_disconnect(mtu);
+		}
+		spin_unlock_irqrestore(&mtu->lock, flags);
 		ret = ssusb_phy_set_mode(ssusb, PHY_MODE_USB_HOST);
 		if (ret)
 			goto mode_err;
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
-		mtu3_stop(mtu);
+		ssusb_host_enable(ssusb);
 		switch_port_to_host(ssusb);
 		ssusb_set_vbus(otg_sx, 1);
 		ssusb->is_host = true;
+		otg_sx->current_role = USB_ROLE_HOST;
 		break;
 	case USB_ROLE_DEVICE:
+		ssusb_set_vbus(otg_sx, 0);
+		ssusb->is_host = false;
 		ret = ssusb_phy_set_mode(ssusb, PHY_MODE_USB_DEVICE);
 		if (ret)
 			goto mode_err;
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
-		ssusb->is_host = false;
-		ssusb_set_vbus(otg_sx, 0);
 		switch_port_to_device(ssusb);
-		mtu3_start(mtu);
+		spin_lock_irqsave(&mtu->lock, flags);
+		if (!mtu->is_active)
+			mtu3_start(mtu);
+		spin_unlock_irqrestore(&mtu->lock, flags);
+		otg_sx->current_role = USB_ROLE_DEVICE;
 		break;
 	case USB_ROLE_NONE:
+		ssusb_set_vbus(otg_sx, 0);
+		ssusb->is_host = false;
+		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
+		spin_lock_irqsave(&mtu->lock, flags);
+		if (mtu->is_active) {
+			mtu3_stop(mtu);
+			mtu3_gadget_disconnect(mtu);
+		}
+		spin_unlock_irqrestore(&mtu->lock, flags);
+		switch_port_to_device(ssusb);
+		otg_sx->current_role = USB_ROLE_NONE;
+		break;
 	default:
 		dev_err(ssusb->dev, "invalid role\n");
 	}
@@ -284,7 +308,7 @@ static enum usb_role ssusb_role_sw_get(struct usb_role_switch *sw)
 {
 	struct ssusb_mtk *ssusb = usb_role_switch_get_drvdata(sw);
 
-	return ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
+	return ssusb->otg_switch.current_role;
 }
 
 static int ssusb_role_sw_register(struct otg_switch_mtk *otg_sx)
@@ -300,8 +324,11 @@ static int ssusb_role_sw_register(struct otg_switch_mtk *otg_sx)
 	mode = usb_get_role_switch_default_mode(dev);
 	if (mode == USB_DR_MODE_PERIPHERAL)
 		otg_sx->default_role = USB_ROLE_DEVICE;
-	else
+	else if (mode == USB_DR_MODE_HOST)
 		otg_sx->default_role = USB_ROLE_HOST;
+	else
+		otg_sx->default_role = USB_ROLE_NONE;
+	otg_sx->current_role = ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
 
 	role_sx_desc.set = ssusb_role_sw_set;
 	role_sx_desc.get = ssusb_role_sw_get;
@@ -312,7 +339,22 @@ static int ssusb_role_sw_register(struct otg_switch_mtk *otg_sx)
 	if (IS_ERR(otg_sx->role_sw))
 		return PTR_ERR(otg_sx->role_sw);
 
-	ssusb_set_mode(otg_sx, otg_sx->default_role);
+	if (otg_sx->default_role == USB_ROLE_NONE) {
+		/*
+		 * Park Port 0 synchronously in safe idle before probe returns so
+		 * host mode never fights a PC USB cable plugged in during boot,
+		 * while keeping host IP clocks alive for xhci0.
+		 */
+		ssusb_set_vbus(otg_sx, 0);
+		ssusb->is_host = false;
+		ssusb_phy_set_mode(ssusb, PHY_MODE_USB_DEVICE);
+		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
+		switch_port_to_device(ssusb);
+		otg_sx->current_role = USB_ROLE_NONE;
+		otg_sx->desired_role = USB_ROLE_NONE;
+	} else {
+		ssusb_set_mode(otg_sx, otg_sx->default_role);
+	}
 
 	return 0;
 }
@@ -322,6 +364,14 @@ int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
 	int ret = 0;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko mtu3: buyaoqipianwo woxiangxinnide\n");
+		}
+	}
 	INIT_WORK(&otg_sx->dr_work, ssusb_mode_sw_work);
 
 	if (otg_sx->manual_drd_enabled)

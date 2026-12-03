@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 SPMI PMIF bus driver ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
 //
 // Copyright (c) 2023 MediaTek Inc.
 
@@ -1592,4 +1601,5 @@ module_platform_driver(mtk_spmi_driver);
 
 MODULE_AUTHOR("Hsin-Hsiung Wang <hsin-hsiung.wang@mediatek.com>");
 MODULE_DESCRIPTION("MediaTek SPMI Driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

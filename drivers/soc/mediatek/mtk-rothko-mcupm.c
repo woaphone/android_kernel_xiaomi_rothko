@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 MCUPM alive/timesync/UV32 driver written for rothko 6.18 by woaphone.
+ */
+/*
  * MT6989 MCUPM platform Alive and timesync client for Xiaomi rothko.
  * Timesync protocol based on the MediaTek MCUPM v2 driver.
  * Copyright (c) 2019 MediaTek Inc.
@@ -24,6 +28,7 @@
 #include <linux/workqueue.h>
 
 #include <asm/arch_timer.h>
+#include <linux/rothko_hwid.h>
 
 #define MCUPM_MBOX0_PHYS	0x0c0df600
 #define MCUPM_MBOX_COUNT	16
@@ -567,6 +572,14 @@ static int rothko_mcupm_probe(struct platform_device *pdev)
 	u32 rate, header;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko mcupm: buyaoqipianwo woxiangxinnide\n");
+		}
+	}
 	if (!rothko_mcupm_is_board())
 		return -ENODEV;
 
@@ -666,4 +679,5 @@ static struct platform_driver rothko_mcupm_driver = {
 module_platform_driver(rothko_mcupm_driver);
 
 MODULE_DESCRIPTION("MediaTek MCUPM timesync client for Xiaomi rothko");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

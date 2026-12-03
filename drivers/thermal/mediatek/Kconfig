@@ -70,6 +70,13 @@ config MTK_BACKLIGHT_COOLING
 	  Limit the MediaTek display backlight through its hardware brightness
 	  control. The module is named backlight_cooling.
 
+config MTK_ROTHKO_THERMAL_INTERFACE
+	bool "MT6989 thermal firmware interface"
+	depends on MTK_THERMAL=y && MTK_DRAMC=y && MTK_GPUFREQ_V2=y
+	help
+	  Expose the MediaTek thermal firmware controls and register the
+	  MT6989 virtual skin thermal zones used by the Rothko vendor stack.
+
 config XIAOMI_THERMAL_MESSAGE
 	bool "Xiaomi thermal message interface"
 	depends on MTK_THERMAL=y

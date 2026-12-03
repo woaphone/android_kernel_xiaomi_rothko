@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Rothko main camera VCM autofocus driver adapted for 6.18 by woaphone.
+ */
 // Copyright (c) 2019 MediaTek Inc.
 
 #include <linux/delay.h>
@@ -10,6 +14,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
+#include <linux/rothko_hwid.h>
 
 #define DRIVER_NAME "main_vcm"
 #define MAIN_VCM_I2C_SLAVE_ADDR 0x18
@@ -516,6 +521,14 @@ static int main_vcm_probe(struct i2c_client *client)
 	int ldo_num;
 	int i;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko main_vcm: 2026.9.19-????.??.?? she treats me very well\n");
+		}
+	}
 	LOG_INF("+\n");
 
 	main_vcm = devm_kzalloc(dev, sizeof(*main_vcm), GFP_KERNEL);
@@ -622,4 +635,5 @@ module_i2c_driver(main_vcm_i2c_driver);
 
 MODULE_AUTHOR("Po-Hao Huang <Po-Hao.Huang@mediatek.com>");
 MODULE_DESCRIPTION("MAIN_VCM VCM driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

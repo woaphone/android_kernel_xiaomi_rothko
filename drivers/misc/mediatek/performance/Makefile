@@ -33,4 +33,5 @@ mtk_fpsgo-y := fpsgo_v3/fpsgo_main.o \
 
 # The 6.1 vendor core has externally visible helpers without header declarations.
 $(foreach obj,$(mtk_fpsgo-y),$(eval CFLAGS_$(obj) += -Wno-missing-prototypes))
+mtk_fpsgo-$(CONFIG_MTK_ROTHKO_THERMAL_INTERFACE) += fpsgo_v3/fstb/rothko_frs.o
 mtk_fpsgo-$(CONFIG_MTK_FPSGO_NATIVE_XGF) += fpsgo_cus/xgf_estimator.o

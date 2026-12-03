@@ -1035,9 +1035,6 @@ struct task_struct {
 #ifndef TIF_RESTORE_SIGMASK
 	unsigned			restore_sigmask:1;
 #endif
-#ifdef CONFIG_MEMCG_V1
-	unsigned			in_user_fault:1;
-#endif
 #ifdef CONFIG_LRU_GEN
 	/* whether the LRU algorithm may apply to this access */
 	unsigned			in_lru_fault:1;
@@ -1077,6 +1074,10 @@ struct task_struct {
 	unsigned                        in_thrashing:1;
 #endif
 	unsigned			in_nf_duplicate:1;
+#ifdef CONFIG_MEMCG_V1
+	/* Placed after GKI bitfields to preserve android17-6.18 GKI offsets. */
+	unsigned			in_user_fault:1;
+#endif
 #ifdef CONFIG_PREEMPT_RT
 	struct netdev_xmit		net_xmit;
 #endif
@@ -1584,10 +1585,6 @@ struct task_struct {
 	unsigned int			kcov_softirq;
 #endif
 
-#ifdef CONFIG_MEMCG_V1
-	struct mem_cgroup		*memcg_in_oom;
-#endif
-
 #ifdef CONFIG_MEMCG
 	/* Number of pages to reclaim on returning to userland: */
 	unsigned int			memcg_nr_pages_over_high;
@@ -1690,7 +1687,11 @@ struct task_struct {
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
+#ifdef CONFIG_MEMCG_V1
+	ANDROID_KABI_USE(4, struct mem_cgroup *memcg_in_oom);
+#else
 	ANDROID_KABI_RESERVE(4);
+#endif
 
 #ifdef CONFIG_RV
 	/*

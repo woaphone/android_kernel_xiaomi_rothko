@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6375 TCPC Type-C controller adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2020 MediaTek Inc.
  */
 
@@ -3062,5 +3071,6 @@ module_platform_driver(mt6375_tcpc_driver);
 
 MODULE_AUTHOR("Gene Chen <gene_chen@richtek.com>");
 MODULE_DESCRIPTION("MT6375 USB Type-C Port Controller Interface Driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL v2");
 MODULE_VERSION("1.0.3");

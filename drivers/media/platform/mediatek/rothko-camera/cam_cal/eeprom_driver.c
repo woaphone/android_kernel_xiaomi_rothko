@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Rothko camera calibration EEPROM driver adapted for 6.18 by woaphone.
+ */
+/*
  * Copyright (c) 2019 MediaTek Inc.
  * Rothko layouts from Xiaomi malachite-u-oss, checked against the stock
  * camera_eeprom_v4l2 module and the Rothko running device tree.
@@ -23,6 +27,7 @@
 
 #include "../imgsensor/inc/kd_imgsensor.h"
 #include "cam_cal_format.h"
+#include <linux/rothko_hwid.h>
 
 #define CAM_CALIOC_S_SENSOR_INFO _IOW('i', 10, __u32)
 #define CAM_CALIOC_G_GKI_READ _IOWR('i', 15, struct STRUCT_CAM_CAL_DATA_STRUCT)
@@ -514,6 +519,14 @@ static int eeprom_probe(struct i2c_client *client)
 	unsigned int index;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko cam_cal: xiwangnibuyaoqipianwo woxiangxinnide\n");
+		}
+	}
 	for (index = 0; index < ARRAY_SIZE(eeprom_nodes); index++)
 		if (of_node_name_eq(client->dev.of_node, eeprom_nodes[index]))
 			break;
@@ -597,4 +610,5 @@ static struct i2c_driver eeprom_driver = {
 module_i2c_driver(eeprom_driver);
 
 MODULE_DESCRIPTION("Rothko camera EEPROM calibration driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL v2");

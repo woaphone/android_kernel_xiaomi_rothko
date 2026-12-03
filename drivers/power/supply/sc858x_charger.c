@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: SouthChip SC858x 4:1/2:1/reverse-OTG charge pump driver by woaphone.
+ */
+/*
  * Southchip SC858x dual charge pump driver for Redmi K70 Ultra (rothko)
  * Register and fault flag mapping from the stock Android 15 driver.
  */
@@ -790,14 +794,14 @@ int sc858x_cp_set_mode(struct charger_device *chgdev, int mode)
 EXPORT_SYMBOL_GPL(sc858x_cp_set_mode);
 
 /* The board PPS policy verifies the battery gauge before preparing each pump. */
-int sc858x_cp_prepare_pps(struct charger_device *chgdev, bool after_detach)
+int sc858x_cp_prepare_pps(struct charger_device *chgdev, int mode, bool after_detach)
 {
 	struct sc858x_chip *chip = charger_get_data(chgdev);
 	unsigned int disabled;
 	int ret;
 
 	mutex_lock(&chip->lock);
-	ret = sc858x_init_device(chip, SC858X_MODE_4_1);
+	ret = sc858x_init_device(chip, mode);
 	if (ret)
 		goto out;
 	if (after_detach)
@@ -1061,6 +1065,26 @@ int sc858x_cp_enable_acdrv_manual(struct charger_device *chgdev, bool manual)
 }
 EXPORT_SYMBOL_GPL(sc858x_cp_enable_acdrv_manual);
 
+int sc858x_cp_set_otg_mode(struct charger_device *chgdev, bool enable)
+{
+	struct sc858x_chip *chip;
+	int ret;
+
+	if (!chgdev)
+		return -EINVAL;
+	chip = charger_get_data(chgdev);
+	if (!chip)
+		return -ENODEV;
+
+	mutex_lock(&chip->lock);
+	ret = sc858x_field_write(chip, F_OP_MODE, enable ? SC858X_MODE_REVERSE_1_1 : SC858X_MODE_4_1);
+	if (!ret)
+		ret = sc858x_field_write(chip, F_ACDRV_MANUAL, enable ? 1 : 0);
+	mutex_unlock(&chip->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(sc858x_cp_set_otg_mode);
+
 static enum power_supply_property sc858x_psy_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE,
@@ -1254,6 +1278,14 @@ static int sc858x_probe(struct i2c_client *client)
 	unsigned int dev_id = 0;
 	int i, ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko sc858x: 2026.9.19-????.??.?? she treats me very well, I just want 99\n");
+		}
+	}
 	chip = devm_kzalloc(&client->dev, sizeof(*chip), GFP_KERNEL);
 	if (!chip)
 		return -ENOMEM;
@@ -1437,4 +1469,5 @@ int sc858x_read_legacy(struct i2c_client *client, u8 reg)
 module_i2c_driver(sc858x_charger_driver);
 
 MODULE_DESCRIPTION("SC858x Dual Charge Pump Driver for rothko");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

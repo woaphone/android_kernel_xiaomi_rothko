@@ -1188,6 +1188,9 @@ EXPORT_SYMBOL(cmdq_pkt_add_cmd_buffer);
 
 void cmdq_mbox_destroy(struct cmdq_client *client)
 {
+	if (IS_ERR_OR_NULL(client))
+		return;
+
 	mbox_free_channel(client->chan);
 	kfree(client->cl_priv);
 	kfree(client);

@@ -43,6 +43,12 @@ static const u32 formats[] = {
 	DRM_FORMAT_Y410,
 };
 
+bool mtk_drm_format_is_semiplanar(u32 format)
+{
+	return format == DRM_FORMAT_P010 || format == DRM_FORMAT_NV12 ||
+	       format == DRM_FORMAT_NV21;
+}
+
 unsigned int to_crtc_plane_index(unsigned int plane_index)
 {
 	if (plane_index < OVL_LAYER_NR)
@@ -373,6 +379,13 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 		return PTR_ERR(crtc_state);
 
 	mtk_crtc = to_mtk_crtc(new_plane_state->crtc);
+	if (private->data->mmsys_id == MMSYS_MT6989 &&
+	    drm_crtc_index(new_plane_state->crtc) == 0 &&
+	    !mtk_crtc->path_data->is_discrete_path &&
+	    mtk_drm_format_is_semiplanar(fb->format->format) &&
+	    !to_mtk_plane_state(new_plane_state)->prop_val[PLANE_PROP_IS_MML])
+		return -EINVAL;
+
 	if ((mtk_crtc->res_switch != RES_SWITCH_NO_USE)
 		&& (drm_crtc_index(new_plane_state->crtc) == 0)) {
 		struct mtk_crtc_state *mtk_state = to_mtk_crtc_state(crtc_state);

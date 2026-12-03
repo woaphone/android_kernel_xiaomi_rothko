@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6375 buck charger driver adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2021 MediaTek Inc.
  *
  * Author: ShuFan Lee <shufan_lee@richtek.com>
@@ -29,6 +38,7 @@
 #include "charger_class.h"
 #include "sc858x_charger.h"
 #include "rothko_pd_cp.h"
+#include "adapter_class.h"
 #include "mtk_charger.h"
 
 #include "mtk_chg_type_det.h"
@@ -3771,9 +3781,9 @@ static ssize_t real_type_show(struct device *dev, struct device_attribute *attr,
 	int attach, type;
 	static const char * const types[] = {
 		[POWER_SUPPLY_USB_TYPE_UNKNOWN] = "Unknown",
-		[POWER_SUPPLY_USB_TYPE_SDP] = "SDP",
-		[POWER_SUPPLY_USB_TYPE_DCP] = "DCP",
-		[POWER_SUPPLY_USB_TYPE_CDP] = "CDP",
+		[POWER_SUPPLY_USB_TYPE_SDP] = "USB",
+		[POWER_SUPPLY_USB_TYPE_DCP] = "USB_DCP",
+		[POWER_SUPPLY_USB_TYPE_CDP] = "USB_CDP",
 	};
 
 	mutex_lock(&ddata->attach_lock);
@@ -3783,7 +3793,7 @@ static ssize_t real_type_show(struct device *dev, struct device_attribute *attr,
 
 	if (attach == ATTACH_TYPE_NONE)
 		return sysfs_emit(buf, "Unknown\n");
-	if (attach >= ATTACH_TYPE_PD_SDP && attach < ATTACH_TYPE_MAX)
+	if (attach >= ATTACH_TYPE_PD && attach < ATTACH_TYPE_MAX)
 		return sysfs_emit(buf, "USB_PD\n");
 	if (type < 0 || type >= ARRAY_SIZE(types))
 		return sysfs_emit(buf, "Unknown\n");
@@ -3900,7 +3910,33 @@ static ssize_t pd_authentication_show(struct device *dev,
 	mutex_unlock(&ddata->attach_lock);
 	return sysfs_emit(buf, "%d\n", auth ? 1 : 0);
 }
-static DEVICE_ATTR_RO(pd_authentication);
+
+static ssize_t pd_authentication_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct mt6375_chg_data *ddata = power_supply_get_drvdata(dev_get_drvdata(dev));
+	struct adapter_device *pd;
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	mutex_lock(&ddata->attach_lock);
+	ddata->pd_authentication = !!val;
+	mutex_unlock(&ddata->attach_lock);
+	pd = get_adapter_by_name("pd_adapter");
+	if (pd) {
+		pd->verifed = !!val;
+		if (val) {
+			struct adapter_power_cap cap = { 0 };
+			adapter_dev_get_cap(pd, MTK_PD_APDO_REGAIN, &cap);
+		}
+	}
+	if (ddata->usb_psy)
+		power_supply_changed(ddata->usb_psy);
+	return count;
+}
+static DEVICE_ATTR_RW(pd_authentication);
 
 static ssize_t pd_verifying_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
@@ -3914,7 +3950,30 @@ static ssize_t pd_verifying_show(struct device *dev,
 	mutex_unlock(&ddata->attach_lock);
 	return sysfs_emit(buf, "%d\n", verifying ? 1 : 0);
 }
-static DEVICE_ATTR_RO(pd_verifying);
+
+static ssize_t pd_verifying_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct mt6375_chg_data *ddata = power_supply_get_drvdata(dev_get_drvdata(dev));
+	struct adapter_device *pd;
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	mutex_lock(&ddata->attach_lock);
+	ddata->pd_verifying = !!val;
+	if (!val)
+		ddata->pd_verify_done = true;
+	mutex_unlock(&ddata->attach_lock);
+	pd = get_adapter_by_name("pd_adapter");
+	if (pd)
+		adapter_dev_set_pd_verify_process(pd, val);
+	if (ddata->usb_psy)
+		power_supply_changed(ddata->usb_psy);
+	return count;
+}
+static DEVICE_ATTR_RW(pd_verifying);
 
 static ssize_t pd_verify_done_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
@@ -3928,7 +3987,89 @@ static ssize_t pd_verify_done_show(struct device *dev,
 	mutex_unlock(&ddata->attach_lock);
 	return sysfs_emit(buf, "%d\n", done ? 1 : 0);
 }
-static DEVICE_ATTR_RO(pd_verify_done);
+
+static ssize_t pd_verify_done_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct mt6375_chg_data *ddata = power_supply_get_drvdata(dev_get_drvdata(dev));
+	struct adapter_device *pd;
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	mutex_lock(&ddata->attach_lock);
+	ddata->pd_verify_done = !!val;
+	mutex_unlock(&ddata->attach_lock);
+	pd = get_adapter_by_name("pd_adapter");
+	if (pd)
+		pd->verify_done = !!val;
+	if (ddata->usb_psy)
+		power_supply_changed(ddata->usb_psy);
+	return count;
+}
+static DEVICE_ATTR_RW(pd_verify_done);
+
+static ssize_t adapter_id_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct adapter_device *pd = get_adapter_by_name("pd_adapter");
+
+	if (pd)
+		adapter_dev_get_svid(pd);
+	return sysfs_emit(buf, "%08x\n", pd ? pd->adapter_id : 0);
+}
+static DEVICE_ATTR_RO(adapter_id);
+
+static ssize_t typec_mode_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct tcpc_device *tcpc = tcpc_dev_get_by_name("type_c_port0");
+	const char *mode = "Nothing attached";
+	u8 state;
+	int rp;
+
+	if (!tcpc)
+		return sysfs_emit(buf, "%s\n", mode);
+	state = tcpm_inquire_typec_attach_state(tcpc);
+	switch (state) {
+	case TYPEC_ATTACHED_SNK:
+	case TYPEC_ATTACHED_NORP_SRC:
+	case TYPEC_ATTACHED_CUSTOM_SRC:
+	case TYPEC_ATTACHED_DBGACC_SNK:
+		rp = tcpm_inquire_typec_remote_rp_curr(tcpc);
+		if (rp >= 3000)
+			mode = "Source attached (high current)";
+		else if (rp >= 1500)
+			mode = "Source attached (medium current)";
+		else
+			mode = "Source attached (default current)";
+		break;
+	case TYPEC_ATTACHED_SRC:
+		mode = "Sink attached";
+		break;
+	case TYPEC_ATTACHED_AUDIO:
+		mode = "Audio Adapter";
+		break;
+	default:
+		mode = "Nothing attached";
+		break;
+	}
+	return sysfs_emit(buf, "%s\n", mode);
+}
+static DEVICE_ATTR_RO(typec_mode);
+
+static ssize_t typec_cc_orientation_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	struct tcpc_device *tcpc = tcpc_dev_get_by_name("type_c_port0");
+	int orient = 0;
+
+	if (tcpc && tcpm_inquire_typec_attach_state(tcpc) != TYPEC_UNATTACHED)
+		orient = tcpm_inquire_cc_polarity(tcpc) ? 2 : 1;
+	return sysfs_emit(buf, "%d\n", orient);
+}
+static DEVICE_ATTR_RO(typec_cc_orientation);
 
 static ssize_t pd_type_show(struct device *dev,
 			    struct device_attribute *attr, char *buf)
@@ -4315,6 +4456,9 @@ static struct attribute *rothko_usb_attrs[] = {
 	&dev_attr_pd_verifying.attr,
 	&dev_attr_pd_verify_done.attr,
 	&dev_attr_pd_type.attr,
+	&dev_attr_adapter_id.attr,
+	&dev_attr_typec_mode.attr,
+	&dev_attr_typec_cc_orientation.attr,
 #endif
 	&dev_attr_real_type.attr,
 	&dev_attr_voltage_now.attr,
@@ -4847,4 +4991,5 @@ module_platform_driver(mt6375_chg_driver);
 
 MODULE_AUTHOR("ShuFan Lee <shufan_lee@richtek.com>");
 MODULE_DESCRIPTION("MT6375 Charger Driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL v2");

@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * Rothko MT6989-MT6681 ASoC machine driver ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  *  mt6989-mt6681.c  --  mt6989 mt6681 ALSA SoC machine driver
  *
  *  Copyright (c) 2023 MediaTek Inc.
@@ -2084,7 +2093,8 @@ static struct snd_soc_card mt6989_mt6681_soc_card = {
 static int mt6989_mt6681_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6989_mt6681_soc_card;
-	struct device_node *platform_node, *spk_node;
+	struct device_node *spk_node __free(device_node) = NULL;
+	struct device_node *platform_node;
 	int ret, i;
 	struct snd_soc_dai_link *dai_link;
 #if IS_ENABLED(CONFIG_MTK_BATTERY_PERCENT_THROTTLING)
@@ -2092,6 +2102,12 @@ static int mt6989_mt6681_dev_probe(struct platform_device *pdev)
 #endif
 
 	dev_info(&pdev->dev, "%s() successfully start\n", __func__);
+
+	spk_node = of_get_child_by_name(pdev->dev.of_node, "mediatek,speaker-codec");
+	if (spk_node && of_property_present(spk_node, "sound-dai") &&
+	    mtk_spk_get_type() == MTK_SPK_NOT_SMARTPA)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				     "waiting for the speaker amplifier\n");
 
 	/* update speaker type */
 	ret = mtk_spk_update_info(card, pdev);
@@ -2107,15 +2123,6 @@ static int mt6989_mt6681_dev_probe(struct platform_device *pdev)
 	if (!platform_node) {
 		dev_info(&pdev->dev, "Property 'platform' missing or invalid\n");
 		return -EINVAL;
-	}
-
-	/* get speaker codec node */
-	spk_node = of_get_child_by_name(pdev->dev.of_node,
-					"mediatek,speaker-codec");
-	if (!spk_node) {
-		dev_info(&pdev->dev,
-			"spk_node of_get_child_by_name fail\n");
-		//return -EINVAL;
 	}
 
 	for_each_card_prelinks(card, i, dai_link) {
@@ -2214,6 +2221,7 @@ module_platform_driver(mt6989_mt6681_driver);
 /* Module information */
 MODULE_DESCRIPTION("MT6989 mt6681 ALSA SoC machine driver");
 MODULE_AUTHOR("Shane Chien <shane.chien@mediatek.com>");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 MODULE_ALIAS("mt6989 mt6681 soc card");
 

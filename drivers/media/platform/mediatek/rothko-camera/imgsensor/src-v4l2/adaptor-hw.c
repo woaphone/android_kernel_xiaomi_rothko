@@ -307,6 +307,18 @@ static int reinit_pinctrl(struct adaptor_ctx *ctx)
 
 	return 0;
 }
+void adaptor_set_wakeup(struct adaptor_ctx *ctx, bool awake)
+{
+	if (!ctx->sensor_ws || ctx->aov_pm_ops_flag == awake)
+		return;
+
+	ctx->aov_pm_ops_flag = awake;
+	if (awake)
+		__pm_stay_awake(ctx->sensor_ws);
+	else
+		__pm_relax(ctx->sensor_ws);
+}
+
 int do_hw_power_on(struct adaptor_ctx *ctx)
 {
 	int i;
@@ -316,6 +328,7 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 	struct adaptor_log_buf buf;
 	struct subdrv_ctx *subctx;
 	u64 time_boot_begin = 0;
+	bool keep_awake;
 
 	adaptor_logd(ctx, "E!\n");
 	if (!ctx || !(ctx->subdrv)) {
@@ -323,13 +336,9 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 		return -EINVAL;
 	}
 
-	if (ctx->sensor_ws) {
-		if (ctx->aov_pm_ops_flag == 0) {
-			ctx->aov_pm_ops_flag = 1;
-			__pm_stay_awake(ctx->sensor_ws);
-		}
-	} else
-		adaptor_logi(ctx, "__pm_stay_awake(fail)\n");
+	keep_awake = ctx->aov_pm_ops_flag ||
+		     (ctx->is_streaming && !ctx->is_i2c_bus_scp);
+	adaptor_set_wakeup(ctx, true);
 
 	adaptor_log_buf_init(&buf, ADAPTOR_LOG_BUF_SZ);
 
@@ -410,6 +419,9 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 	adaptor_log_buf_flush(ctx, __func__, &buf);
 	adaptor_log_buf_deinit(&buf);
 
+	/* A powered but idle subdev need not keep the AP awake. */
+	adaptor_set_wakeup(ctx, keep_awake);
+
 	return 0;
 }
 
@@ -432,6 +444,12 @@ int adaptor_hw_power_on(struct adaptor_ctx *ctx)
 #endif
 
 	ret = do_hw_power_on(ctx);
+#ifndef IMGSENSOR_USE_PM_FRAMEWORK
+	if (ret)
+		ctx->power_refcnt--;
+#endif
+	if (ret)
+		adaptor_set_wakeup(ctx, false);
 
 	adaptor_logd(ctx, "X!\n");
 
@@ -449,6 +467,8 @@ int do_hw_power_off(struct adaptor_ctx *ctx)
 		pr_info("[%s] ctx might be null!\n", __func__);
 		return -EINVAL;
 	}
+
+	adaptor_set_wakeup(ctx, true);
 
 	/* call subdrv close function before pwr off */
 	subdrv_call(ctx, close);
@@ -516,13 +536,7 @@ int do_hw_power_off(struct adaptor_ctx *ctx)
 		ctx->pinctrl = NULL;
 	}
 
-	if (ctx->sensor_ws) {
-		if (ctx->aov_pm_ops_flag == 1) {
-			ctx->aov_pm_ops_flag = 0;
-			__pm_relax(ctx->sensor_ws);
-		}
-	} else
-		adaptor_logi(ctx, "__pm_relax(fail)\n");
+	adaptor_set_wakeup(ctx, false);
 
 	adaptor_logd(ctx, "X!\n");
 

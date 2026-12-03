@@ -172,12 +172,7 @@ static int _pd_is_algo_ready(struct chg_alg_device *alg)
 		ret_value = pd_hal_is_adapter_ready(alg);
 		if (ret_value == ALG_READY) {
 			uisoc = pd_hal_get_uisoc(alg);
-			if (pd->input_current_limit1 != -1 ||
-				pd->charging_current_limit1 != -1 ||
-				pd->input_current_limit2 != -1 ||
-				pd->charging_current_limit2 != -1)
-				ret_value = ALG_NOT_READY;
-			else if (uisoc >= pd->pd_stop_battery_soc ||
+			if (uisoc >= pd->pd_stop_battery_soc ||
 				(uisoc == -1 && pd->ref_vbat > pd->vbat_threshold))
 				ret_value = ALG_WAIVER;
 		} else if (ret_value == ALG_TA_NOT_SUPPORT)
@@ -394,7 +389,7 @@ static int mtk_pd_input_limit(struct mtk_pd *pd, int mv, int ma)
 		if (mv == 5000)
 			limit = min(limit, 3000000);
 		else if (mv == 9000)
-			limit = min(limit, 1500000);
+			limit = min(limit, 3000000);
 	}
 	if (mv == 5000 && pd->fixed_5v_fallback)
 		limit = min(limit, PD_FIXED_FALLBACK_UA);

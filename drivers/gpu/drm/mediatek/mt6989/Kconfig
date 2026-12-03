@@ -35,6 +35,11 @@ config DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	  modes and preferred mode are unchanged. Enable only for testing.
 
 source "drivers/gpu/drm/mediatek/mt6989/mml/Kconfig"
+config DRM_ROTHKO_N12_165_REPLACE_144
+	bool "Use the 165 Hz host mode as the top Rothko N12 mode"
+	depends on DRM_ROTHKO_N12
+	select DRM_ROTHKO_N12_HIGH_REFRESH_TEST
+
 source "drivers/gpu/drm/mediatek/mt6989/dpc/Kconfig"
 
 config MTK_CMDQ_MBOX_EXT

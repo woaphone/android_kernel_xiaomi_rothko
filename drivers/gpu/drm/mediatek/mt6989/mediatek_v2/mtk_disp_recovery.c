@@ -28,6 +28,9 @@
 #include "mtk_drm_ddp_comp.h"
 #include "mtk_drm_crtc.h"
 #include "mtk_drm_helper.h"
+#if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
+#include "../n12/vis_display.h"
+#endif
 #include "mtk_drm_assert.h"
 #include "mtk_drm_mmp.h"
 #include "mtk_drm_trace.h"
@@ -629,6 +632,7 @@ int mtk_drm_esd_testing_process(struct mtk_drm_esd_ctx *esd_ctx, bool need_lock)
 		int ret = 0;
 		int i = 0;
 		int recovery_flg = 0;
+	bool vis_esd_reset = false;
 		unsigned int crtc_idx;
 
 		if (!esd_ctx) {
@@ -670,6 +674,12 @@ int mtk_drm_esd_testing_process(struct mtk_drm_esd_ctx *esd_ctx, bool need_lock)
 #endif
 			DDPPR_ERR("[ESD%u]esd check fail, will do esd recovery. try=%d\n",
 				crtc_idx, i);
+#if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
+			if (crtc_idx == 0 && is_mi_dev_support_nova()) {
+				vis_mi_esd_resetAB();
+				vis_esd_reset = true;
+			}
+#endif
 			mtk_drm_esd_recover(crtc);
 
 #if defined(CONFIG_PXLW_IRIS)
@@ -705,6 +715,12 @@ int mtk_drm_esd_testing_process(struct mtk_drm_esd_ctx *esd_ctx, bool need_lock)
 		if (need_lock) {
 			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 		}
+#if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
+		if (vis_esd_reset && crtc_idx == 0 && is_mi_dev_support_nova()) {
+			msleep(10);
+			vis_mi_esd_recover_usecase();
+		}
+#endif
 
 		return 0;
 }

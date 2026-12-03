@@ -1163,28 +1163,10 @@ static int _aov_switch_pm_ops(struct v4l2_ctrl *ctrl)
 
 	switch (pm_ops) {
 	case AOV_PM_RELAX:
-		if (ctx->aov_pm_ops_flag == 1) {
-			ctx->aov_pm_ops_flag = 0;
-			__pm_relax(ctx->sensor_ws);
-			adaptor_logi(ctx,
-				"X! switch to __pm_relax(correct),pm_ops_flag(%d)\n",
-				ctx->aov_pm_ops_flag);
-		} else
-			adaptor_logi(ctx,
-				"X! switch to __pm_relax(no need),pm_ops_flag(%d)\n",
-				ctx->aov_pm_ops_flag);
+		adaptor_set_wakeup(ctx, false);
 		break;
 	case AOV_PM_STAY_AWAKE:
-		if (ctx->aov_pm_ops_flag == 0) {
-			ctx->aov_pm_ops_flag = 1;
-			__pm_stay_awake(ctx->sensor_ws);
-			adaptor_logi(ctx,
-				"X! switch to __pm_stay_awake(correct),pm_ops_flag(%d)\n",
-				ctx->aov_pm_ops_flag);
-		} else
-			adaptor_logi(ctx,
-				"X! switch to __pm_stay_awake(no need),pm_ops_flag(%d)\n",
-				ctx->aov_pm_ops_flag);
+		adaptor_set_wakeup(ctx, true);
 		break;
 	case AOV_ABNORMAL_FORCE_SENSOR_PWR_OFF:
 		adaptor_hw_power_off(ctx);

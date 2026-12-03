@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 low-battery throttling adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2019 MediaTek Inc.
  * Author: Samuel Hsieh <samuel.hsieh@mediatek.com>
  */
@@ -1512,4 +1521,5 @@ static struct platform_driver low_battery_throttling_driver = {
 module_platform_driver(low_battery_throttling_driver);
 MODULE_AUTHOR("Jeter Chen <Jeter.Chen@mediatek.com>");
 MODULE_DESCRIPTION("MTK low battery throttling driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

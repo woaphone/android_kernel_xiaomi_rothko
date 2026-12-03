@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 SCPSYS power domains ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2023 MediaTek Inc.
  * Author: Owen Chen <owen.chen@mediatek.com>
  */
@@ -1631,4 +1640,5 @@ static void __exit mt6989_scpsys_exit(void)
 	platform_driver_unregister(&mt6989_scpsys_drv);
 }
 module_exit(mt6989_scpsys_exit);
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

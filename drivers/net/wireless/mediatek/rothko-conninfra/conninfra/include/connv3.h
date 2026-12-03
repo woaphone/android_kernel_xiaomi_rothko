@@ -80,6 +80,11 @@ int connv3_ext_32k_on(void);
  */
 int connv3_trigger_whole_chip_rst(enum connv3_drv_type drv, char *reason);
 
+int connv3_reset_suspend_prepare(void);
+void connv3_reset_suspend_finish(void);
+void connv3_reset_begin(void);
+void connv3_reset_end(void);
+
 /* whole chip reset callback
  * return:
  *    =0: success

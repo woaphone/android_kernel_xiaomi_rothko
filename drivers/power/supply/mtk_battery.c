@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 battery fuel-gauge & thermal limit psy adapted by woaphone.
+ */
+/*
  * Copyright (c) 2019 MediaTek Inc.
  * Author Wy Chuang<wy.chuang@mediatek.com>
  */
@@ -29,6 +33,7 @@
 #include <net/sock.h>		/* netlink */
 #include <linux/suspend.h>
 #include "mtk_battery.h"
+#include "rothko_pd_cp.h"
 #include "mtk_battery_daemon.h"
 #include "mtk_battery_table.h"
 
@@ -252,6 +257,7 @@ struct device_node *oplus_get_node_by_child(struct device_node *father_node)
 	return oplus_get_node_by_type(father_node);
 }
 #endif
+#include <linux/rothko_hwid.h>
 
 struct tag_bootmode {
 	u32 size;
@@ -880,6 +886,9 @@ static enum power_supply_property battery_props[] = {
 	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 };
 
 static bool battery_uses_bms(struct mtk_battery *gm)
@@ -1147,6 +1156,17 @@ static int battery_psy_get_property(struct power_supply *psy,
 		break;
 
 
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		val->intval = rothko_get_thermal_level();
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
+		val->intval = 15;
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		val->intval = rothko_get_thermal_fcc_override_ua();
+		if (val->intval < 0)
+			val->intval = 21800000;
+		break;
 	default:
 		ret = -EINVAL;
 		break;
@@ -1180,8 +1200,12 @@ static int battery_psy_set_property(struct power_supply *psy,
 			bm_err("[%s], dynamic_cv: %d\n",  __func__, val->intval);
 		}
 		break;
-
-
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		ret = rothko_set_thermal_level(val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		ret = rothko_set_thermal_fcc_override_ua(val->intval);
+		break;
 	default:
 		ret = -EINVAL;
 		break;
@@ -1323,6 +1347,19 @@ static void mtk_battery_external_power_changed(struct power_supply *psy)
 	gm->chr_type = cur_chr_type;
 
 }
+static int battery_psy_property_is_writeable(struct power_supply *psy,
+					     enum power_supply_property psp)
+{
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 static void battery_service_data_init(struct mtk_battery *gm)
 {
 	struct battery_data *bs_data;
@@ -1339,6 +1376,7 @@ static void battery_service_data_init(struct mtk_battery *gm)
 	bs_data->psd.num_properties = ARRAY_SIZE(battery_props);
 	bs_data->psd.get_property = battery_psy_get_property;
 	bs_data->psd.set_property = battery_psy_set_property;
+	bs_data->psd.property_is_writeable = battery_psy_property_is_writeable;
 	bs_data->psd.external_power_changed =
 		mtk_battery_external_power_changed;
 	bs_data->psy_cfg.drv_data = gm;
@@ -4752,6 +4790,14 @@ int battery_psy_init(struct platform_device *pdev)
 	struct device_node *bms_node;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko fg: Second: she treats me very well, 2026.9.19-????.??.??\n");
+		}
+	}
 	bm_err("[%s]\n", __func__);
 	gm = devm_kzalloc(&pdev->dev, sizeof(*gm), GFP_KERNEL);
 	if (!gm)

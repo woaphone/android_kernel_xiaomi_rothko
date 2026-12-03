@@ -224,30 +224,35 @@ int adapter_dev_set_pd_verify_process(struct adapter_device *adapter_dev,
 }
 EXPORT_SYMBOL(adapter_dev_set_pd_verify_process);
 
+static unsigned char nibble_from_char(unsigned char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return (c >= ':' ? c + 9 : c) & 0x0f;
+}
+
 static int string_to_hex(const char *str, unsigned char *out, unsigned int max_len)
 {
 	size_t len = strlen(str);
 	unsigned int count = 0;
 	size_t i = 0;
 
-	if (len == 1) {
-		int v = hex_to_bin(str[0]);
-
-		if (v < 0)
-			return -EINVAL;
-		out[0] = (unsigned char)v;
-		return 1;
-	}
+	if (!len || !strcasecmp(str, "null"))
+		return 0;
 
 	while (i + 1 < len && count < max_len) {
-		int hi = hex_to_bin(str[i]);
-		int lo = hex_to_bin(str[i + 1]);
+		unsigned char hi = nibble_from_char(str[i]);
+		unsigned char lo = nibble_from_char(str[i + 1]);
 
-		if (hi < 0 || lo < 0)
-			return -EINVAL;
 		out[count++] = (unsigned char)((hi << 4) | lo);
 		i += 2;
 	}
+	if (i < len && count < max_len)
+		out[count++] = nibble_from_char(str[i]);
 	return count;
 }
 

@@ -1127,6 +1127,7 @@ struct mtk_drm_crtc {
 	bool is_mml;
 	bool is_mml_dl;
 	bool is_mml_dc;
+	bool trig_off;
 	unsigned int mml_debug;
 	bool is_force_mml_scen;
 	bool mml_cmd_ir;

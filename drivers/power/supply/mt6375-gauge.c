@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6375 fuel gauge driver adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2021 MediaTek Inc.
  *
  * Author: ChiYuan Huang <cy_huang@richtek.com>
@@ -4220,4 +4229,5 @@ module_platform_driver(mt6375_gauge_driver);
 
 MODULE_AUTHOR("ChiYuan Huang <cy_huang@richtek.com>");
 MODULE_DESCRIPTION("MT6375 Gauge Driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL v2");

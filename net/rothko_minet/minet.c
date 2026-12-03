@@ -15,7 +15,7 @@
 #include <net/genetlink.h>
 #include <net/inet_sock.h>
 #include <net/ip.h>
-#include <net/netfilter/nf_conntrack_extend.h>
+#include <net/netfilter/nf_conntrack.h>
 
 #define MINET_TYPE_APP		1
 #define MINET_REPORT_DELAY	1250 /* jiffies */
@@ -114,6 +114,7 @@ static DEFINE_SPINLOCK(minet_data_lock);
 static DEFINE_HASHTABLE(minet_apps, 6);
 static unsigned int minet_pending;
 static bool minet_stopping;
+static bool minet_active;
 static struct genl_family minet_family __ro_after_init;
 
 static struct minet_app *minet_find_app(u32 uid)
@@ -178,7 +179,6 @@ out:
 static u32 minet_skb_uid(const struct sk_buff *skb, bool tx)
 {
 	enum ip_conntrack_info ctinfo;
-	struct nf_conn_minet *ext;
 	struct sock *sk;
 	struct nf_conn *ct;
 	u32 uid = U32_MAX;
@@ -192,18 +192,14 @@ static u32 minet_skb_uid(const struct sk_buff *skb, bool tx)
 		return uid;
 
 	if (uid != U32_MAX) {
-		if (tx && ctinfo == IP_CT_NEW) {
-			ext = nf_ct_ext_find(ct, NF_CT_EXT_MINET);
-			if (ext)
-				WRITE_ONCE(ext->uid_plus_one, uid + 1);
-		}
+		if (tx && ctinfo != IP_CT_ESTABLISHED_REPLY)
+			WRITE_ONCE(ct->rothko_minet_uid_plus_one, uid + 1);
 		return uid;
 	}
 
 	if (ctinfo != IP_CT_ESTABLISHED && ctinfo != IP_CT_ESTABLISHED_REPLY)
 		return U32_MAX;
-	ext = nf_ct_ext_find(ct, NF_CT_EXT_MINET);
-	return ext ? READ_ONCE(ext->uid_plus_one) - 1 : U32_MAX;
+	return READ_ONCE(ct->rothko_minet_uid_plus_one) - 1;
 }
 
 static bool minet_ipv4_local(__be32 addr)
@@ -375,7 +371,7 @@ static void minet_report(struct work_struct *work)
 		}
 	}
 	mutex_unlock(&minet_report_lock);
-	if (READ_ONCE(nf_ct_minet_active))
+	if (READ_ONCE(minet_active))
 		schedule_delayed_work(&minet_report_work, MINET_REPORT_DELAY);
 }
 
@@ -387,10 +383,10 @@ static int minet_start(void)
 	if (err)
 		return err;
 
-	WRITE_ONCE(nf_ct_minet_active, true);
+	WRITE_ONCE(minet_active, true);
 	err = nf_register_net_hooks(&init_net, minet_hooks, ARRAY_SIZE(minet_hooks));
 	if (err) {
-		WRITE_ONCE(nf_ct_minet_active, false);
+		WRITE_ONCE(minet_active, false);
 		synchronize_net();
 		nf_ct_netns_put(&init_net, NFPROTO_INET);
 	}
@@ -400,7 +396,7 @@ static int minet_start(void)
 static void minet_stop(void)
 {
 	nf_unregister_net_hooks(&init_net, minet_hooks, ARRAY_SIZE(minet_hooks));
-	WRITE_ONCE(nf_ct_minet_active, false);
+	WRITE_ONCE(minet_active, false);
 	synchronize_net();
 	cancel_delayed_work_sync(&minet_report_work);
 	nf_ct_netns_put(&init_net, NFPROTO_INET);

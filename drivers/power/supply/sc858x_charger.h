@@ -11,6 +11,7 @@ struct i2c_client;
 #define SC858X_MODE_4_1		0
 #define SC858X_MODE_2_1		1
 #define SC858X_MODE_1_1		2
+#define SC858X_MODE_REVERSE_1_1	6
 
 #define SC858X_FAULT_MISC_MASK	BIT(0)
 #define SC858X_FAULT_TSBAT_BIT	1
@@ -26,7 +27,7 @@ struct i2c_client;
 
 int sc858x_read_legacy(struct i2c_client *client, u8 reg);
 int sc858x_cp_set_mode(struct charger_device *chgdev, int mode);
-int sc858x_cp_prepare_pps(struct charger_device *chgdev, bool after_detach);
+int sc858x_cp_prepare_pps(struct charger_device *chgdev, int mode, bool after_detach);
 int sc858x_cp_enable_adc(struct charger_device *chgdev, bool enable);
 int sc858x_cp_get_vbat(struct charger_device *chgdev, u32 *vbat_mv);
 int sc858x_cp_get_vbus_mv(struct charger_device *chgdev, u32 *vbus_mv);
@@ -39,5 +40,6 @@ int sc858x_cp_clear_fault_type(struct charger_device *chgdev);
 int sc858x_cp_get_chip_ok(struct charger_device *chgdev, bool *ok);
 int sc858x_cp_set_usb_gate_en(struct charger_device *chgdev, bool enable);
 int sc858x_cp_enable_acdrv_manual(struct charger_device *chgdev, bool manual);
+int sc858x_cp_set_otg_mode(struct charger_device *chgdev, bool enable);
 
 #endif

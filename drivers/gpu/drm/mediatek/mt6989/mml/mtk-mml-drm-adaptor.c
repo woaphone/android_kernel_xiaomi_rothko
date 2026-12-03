@@ -834,6 +834,28 @@ static void frame_check_end_time(struct timespec64 *endtime)
 	}
 }
 
+static s32 mml_drm_wait_acquire_fence(s32 fd)
+{
+	struct dma_fence *fence;
+	long ret;
+
+	if (fd < 0)
+		return 0;
+
+	fence = sync_file_get_fence(fd);
+	if (!fence)
+		return -EINVAL;
+
+	ret = dma_fence_wait_timeout(fence, true, msecs_to_jiffies(200));
+	if (ret > 0)
+		ret = dma_fence_get_status(fence);
+	else if (!ret)
+		ret = -ETIMEDOUT;
+	dma_fence_put(fence);
+
+	return ret < 0 ? ret : 0;
+}
+
 s32 mml_drm_submit(struct mml_drm_ctx *ctx, struct mml_submit *submit,
 	void *cb_param)
 {
@@ -842,6 +864,19 @@ s32 mml_drm_submit(struct mml_drm_ctx *ctx, struct mml_submit *submit,
 	s32 result = -EINVAL;
 	u32 i;
 	struct fence_data fence = {0};
+
+	/* Validate inline inputs before the display starts waiting for MML. */
+	if (submit->info.mode == MML_MODE_RACING ||
+	    submit->info.mode == MML_MODE_DIRECT_LINK) {
+		result = mml_drm_wait_acquire_fence(submit->buffer.src.fence);
+		if (!result && submit->info.dest[0].pq_config.en_region_pq)
+			result = mml_drm_wait_acquire_fence(submit->buffer.seg_map.fence);
+		if (result) {
+			mml_err("[drm]inline acquire fence failed %d", result);
+			return result;
+		}
+		result = -EINVAL;
+	}
 
 	mml_trace_begin("%s", __func__);
 

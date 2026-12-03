@@ -10,3 +10,5 @@ obj-$(CONFIG_TYPEC_MUX_PS883X)		+= ps883x.o
 obj-$(CONFIG_TYPEC_MUX_PTN36502)	+= ptn36502.o
 obj-$(CONFIG_TYPEC_MUX_TUSB1046)	+= tusb1046.o
 obj-$(CONFIG_TYPEC_MUX_WCD939X_USBSS)	+= wcd939x-usbss.o
+ccflags-$(CONFIG_MTK_ET7480_AUDIOSWITCH) += -I$(srctree)/drivers/usb/typec/mtk-tcpc/inc
+obj-$(CONFIG_MTK_ET7480_AUDIOSWITCH)	+= et7480-audioswitch.o

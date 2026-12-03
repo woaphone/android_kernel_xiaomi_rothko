@@ -435,6 +435,14 @@ static int wlan_pm_notifier_call(struct notifier_block *notifier,
 
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		{
+			int ret = connv3_reset_suspend_prepare();
+
+			if (ret)
+				return notifier_from_errno(ret);
+		}
+#endif
 		rst->is_suspend = TRUE;
 		set_bit(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
 			&rst->prGlueInfo->fgIsInSuspend);
@@ -445,6 +453,9 @@ static int wlan_pm_notifier_call(struct notifier_block *notifier,
 		rst->is_suspend = FALSE;
 		clear_bit(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
 			&rst->prGlueInfo->fgIsInSuspend);
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		connv3_reset_suspend_finish();
+#endif
 		reset_handle_pending_req();
 		break;
 	default:
@@ -2264,6 +2275,9 @@ int wlan_reset_thread_main(void *data)
 				      prWlanRstThreadWakeLock);
 #endif
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		connv3_reset_begin();
+#endif
 		if (test_and_clear_bit(GLUE_FLAG_RST_START_BIT, &rst->ulFlag)) {
 #if CFG_ENABLE_WAKE_LOCK
 			if (KAL_WAKE_LOCK_ACTIVE(NULL, g_IntrWakeLock))
@@ -2327,6 +2341,9 @@ int wlan_reset_thread_main(void *data)
 			glResetMsgHandler(ENUM_RST_MSG_L0_END);
 		}
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		connv3_reset_end();
+#endif
 		if (test_and_clear_bit(GLUE_FLAG_HALT_BIT, &rst->ulFlag)) {
 			DBGLOG(INIT, INFO, "rst_thread should stop now...\n");
 			break;

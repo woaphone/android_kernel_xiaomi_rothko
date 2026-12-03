@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 charger manager adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2019 MediaTek Inc.
  */
 
@@ -242,7 +251,11 @@ static void mtk_charger_parse_dt(struct mtk_charger *info,
 		info->config = SINGLE_CHARGER;
 	}
 
-	if (of_property_read_u32(np, "battery_cv", &val) >= 0)
+	if (of_property_read_u32(np, "fv", &val) >= 0 && val >= 4200 && val <= 4550)
+		info->data.battery_cv = val * 1000;
+	else if (of_property_read_u32(np, "fv_normal", &val) >= 0 && val >= 4200 && val <= 4550)
+		info->data.battery_cv = val * 1000;
+	else if (of_property_read_u32(np, "battery_cv", &val) >= 0)
 		info->data.battery_cv = val;
 	else if (of_property_read_u32(np, "battery-cv", &val) >= 0)
 		info->data.battery_cv = val;
@@ -539,25 +552,29 @@ static void mtk_charger_parse_dt(struct mtk_charger *info,
 		info->data.usb_charger_current = USB_CHARGER_CURRENT;
 	}
 
-	if (of_property_read_u32(np, "ac_charger_current", &val) >= 0)
+	if (of_property_read_u32(np, "ac-charger-current", &val) >= 0)
 		info->data.ac_charger_current = val;
-	else if (of_property_read_u32(np, "ac-charger-current", &val) >= 0)
+	else if (of_property_read_u32(np, "ac_charger_current", &val) >= 0)
 		info->data.ac_charger_current = val;
 	else {
 		chr_err("use default AC_CHARGER_CURRENT:%d\n",
 			AC_CHARGER_CURRENT);
 		info->data.ac_charger_current = AC_CHARGER_CURRENT;
 	}
+	if (info->data.ac_charger_current < 3000000)
+		info->data.ac_charger_current = 3000000;
 
-	if (of_property_read_u32(np, "ac_charger_input_current", &val) >= 0)
+	if (of_property_read_u32(np, "ac-charger-input-current", &val) >= 0)
 		info->data.ac_charger_input_current = val;
-	else if (of_property_read_u32(np, "ac-charger-input-current", &val) >= 0)
+	else if (of_property_read_u32(np, "ac_charger_input_current", &val) >= 0)
 		info->data.ac_charger_input_current = val;
 	else {
 		chr_err("use default AC_CHARGER_INPUT_CURRENT:%d\n",
 			AC_CHARGER_INPUT_CURRENT);
 		info->data.ac_charger_input_current = AC_CHARGER_INPUT_CURRENT;
 	}
+	if (info->data.ac_charger_input_current < 3000000)
+		info->data.ac_charger_input_current = 3000000;
 
 	if (of_property_read_u32(np, "charging_host_charger_current", &val)
 		>= 0) {
@@ -605,6 +622,8 @@ static void mtk_charger_parse_dt(struct mtk_charger *info,
 		info->data.max_dmivr_charger_current =
 					MAX_DMIVR_CHARGER_CURRENT;
 	}
+	if (info->data.max_dmivr_charger_current < 3000000)
+		info->data.max_dmivr_charger_current = 3000000;
 	/* fast charging algo support indicator */
 	info->enable_fast_charging_indicator =
 			of_property_read_bool(np, "enable_fast_charging_indicator")
@@ -629,10 +648,9 @@ static void mtk_charger_start_timer(struct mtk_charger *info)
 	}
 
 	ktime_now = ktime_get_boottime();
-	if (rothko_pd_cp_switching(info) || rothko_pd_cp_verifying(info))
-		ktime = ktime_add_ms(ktime_now, 500);
-	else if (rothko_pd_cp_active(info))
-		ktime = ktime_add_ms(ktime_now, 1000);
+	if (rothko_pd_cp_active(info) || rothko_pd_cp_switching(info) ||
+	    rothko_pd_cp_verifying(info))
+		ktime = ktime_add_ms(ktime_now, 300);
 	else
 		ktime = ktime_add(ktime_now, ktime_set(info->polling_interval, 0));
 	end_time = ktime_to_timespec64(ktime);
@@ -4103,4 +4121,5 @@ module_exit(mtk_charger_exit);
 
 MODULE_AUTHOR("wy.chuang <wy.chuang@mediatek.com>");
 MODULE_DESCRIPTION("MTK Charger Driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

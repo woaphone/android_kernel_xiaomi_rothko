@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 CPUFreq HW driver adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2020 MediaTek Inc.
  */
 
@@ -15,9 +24,12 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/proc_fs.h>
 #include <linux/regulator/consumer.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/sysfs.h>
 
 #define LUT_MAX_ENTRIES			32U
 #define LUT_FREQ			GENMASK(11, 0)
@@ -33,6 +45,7 @@
 #define MT6989_CPUFREQ_SCALING	0x4cc
 #define MT6989_FDVFS_MAGIC	0xabcd0001
 #define MT6989_MAX_DOMAINS	8U
+#define ANDROID_AID_SYSTEM	1000
 #define MT6989_CCI_MIN_KHZ		300000U
 #define MT6989_CCI_MAX_KHZ		1950000U
 #define MT6989_CCI_SINGLE_RATIO_PCT	50U
@@ -536,6 +549,26 @@ static void mtk_cpufreq_register_em(struct cpufreq_policy *policy)
 				    &em_cb, policy->cpus, true);
 }
 
+static void mtk_cpufreq_hw_ready(struct cpufreq_policy *policy)
+{
+	static const struct attribute scaling_min = { .name = "scaling_min_freq" };
+	struct mtk_cpufreq_domain *data = policy->driver_data;
+	int ret;
+
+	if (data->parent->variant != &cpufreq_mtk_mt6989_variant)
+		return;
+
+	/* Match the vendor PowerHAL account and mode used by init. */
+	ret = sysfs_file_change_owner(&policy->kobj, scaling_min.name,
+				      KUIDT_INIT(ANDROID_AID_SYSTEM),
+				      KGIDT_INIT(ANDROID_AID_SYSTEM));
+	if (!ret)
+		ret = sysfs_chmod_file(&policy->kobj, &scaling_min, 0660);
+	if (ret)
+		dev_warn(data->parent->dev, "policy%u minimum frequency permissions: %d\n",
+			 policy->cpu, ret);
+}
+
 static struct cpufreq_driver cpufreq_mtk_hw_driver = {
 	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 			  CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -546,9 +579,70 @@ static struct cpufreq_driver cpufreq_mtk_hw_driver = {
 	.init		= mtk_cpufreq_hw_cpu_init,
 	.exit		= mtk_cpufreq_hw_cpu_exit,
 	.register_em	= mtk_cpufreq_register_em,
+	.ready		= mtk_cpufreq_hw_ready,
 	.fast_switch	= mtk_cpufreq_hw_fast_switch,
 	.name		= "mtk-cpufreq-hw",
 };
+
+static int mt6989_cpu_supply_voltage_show(struct seq_file *m, void *unused)
+{
+	static const char * const supplies[] = { "proc1", "proc2", "proc3", "proc4" };
+	struct platform_device *hvfs;
+	struct device_node *np;
+	struct regulator *rail;
+	int i, uv;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,cpufreq-hybrid");
+	if (!np)
+		return -ENODEV;
+	hvfs = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!hvfs)
+		return -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(supplies); i++) {
+		rail = regulator_get_optional(&hvfs->dev, supplies[i]);
+		if (IS_ERR(rail)) {
+			seq_printf(m, "%s: error %ld\n", supplies[i], PTR_ERR(rail));
+			continue;
+		}
+		uv = regulator_get_voltage(rail);
+		regulator_put(rail);
+		if (uv < 0)
+			seq_printf(m, "%s: error %d\n", supplies[i], uv);
+		else
+			seq_printf(m, "%s: %d uV\n", supplies[i], uv);
+	}
+
+	put_device(&hvfs->dev);
+	return 0;
+}
+
+static void mt6989_cpudvfs_proc_remove(void *entry)
+{
+	proc_remove(entry);
+}
+
+static int mt6989_cpudvfs_proc_init(struct device *dev)
+{
+	struct proc_dir_entry *dir;
+	int ret;
+
+	dir = proc_mkdir("cpudvfs", NULL);
+	if (!dir)
+		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(dev, mt6989_cpudvfs_proc_remove, dir);
+	if (ret)
+		return ret;
+
+	if (!proc_create_single("voltage", 0444, dir, mt6989_cpu_supply_voltage_show)) {
+		devm_release_action(dev, mt6989_cpudvfs_proc_remove, dir);
+		return -ENOMEM;
+	}
+
+	return 0;
+}
 
 static int mtk_cpufreq_hw_driver_probe(struct platform_device *pdev)
 {
@@ -602,6 +696,9 @@ static int mtk_cpufreq_hw_driver_probe(struct platform_device *pdev)
 	ret = cpufreq_register_driver(&cpufreq_mtk_hw_driver);
 	if (ret)
 		dev_err(&pdev->dev, "CPUFreq HW driver failed to register\n");
+	else if (priv->variant == &cpufreq_mtk_mt6989_variant &&
+		 mt6989_cpudvfs_proc_init(&pdev->dev))
+		dev_warn(&pdev->dev, "cannot expose CPU regulator voltage diagnostics\n");
 
 	return ret;
 }
@@ -630,4 +727,5 @@ module_platform_driver(mtk_cpufreq_hw_driver);
 
 MODULE_AUTHOR("Hector Yuan <hector.yuan@mediatek.com>");
 MODULE_DESCRIPTION("Mediatek cpufreq-hw driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL v2");

@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 BC1.2 charger type detection adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2022 MediaTek Inc.
  */
 
@@ -436,5 +445,6 @@ module_exit(mtk_ctd_exit);
 
 MODULE_AUTHOR("Gene Chen <gene_chen@richtek.com>");
 MODULE_DESCRIPTION("MTK CHARGER TYPE DETECT Driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(MTK_CTD_DRV_VERSION);

@@ -993,8 +993,9 @@ static int imgsensor_set_frame_interval(struct v4l2_subdev *sd,
 
 static int imgsensor_set_stream(struct v4l2_subdev *sd, int enable)
 {
-	int ret;
 	struct adaptor_ctx *ctx = to_ctx(sd);
+	bool was_awake;
+	int ret;
 
 	mutex_lock(&ctx->mutex);
 	if (ctx->is_streaming == enable) {
@@ -1004,6 +1005,7 @@ static int imgsensor_set_stream(struct v4l2_subdev *sd, int enable)
 		return 0;
 	}
 
+	was_awake = ctx->aov_pm_ops_flag;
 	if (enable) {
 #ifdef IMGSENSOR_USE_PM_FRAMEWORK
 		ret = pm_runtime_get_sync(ctx->dev);
@@ -1016,11 +1018,15 @@ static int imgsensor_set_stream(struct v4l2_subdev *sd, int enable)
 		 * Apply default & customized values
 		 * and then start streaming.
 		 */
+		if (!ctx->is_i2c_bus_scp)
+			adaptor_set_wakeup(ctx, true);
 		ret = imgsensor_start_streaming(ctx);
 		if (ret)
 			goto err_rpm_put;
 	} else {
 		imgsensor_stop_streaming(ctx);
+		/* HAL can keep the subdev open after releasing the stream. */
+		adaptor_set_wakeup(ctx, false);
 #ifdef IMGSENSOR_USE_PM_FRAMEWORK
 		pm_runtime_put(ctx->dev);
 #endif
@@ -1034,6 +1040,7 @@ static int imgsensor_set_stream(struct v4l2_subdev *sd, int enable)
 	return 0;
 
 err_rpm_put:
+	adaptor_set_wakeup(ctx, was_awake);
 #ifdef IMGSENSOR_USE_PM_FRAMEWORK
 	pm_runtime_put(ctx->dev);
 err_unlock:

@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 DRM V2 display core adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2021 MediaTek Inc.
  */
 
@@ -63,6 +72,11 @@
 #include "mtk_disp_gamma.h"
 #include "mtk_disp_aal.h"
 #include "mtk_disp_c3d.h"
+#include "mtk_disp_dither.h"
+#if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
+#include "mi_disp_ddic.h"
+#include "../n12/vis_display.h"
+#endif
 #include "mtk_disp_chist.h"
 #include "mtk_lease.h"
 #include "mtk_disp_oddmr/mtk_disp_oddmr.h"
@@ -1626,6 +1640,46 @@ err_alloc_submit_pq:
 	return MML_MODE_UNKNOWN;
 }
 
+static bool mtk_atomic_keeps_mml_layer(struct drm_atomic_state *state,
+				       struct drm_crtc_state *old_cs,
+				       struct drm_crtc_state *new_cs)
+{
+	struct mtk_crtc_state *old_mtk = to_mtk_crtc_state(old_cs);
+	struct mtk_crtc_state *new_mtk = to_mtk_crtc_state(new_cs);
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(new_cs->crtc);
+	struct drm_plane *plane;
+	enum mml_mode mode;
+
+	if (!new_cs->active || drm_atomic_crtc_needs_modeset(new_cs) ||
+	    mtk_crtc->mml_link_state == MML_IR_IDLE ||
+	    (new_mtk->prop_val[CRTC_PROP_USER_SCEN] & USER_SCEN_BLANK) ||
+	    old_mtk->prop_val[CRTC_PROP_DOZE_ACTIVE] !=
+	    new_mtk->prop_val[CRTC_PROP_DOZE_ACTIVE] ||
+	    old_mtk->prop_val[CRTC_PROP_DISP_MODE_IDX] !=
+	    new_mtk->prop_val[CRTC_PROP_DISP_MODE_IDX])
+		return false;
+
+	if (mtk_crtc->is_mml_dl && old_mtk->lye_state.mml_dl_lye &&
+	    old_mtk->lye_state.mml_dl_lye == new_mtk->lye_state.mml_dl_lye)
+		mode = MML_MODE_DIRECT_LINK;
+	else if (mtk_crtc->is_mml && old_mtk->lye_state.mml_ir_lye &&
+		 old_mtk->lye_state.mml_ir_lye == new_mtk->lye_state.mml_ir_lye)
+		mode = MML_MODE_RACING;
+	else
+		return false;
+
+	/* The commit lock serializes state swaps even for untouched planes. */
+	drm_for_each_plane_mask(plane, new_cs->crtc->dev,
+			       old_cs->plane_mask & new_cs->plane_mask) {
+		if (!drm_atomic_get_new_plane_state(state, plane) &&
+		    plane->state->visible &&
+		    to_mtk_plane_state(plane->state)->mml_mode == mode)
+			return true;
+	}
+
+	return false;
+}
+
 static void mtk_atomic_mml(struct drm_device *dev,
 	struct drm_atomic_state *state)
 {
@@ -1669,6 +1723,11 @@ static void mtk_atomic_mml(struct drm_device *dev,
 			}
 		}
 	}
+
+	/* An overlay-only update can leave the active video plane untouched. */
+	if (new_mode == MML_MODE_UNKNOWN &&
+	    mtk_atomic_keeps_mml_layer(state, old_cs, new_cs))
+		return;
 
 	/* return this function when CRTC's no plane to update and exist lye_state with mml lye config */
 	/* which imply mml_dl_lye does not change in this atomic_commit */
@@ -1715,7 +1774,11 @@ static void mtk_atomic_mml(struct drm_device *dev,
 
 	if (priv && priv->dpc_dev) {
 		if (mtk_crtc->mml_link_state == MML_DIRECT_LINKING &&
-		    !mtk_vidle_is_ff_enabled()) {
+		    !mtk_vidle_is_ff_enabled()
+#if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
+		    && !(is_mi_dev_support_nova() && vis_display_ops_requestDisableVidle())
+#endif
+		    ) {
 			CRTC_MMP_MARK((int)drm_crtc_index(crtc), enter_vidle,
 				mtk_crtc->mml_link_state, new_mode);
 			mtk_vidle_enable(true, priv);
@@ -2160,6 +2223,13 @@ static int mtk_atomic_commit(struct drm_device *drm,
 	ret = drm_atomic_helper_prepare_planes(drm, state);
 	if (ret)
 		return ret;
+
+	/* Consume explicit acquire fences before publishing the new state. */
+	ret = drm_atomic_helper_wait_for_fences(drm, state, true);
+	if (ret) {
+		drm_atomic_helper_unprepare_planes(drm, state);
+		return ret;
+	}
 
 	crtc_mask = mtk_atomic_crtc_mask(drm, state);
 
@@ -8676,6 +8746,83 @@ static int compare_mml_ddp(struct device *dev, int subcomponent, void *data)
 	return !subcomponent && compare_of(dev, data);
 }
 
+#if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
+static struct mtk_drm_private *g_nvt_drm_priv;
+
+static void nvt_set_idlemgr(bool en)
+{
+	struct mtk_drm_private *priv = READ_ONCE(g_nvt_drm_priv);
+
+	if (!priv || !priv->crtc[0])
+		return;
+	mtk_drm_set_idlemgr(priv->crtc[0], en ? 1 : 0, true);
+}
+
+static bool novatek_trig_off(bool en)
+{
+	struct mtk_drm_private *priv = READ_ONCE(g_nvt_drm_priv);
+	struct mtk_drm_crtc *mtk_crtc;
+
+	if (!priv || !priv->crtc[0])
+		return false;
+	mtk_crtc = to_mtk_crtc(priv->crtc[0]);
+	mtk_crtc->trig_off = en;
+	return en;
+}
+
+static int novatek_set_mtk_drm_mode(const char *name, int val)
+{
+	struct mtk_drm_private *priv = READ_ONCE(g_nvt_drm_priv);
+	enum MTK_DRM_HELPER_OPT opt;
+	int ret;
+
+	if (!name || !priv || !priv->crtc[0])
+		return -1;
+	if (!strcmp(name, "bypassPQALL")) {
+		disp_color_set_bypass(priv->crtc[0], val);
+		disp_ccorr_set_bypass(priv->crtc[0], val);
+		disp_gamma_set_bypass(priv->crtc[0], val);
+		disp_dither_set_bypass(priv->crtc[0], val);
+		disp_aal_set_bypass(priv->crtc[0], val);
+		disp_c3d_set_bypass(priv->crtc[0], val);
+		disp_tdshp_set_bypass(priv->crtc[0], val);
+		return 0;
+	}
+	if (!strcmp(name, "idlemgr")) {
+		nvt_set_idlemgr(val != 0);
+		return 0;
+	}
+	ret = mtk_drm_helper_set_opt_by_name(priv->helper_opt, name, val);
+	opt = mtk_drm_helper_name_to_opt(priv->helper_opt, name);
+	mtk_update_layering_opt_by_disp_opt(opt, val);
+	return ret;
+}
+
+static void nvt_drm_register_callbacks(struct mtk_drm_private *priv)
+{
+	if (!is_mi_dev_support_nova())
+		return;
+	WRITE_ONCE(g_nvt_drm_priv, priv);
+	vis_display_ops_set_idlemgr_notify(nvt_set_idlemgr);
+	vis_display_ops_trig_off_notify(novatek_trig_off);
+	vis_display_ops_set_mtk_drm_mode_notify(novatek_set_mtk_drm_mode);
+	vis_display_ops_send_mipi_cmd_notify(mi_disp_panel_ddic_send_cmd);
+	vis_display_ops_get_tricking_status_notify(mi_dsi_panel_chk_tricking_status);
+}
+
+static void nvt_drm_unregister_callbacks(void)
+{
+	if (!is_mi_dev_support_nova())
+		return;
+	vis_display_ops_set_idlemgr_notify(NULL);
+	vis_display_ops_trig_off_notify(NULL);
+	vis_display_ops_set_mtk_drm_mode_notify(NULL);
+	vis_display_ops_send_mipi_cmd_notify(NULL);
+	vis_display_ops_get_tricking_status_notify(NULL);
+	WRITE_ONCE(g_nvt_drm_priv, NULL);
+}
+#endif
+
 static int mtk_drm_bind(struct device *dev)
 {
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
@@ -8714,6 +8861,9 @@ static int mtk_drm_bind(struct device *dev)
 	ret = rothko_fod_register(drm);
 	if (ret)
 		dev_warn(dev, "failed to register Rothko FOD: %d\n", ret);
+#if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
+	nvt_drm_register_callbacks(private);
+#endif
 	DDPINFO("%s-\n", __func__);
 
 	return 0;
@@ -8729,6 +8879,9 @@ static void mtk_drm_unbind(struct device *dev)
 {
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
 
+#if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
+	nvt_drm_unregister_callbacks();
+#endif
 	rothko_fod_unregister(private->drm);
 	drm_dev_unregister(private->drm);
 	drm_dev_put(private->drm);
@@ -10326,4 +10479,5 @@ module_exit(mtk_drm_exit);
 MODULE_AUTHOR("YT SHEN <yt.shen@mediatek.com>");
 MODULE_DESCRIPTION("Mediatek SoC DRM driver");
 MODULE_IMPORT_NS("DMA_BUF");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL v2");

@@ -78,6 +78,9 @@
 #include "binder_pick.h"
 #include "binder_netlink.h"
 #include "binder_internal.h"
+#if IS_ENABLED(CONFIG_REKERNEL_X)
+#include "../rekernel_x/rkx.h"
+#endif
 #include "binder_trace.h"
 #include <trace/hooks/binder.h>
 
@@ -3098,16 +3101,19 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		if (enqueue_task)
 			binder_enqueue_work_ilocked(&t->work, &proc->todo);
 	} else {
-		if ((t->flags & TF_UPDATE_TXN) && frozen) {
+		if ((t->flags & TF_UPDATE_TXN) && frozen)
 			t_outdated = binder_find_outdated_transaction_ilocked(t,
 									      &node->async_todo);
-			if (t_outdated) {
-				binder_debug(BINDER_DEBUG_TRANSACTION,
-					     "txn %d supersedes %d\n",
-					     t->debug_id, t_outdated->debug_id);
-				list_del_init(&t_outdated->work.entry);
-				proc->outstanding_txns--;
-			}
+#if IS_ENABLED(CONFIG_REKERNEL_X)
+		else if (!frozen)
+			t_outdated = rkx_find_outdated_transaction(t, proc, &node->async_todo);
+#endif
+		if (t_outdated) {
+			binder_debug(BINDER_DEBUG_TRANSACTION,
+				     "txn %d supersedes %d\n",
+				     t->debug_id, t_outdated->debug_id);
+			list_del_init(&t_outdated->work.entry);
+			proc->outstanding_txns--;
 		}
 		trace_android_vh_binder_special_task(t, proc, thread,
 			&t->work, &node->async_todo, !oneway, &enqueue_task);

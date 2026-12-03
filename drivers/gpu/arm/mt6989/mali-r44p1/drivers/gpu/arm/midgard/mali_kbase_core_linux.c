@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * Mali Immortalis-G720 r44p1 CSF GPU driver ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  *
  * (C) COPYRIGHT 2010-2023 ARM Limited. All rights reserved.
  *
@@ -6363,6 +6372,7 @@ static void __exit kbase_driver_exit(void)
 module_init(kbase_driver_init);
 module_exit(kbase_driver_exit);
 #endif
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(MALI_RELEASE_NAME " (UK version " \
 		__stringify(BASE_UK_VERSION_MAJOR) "." \

@@ -227,4 +227,10 @@ config EXTCON_RTK_TYPE_C
 	  The DHC (Digital Home Hub) RTD series SoC contains a type c module.
 	  This driver will detect the status of the type-c port.
 
+config EXTCON_MTK_USB
+	tristate "MediaTek USB Extcon & Type-C Dual-Role Driver"
+	depends on EXTCON && USB_ROLE_SWITCH && TCPC_CLASS
+	help
+	  MediaTek Type-C USB role-switch and OTG 5V VBUS bridge for MT6989.
+
 endif

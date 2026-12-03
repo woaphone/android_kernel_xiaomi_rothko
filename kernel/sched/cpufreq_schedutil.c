@@ -5,8 +5,10 @@
  * Copyright (C) 2016, Intel Corporation
  * Author: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
  */
+#include <linux/of.h>
 #include <uapi/linux/sched/types.h>
 #include <trace/hooks/sched.h>
+#include "mt6989_opp_capacity.h"
 #include "sched.h"
 
 #define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 8)
@@ -14,6 +16,8 @@
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
 	unsigned int		rate_limit_us;
+	unsigned int		up_rate_limit_us;
+	unsigned int		down_rate_limit_us;
 };
 
 struct sugov_policy {
@@ -27,6 +31,8 @@ struct sugov_policy {
 	s64			freq_update_delay_ns;
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
+	bool			extended;
+	struct mt6989_opp_capacity_domain opp_capacity;
 
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct			irq_work irq_work;
@@ -59,6 +65,7 @@ struct sugov_cpu {
 };
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
+static struct cpufreq_governor sugov_ext_gov;
 
 /************************ Governor internals ***********************/
 
@@ -106,7 +113,28 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
+	if (sg_policy->extended) {
+		struct sugov_tunables *tunables = sg_policy->tunables;
+		unsigned int up_rate = READ_ONCE(tunables->up_rate_limit_us);
+		unsigned int down_rate = READ_ONCE(tunables->down_rate_limit_us);
+
+		return delta_ns >= (s64)min(up_rate, down_rate) * NSEC_PER_USEC;
+	}
+
 	return delta_ns >= sg_policy->freq_update_delay_ns;
+}
+
+static bool sugov_ext_rate_limited(struct sugov_policy *sg_policy, u64 time,
+				  unsigned int next_freq)
+{
+	struct sugov_tunables *tunables = sg_policy->tunables;
+	s64 delta_ns = time - sg_policy->last_freq_update_time;
+	unsigned int rate_us;
+
+	rate_us = next_freq > sg_policy->next_freq ?
+		  READ_ONCE(tunables->up_rate_limit_us) :
+		  READ_ONCE(tunables->down_rate_limit_us);
+	return delta_ns < (s64)rate_us * NSEC_PER_USEC;
 }
 
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
@@ -126,6 +154,9 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
 			return false;
 	} else if (sg_policy->next_freq == next_freq) {
+		return false;
+	} else if (sg_policy->extended &&
+		   sugov_ext_rate_limited(sg_policy, time, next_freq)) {
 		return false;
 	}
 
@@ -169,6 +200,25 @@ unsigned long get_capacity_ref_freq(struct cpufreq_policy *policy)
 	return policy->cur + (policy->cur >> 2);
 }
 
+static unsigned int sugov_ext_map_freq(struct sugov_policy *sg_policy,
+				       unsigned long util, unsigned long max,
+				       unsigned int ref_freq)
+{
+	const struct mt6989_opp_capacity_domain *domain = &sg_policy->opp_capacity;
+	unsigned long capacity;
+	unsigned int index;
+
+	if (!domain->nr_opps)
+		return map_util_freq(util, ref_freq, max);
+
+	capacity = DIV_ROUND_UP(util * domain->opps[0].capacity, max);
+	for (index = domain->nr_opps - 1; index > 0; index--)
+		if (domain->opps[index].capacity >= capacity)
+			break;
+
+	return domain->opps[index].frequency;
+}
+
 /**
  * get_next_freq - Compute a new frequency for a given cpufreq policy.
  * @sg_policy: schedutil policy object to compute the new frequency for.
@@ -201,6 +251,14 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	freq = get_capacity_ref_freq(policy);
 	trace_android_vh_map_util_freq(util, freq, max, &next_freq, policy,
 			&sg_policy->need_freq_update);
+	if (sg_policy->extended) {
+		if (!next_freq)
+			next_freq = sugov_ext_map_freq(sg_policy, util, max, freq);
+
+		return cpufreq_driver_resolve_freq_relation(policy, next_freq,
+							    CPUFREQ_RELATION_L);
+	}
+
 	if (next_freq)
 		freq = next_freq;
 	else
@@ -583,7 +641,7 @@ static void sugov_irq_work(struct irq_work *irq_work)
 
 /************************** sysfs interface ************************/
 
-static struct sugov_tunables *global_tunables;
+static struct sugov_tunables *global_tunables[2];
 static DEFINE_MUTEX(global_tunables_lock);
 
 static inline struct sugov_tunables *to_sugov_tunables(struct gov_attr_set *attr_set)
@@ -624,6 +682,54 @@ static struct attribute *sugov_attrs[] = {
 };
 ATTRIBUTE_GROUPS(sugov);
 
+static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
+{
+	return sysfs_emit(buf, "%u\n",
+			  READ_ONCE(to_sugov_tunables(attr_set)->up_rate_limit_us));
+}
+
+static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
+				     const char *buf, size_t count)
+{
+	unsigned int rate_us;
+	int ret = kstrtouint(buf, 10, &rate_us);
+
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(to_sugov_tunables(attr_set)->up_rate_limit_us, rate_us);
+	return count;
+}
+
+static ssize_t down_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
+{
+	return sysfs_emit(buf, "%u\n",
+			  READ_ONCE(to_sugov_tunables(attr_set)->down_rate_limit_us));
+}
+
+static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
+				       const char *buf, size_t count)
+{
+	unsigned int rate_us;
+	int ret = kstrtouint(buf, 10, &rate_us);
+
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(to_sugov_tunables(attr_set)->down_rate_limit_us, rate_us);
+	return count;
+}
+
+static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
+static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
+
+static struct attribute *sugov_ext_attrs[] = {
+	&up_rate_limit_us.attr,
+	&down_rate_limit_us.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(sugov_ext);
+
 static void sugov_tunables_free(struct kobject *kobj)
 {
 	struct gov_attr_set *attr_set = to_gov_attr_set(kobj);
@@ -639,7 +745,36 @@ static const struct kobj_type sugov_tunables_ktype = {
 
 /********************** cpufreq governor interface *********************/
 
-static struct cpufreq_governor schedutil_gov;
+static const struct kobj_type sugov_ext_tunables_ktype = {
+	.default_groups = sugov_ext_groups,
+	.sysfs_ops = &governor_sysfs_ops,
+	.release = &sugov_tunables_free,
+};
+
+static void sugov_ext_init_capacity(struct sugov_policy *sg_policy)
+{
+	struct mt6989_opp_capacity_table table;
+	struct of_phandle_args args;
+	struct device_node *node;
+	unsigned int domain;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT) ||
+	    !sg_policy->extended)
+		return;
+
+	node = of_get_cpu_node(sg_policy->policy->cpu, NULL);
+	ret = of_parse_phandle_with_args(node, "performance-domains",
+					 "#performance-domain-cells", 0, &args);
+	of_node_put(node);
+	if (ret)
+		return;
+
+	domain = args.args[0];
+	of_node_put(args.np);
+	if (domain < MT6989_NR_DOMAINS && !mt6989_opp_capacity_read(&table))
+		sg_policy->opp_capacity = table.domains[domain];
+}
 
 static struct sugov_policy *sugov_policy_alloc(struct cpufreq_policy *policy)
 {
@@ -733,15 +868,15 @@ static struct sugov_tunables *sugov_tunables_alloc(struct sugov_policy *sg_polic
 	if (tunables) {
 		gov_attr_set_init(&tunables->attr_set, &sg_policy->tunables_hook);
 		if (!have_governor_per_policy())
-			global_tunables = tunables;
+			global_tunables[sg_policy->extended] = tunables;
 	}
 	return tunables;
 }
 
-static void sugov_clear_global_tunables(void)
+static void sugov_clear_global_tunables(struct sugov_policy *sg_policy)
 {
 	if (!have_governor_per_policy())
-		global_tunables = NULL;
+		global_tunables[sg_policy->extended] = NULL;
 }
 
 static int sugov_init(struct cpufreq_policy *policy)
@@ -766,17 +901,22 @@ static int sugov_init(struct cpufreq_policy *policy)
 	if (ret)
 		goto free_sg_policy;
 
+	sg_policy->extended = IS_ENABLED(CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT) &&
+			      policy->governor == &sugov_ext_gov;
+	sugov_ext_init_capacity(sg_policy);
+
 	mutex_lock(&global_tunables_lock);
 
-	if (global_tunables) {
+	tunables = global_tunables[sg_policy->extended];
+	if (tunables) {
 		if (WARN_ON(have_governor_per_policy())) {
 			ret = -EINVAL;
 			goto stop_kthread;
 		}
 		policy->governor_data = sg_policy;
-		sg_policy->tunables = global_tunables;
+		sg_policy->tunables = tunables;
 
-		gov_attr_set_get(&global_tunables->attr_set, &sg_policy->tunables_hook);
+		gov_attr_set_get(&tunables->attr_set, &sg_policy->tunables_hook);
 		goto out;
 	}
 
@@ -787,13 +927,17 @@ static int sugov_init(struct cpufreq_policy *policy)
 	}
 
 	tunables->rate_limit_us = cpufreq_policy_transition_delay_us(policy);
+	tunables->up_rate_limit_us = tunables->rate_limit_us;
+	tunables->down_rate_limit_us = tunables->rate_limit_us;
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
 
-	ret = kobject_init_and_add(&tunables->attr_set.kobj, &sugov_tunables_ktype,
+	ret = kobject_init_and_add(&tunables->attr_set.kobj,
+				   sg_policy->extended ? &sugov_ext_tunables_ktype :
+							 &sugov_tunables_ktype,
 				   get_governor_parent_kobj(policy), "%s",
-				   schedutil_gov.name);
+				   policy->governor->name);
 	if (ret)
 		goto fail;
 
@@ -809,7 +953,7 @@ out:
 fail:
 	kobject_put(&tunables->attr_set.kobj);
 	policy->governor_data = NULL;
-	sugov_clear_global_tunables();
+	sugov_clear_global_tunables(sg_policy);
 
 stop_kthread:
 	sugov_kthread_stop(sg_policy);
@@ -836,7 +980,7 @@ static void sugov_exit(struct cpufreq_policy *policy)
 	count = gov_attr_set_put(&tunables->attr_set, &sg_policy->tunables_hook);
 	policy->governor_data = NULL;
 	if (!count)
-		sugov_clear_global_tunables();
+		sugov_clear_global_tunables(sg_policy);
 
 	mutex_unlock(&global_tunables_lock);
 
@@ -864,7 +1008,8 @@ static int sugov_start(struct cpufreq_policy *policy)
 
 	if (policy_is_shared(policy))
 		uu = sugov_update_shared;
-	else if (policy->fast_switch_enabled && cpufreq_driver_has_adjust_perf())
+	else if (!sg_policy->extended && policy->fast_switch_enabled &&
+		 cpufreq_driver_has_adjust_perf())
 		uu = sugov_update_single_perf;
 	else
 		uu = sugov_update_single_freq;
@@ -929,16 +1074,36 @@ static struct cpufreq_governor schedutil_gov = {
 	.limits			= sugov_limits,
 };
 
+#ifdef CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT
+static struct cpufreq_governor sugov_ext_gov = {
+	.name			= "sugov_ext",
+	.owner			= THIS_MODULE,
+	.flags			= CPUFREQ_GOV_DYNAMIC_SWITCHING,
+	.init			= sugov_init,
+	.exit			= sugov_exit,
+	.start			= sugov_start,
+	.stop			= sugov_stop,
+	.limits			= sugov_limits,
+};
+
+cpufreq_governor_init(sugov_ext_gov);
+#endif
+
 #ifdef CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
 struct cpufreq_governor *cpufreq_default_governor(void)
 {
+	if (IS_ENABLED(CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT))
+		return &sugov_ext_gov;
+
 	return &schedutil_gov;
 }
 #endif
 
 bool sugov_is_governor(struct cpufreq_policy *policy)
 {
-	return policy->governor == &schedutil_gov;
+	return policy->governor == &schedutil_gov ||
+	       (IS_ENABLED(CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT) &&
+		policy->governor == &sugov_ext_gov);
 }
 
 cpufreq_governor_init(schedutil_gov);

@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: WL2868C camera LDO PMIC driver written for rothko 6.18 by woaphone.
+ */
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -6,6 +10,7 @@
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/regulator/of_regulator.h>
+#include <linux/rothko_hwid.h>
 
 #define WL2868C_I2C_ADDR	0x2f
 #define WL2868C_PRODUCT_ID	0x00
@@ -42,6 +47,14 @@ static int wl2868c_probe(struct i2c_client *client)
 	unsigned int id, seen = 0;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko wl2868c: xiwangnibuyaoqipianwo woxiangxinnide\n");
+		}
+	}
 	/*
 	 * The factory DT uses 0x35 for the shared LDO binding, but the
 	 * factory WL2868C driver transfers at 0x2f. Keep the DT client for
@@ -143,4 +156,5 @@ static struct i2c_driver wl2868c_driver = {
 module_i2c_driver(wl2868c_driver);
 
 MODULE_DESCRIPTION("WL2868C camera regulators for the Xiaomi factory DT");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

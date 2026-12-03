@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 AFE PCM audio engine ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  *  Mediatek ALSA SoC AFE platform driver for 6989
  *
  *  Copyright (c) 2023 MediaTek Inc.
@@ -10286,4 +10295,5 @@ module_platform_driver(mt6989_afe_pcm_driver);
 
 MODULE_DESCRIPTION("Mediatek ALSA SoC AFE platform driver for 6989");
 MODULE_AUTHOR("Shane Chien <shane.chien@mediatek.com>");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

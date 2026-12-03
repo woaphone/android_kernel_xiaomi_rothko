@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: TMS THN31 NFC driver rebuilt for rothko 6.18 by woaphone.
+ */
 /* Rothko transport based on the TsingTeng MicroSystem THN31 driver (2022). */
 #include <linux/atomic.h>
 #include <linux/delay.h>
@@ -18,6 +22,7 @@
 #include <linux/spi/spi.h>
 #include <linux/sysfs.h>
 #include <linux/uaccess.h>
+#include <linux/rothko_hwid.h>
 
 #define THN31_BUFSIZE	4096
 #define THN31_POWER	_IOW(0xe9, 1, long)
@@ -545,11 +550,20 @@ static long thn31_spi_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	host = ese->spi->controller->dev.parent;
 	switch (cmd) {
 	case THN31_SPI_ESE_POWER:
-		if (arg != THN31_SPI_VEN_ON && arg != THN31_SPI_VEN_OFF) {
+		/* libmigpese uses 0/1; the TEE transport uses 10/11. */
+		switch (arg) {
+		case 0:
+		case THN31_SPI_VEN_ON:
+			thn31_spi_set_ven(ese, true);
+			break;
+		case 1:
+		case THN31_SPI_VEN_OFF:
+			thn31_spi_set_ven(ese, false);
+			break;
+		default:
 			ret = -ENOIOCTLCMD;
 			break;
 		}
-		thn31_spi_set_ven(ese, arg == THN31_SPI_VEN_ON);
 		break;
 	case THN31_SPI_CLK_ON:
 		if (ese->clock_users == UINT_MAX) {
@@ -765,6 +779,14 @@ static int __init thn31_init(void)
 {
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyousuiranwozhidaowobushidiyiyebushiweiyi\n");
+		}
+	}
 	ret = i2c_add_driver(&thn31_driver);
 	if (ret)
 		return ret;
@@ -783,4 +805,5 @@ static void __exit thn31_exit(void)
 module_exit(thn31_exit);
 
 MODULE_DESCRIPTION("Rothko TsingTeng THN31 NFC and eSE transports");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

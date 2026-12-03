@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 basic charger policy adapted for rothko 6.18 by woaphone.
+ */
+/*
  * Copyright (c) 2019 MediaTek Inc.
  */
 
@@ -58,6 +62,8 @@
 #include <linux/reboot.h>
 
 #include "mtk_charger.h"
+#include "rothko_pd_cp.h"
+#include <linux/rothko_hwid.h>
 
 static int _uA_to_mA(int uA)
 {
@@ -264,6 +270,13 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 	}
 
 	sc_select_charging_current(info, pdata);
+
+	{
+		int stock_ua = rothko_pd_cp_stock_buck_limit_ua(info);
+
+		if (stock_ua >= 0 && stock_ua < pdata->charging_current_limit)
+			pdata->charging_current_limit = stock_ua;
+	}
 
 	if (pdata->thermal_charging_current_limit != -1) {
 		if (pdata->thermal_charging_current_limit <=
@@ -726,6 +739,14 @@ static int hvdvchg2_dev_event(struct notifier_block *nb, unsigned long event,
 int mtk_basic_charger_init(struct mtk_charger *info)
 {
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko basic_chg: I believe emm, I just want 99 with her\n");
+		}
+	}
 	info->algo.do_algorithm = do_algorithm;
 	info->algo.enable_charging = enable_charging;
 	info->algo.do_event = charger_dev_event;

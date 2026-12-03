@@ -1721,6 +1721,34 @@ static const struct file_operations cmdq_test_fops = {
 	.write = cmdq_test_write,
 };
 
+static bool cmdq_test_shares_imgsys_thread(struct device_node *test)
+{
+	struct of_phandle_args test_chan, img_chan;
+	struct device_node *imgsys;
+	bool shared = false;
+	int i;
+
+	imgsys = of_find_compatible_node(NULL, NULL, "mediatek,imgsys-isp7sp-mt6989");
+	if (!imgsys)
+		return false;
+	if (!of_device_is_available(imgsys) ||
+	    of_parse_phandle_with_args(test, "mboxes", "#mbox-cells", 0, &test_chan))
+		goto put_imgsys;
+
+	for (i = 0; !of_parse_phandle_with_args(imgsys, "mboxes", "#mbox-cells",
+						 i, &img_chan); i++) {
+		shared = test_chan.np == img_chan.np && test_chan.args_count &&
+			 img_chan.args_count && test_chan.args[0] == img_chan.args[0];
+		of_node_put(img_chan.np);
+		if (shared)
+			break;
+	}
+	of_node_put(test_chan.np);
+put_imgsys:
+	of_node_put(imgsys);
+	return shared;
+}
+
 static int cmdq_test_probe(struct platform_device *pdev)
 {
 	struct cmdq_test	*test;
@@ -1729,6 +1757,11 @@ static int cmdq_test_probe(struct platform_device *pdev)
 	struct resource		res;
 	struct dentry		*dir;
 	s32			i, ret;
+
+	if (cmdq_test_shares_imgsys_thread(pdev->dev.of_node)) {
+		dev_info(&pdev->dev, "leaving shared GCE thread to ISP\n");
+		return -ENODEV;
+	}
 
 	test = devm_kzalloc(&pdev->dev, sizeof(*test), GFP_KERNEL);
 	if (!test)

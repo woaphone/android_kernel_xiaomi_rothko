@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 ECCCI DPMAIF 5G modem transport ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (C) 2016 MediaTek Inc.
  */
 
@@ -3320,5 +3329,6 @@ module_exit(ccci_dpmaif_exit);
 
 MODULE_AUTHOR("ccci");
 MODULE_DESCRIPTION("ccci dpmaif driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 

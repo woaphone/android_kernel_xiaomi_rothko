@@ -139,7 +139,9 @@ static void transceiver_super_notify_func(struct sensor_comm_notify *n,
 static bool transceiver_wakeup_check(uint8_t action, uint8_t sensor_type)
 {
 	/*
-	 * oneshot proximity tiledetect should wakeup source when data action
+	 * Rothko's sensor HAL marks IDs 105 (screen_down), 108 (als_raw)
+	 * and 110 (offhand) as non-wakeup. The upstream private enum names
+	 * for those IDs describe different sensors on other boards.
 	 */
 	if (action == DATA_ACTION && (sensor_type == SENSOR_TYPE_PROXIMITY ||
 			sensor_type == SENSOR_TYPE_STEP_DETECTOR ||
@@ -157,11 +159,8 @@ static bool transceiver_wakeup_check(uint8_t action, uint8_t sensor_type)
 			sensor_type == SENSOR_TYPE_LUX_AOD ||
 			sensor_type == SENSOR_TYPE_PICKUP_DETECT ||
 			sensor_type == SENSOR_TYPE_FP_DISPLAY ||
-			sensor_type == SENSOR_TYPE_HOLSTER_HALL ||
 			sensor_type == SENSOR_TYPE_PHONE_PROX ||
 			sensor_type == SENSOR_TYPE_GESTURE_PROX ||
-			sensor_type == SENSOR_TYPE_FOLD_STATE ||
-			sensor_type == SENSOR_TYPE_REAR_PROXIMITY ||
 			sensor_type == SENSOR_TYPE_AMBIENTE_PROX ||
 			sensor_type == SENSOR_TYPE_AP_TIMER ||
 			sensor_type == SENSOR_TYPE_POCKET ||
@@ -289,10 +288,11 @@ static void transceiver_report(struct transceiver_device *dev,
 			action == TEMP_ACTION)
 		transceiver_update_config(dev, event, payload_len);
 
+	if (need_wakeup)
+		__pm_wakeup_event(dev->wakeup_src, 250);
+
 	do {
 		if (action != FLUSH_ACTION) {
-			if (need_wakeup)
-				__pm_wakeup_event(dev->wakeup_src, 250);
 			ret = manager->report(manager, event);
 		} else {
 			/*

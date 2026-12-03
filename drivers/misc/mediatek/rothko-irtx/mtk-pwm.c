@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 IRTX hardware PWM provider written for rothko 6.18 by woaphone.
+ */
+/*
  * Copyright (c) 2019 MediaTek Inc.
  * MT6989 memory-mode port of the MediaTek pwm_v2 HAL.
  */
@@ -20,6 +24,7 @@
 #include <linux/slab.h>
 
 #include "mtk-pwm.h"
+#include <linux/rothko_hwid.h>
 
 #define PWM_ENABLE		0x00
 #define PWM_CHANNEL(n)		(0x100 * ((n) + 1))
@@ -185,6 +190,14 @@ static int mtk_rothko_pwm_probe(struct platform_device *pdev)
 	u32 version;
 	int ret, i;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko pwm: weiyidepengyou danshiwozhendeshishikekedouzaixiangni\n");
+		}
+	}
 	if (of_property_read_u32(np, "mediatek,pwm-version", &version) ||
 	    version != PWM_VERSION_MT6989)
 		return -ENODEV;
@@ -251,4 +264,5 @@ module_platform_driver(mtk_rothko_pwm_driver);
 
 MODULE_AUTHOR("Chun-Hung Wu");
 MODULE_DESCRIPTION("MediaTek MT6989 memory-mode PWM controller");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

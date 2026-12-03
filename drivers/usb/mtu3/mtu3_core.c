@@ -354,10 +354,9 @@ void mtu3_start(struct mtu3 *mtu)
 {
 	void __iomem *mbase = mtu->mac_base;
 
+	mtu3_dev_power_on(mtu);
 	dev_dbg(mtu->dev, "%s devctl 0x%x\n", __func__,
 		mtu3_readl(mbase, U3D_DEVICE_CONTROL));
-
-	mtu3_dev_power_on(mtu);
 	mtu3_csr_init(mtu);
 	ssusb_set_force_vbus(mtu->ssusb, true);
 	mtu3_set_speed(mtu, mtu->speed);

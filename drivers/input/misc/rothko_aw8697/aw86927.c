@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Awinic AW86927 haptic motor driver for rothko 6.18 by woaphone.
+ */
+/*
  * Copyright (C) 2025 Griffin Kroah-Hartman <griffin.kroah@fairphone.com>
  *
  * Partially based on vendor driver:
@@ -24,6 +28,9 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
+
+#include "../rothko-haptic-rtp.h"
+#include <linux/rothko_hwid.h>
 
 #define AW86927_RSTCFG_REG			0x00
 #define AW86927_RSTCFG_SOFTRST			0xaa
@@ -59,7 +66,6 @@
 #define AW86927_MAX_EFFECTS		32
 #define AW86927_RTP_QUEUE_SIZE		8192
 #define AW86927_RTP_CHUNK_SIZE		128
-#define AW86927_WAVE_CUSTOM		U8_MAX
 #define AW86927_RAM_FIRMWARE		"aw8697_haptic.bin"
 
 #define AW86927_PLAYCFG2_REG			0x07
@@ -224,9 +230,11 @@ struct aw86927_data {
 	int playing_id;
 	u32 f0_value;
 	u32 custom_wave_id, rtp_period, rtp_epoch, rtp_space;
+	const struct firmware *rtp_firmware;
+	size_t rtp_pos;
 	u8 rtp_gain;
 	bool rtp_armed, rtp_requested, rtp_active, rtp_eof;
-	bool running, loop, play_pending, gain_pending;
+	bool running, loop, rtp_effect, play_pending, gain_pending;
 };
 
 static const struct regmap_config aw86927_regmap_config = {
@@ -349,6 +357,8 @@ static int aw86927_rtp_clear(struct aw86927_data *haptics)
 	haptics->rtp_armed = false;
 	haptics->rtp_requested = false;
 	haptics->rtp_active = false;
+	release_firmware(haptics->rtp_firmware);
+	haptics->rtp_firmware = NULL;
 	WRITE_ONCE(haptics->rtp_eof, false);
 	WRITE_ONCE(haptics->rtp_epoch, haptics->rtp_epoch + 1);
 	kfifo_reset(&haptics->rtp_queue);
@@ -363,27 +373,35 @@ static int aw86927_rtp_clear(struct aw86927_data *haptics)
 
 static int aw86927_rtp_feed(struct aw86927_data *haptics)
 {
+	const struct firmware *fw = haptics->rtp_firmware;
 	u8 samples[AW86927_RTP_CHUNK_SIZE];
-	unsigned int status, count, budget;
+	size_t remaining = fw ? fw->size - haptics->rtp_pos : kfifo_len(&haptics->rtp_queue);
+	unsigned int status, count;
 	int ret;
 
-	budget = kfifo_len(&haptics->rtp_queue);
-	while (budget) {
+	while (remaining) {
+		const u8 *data = samples;
+
 		ret = regmap_read(haptics->regmap, AW86927_SYSST_REG, &status);
 		if (ret)
 			return ret;
 		if (status & AW86927_SYSST_FF_AFS)
 			break;
-		count = min3(budget, haptics->rtp_period, (u32)sizeof(samples));
-		count = kfifo_out(&haptics->rtp_queue, samples, count);
-		ret = regmap_noinc_write(haptics->regmap, AW86927_RTPDATA_REG,
-					 samples, count);
+		count = min_t(size_t, remaining, min_t(size_t, haptics->rtp_period,
+						       sizeof(samples)));
+		if (fw)
+			data = fw->data + haptics->rtp_pos;
+		else
+			count = kfifo_out(&haptics->rtp_queue, samples, count);
+		ret = regmap_noinc_write(haptics->regmap, AW86927_RTPDATA_REG, data, count);
 		if (ret)
 			return ret;
-		budget -= count;
+		if (fw)
+			haptics->rtp_pos += count;
+		remaining -= count;
 	}
 	aw86927_rtp_wake(haptics);
-	if (haptics->rtp_eof && kfifo_is_empty(&haptics->rtp_queue))
+	if (!remaining && (fw || haptics->rtp_eof))
 		return regmap_set_bits(haptics->regmap, AW86927_SYSINTM_REG,
 				       AW86927_SYSINTM_FF_AEM);
 	return 0;
@@ -397,10 +415,13 @@ static int aw86927_rtp_kick(struct aw86927_data *haptics)
 
 	if (!haptics->rtp_requested)
 		return 0;
-	if (haptics->rtp_active)
-		return aw86927_rtp_feed(haptics);
-	if (kfifo_is_empty(&haptics->rtp_queue) ||
-	    (!haptics->rtp_eof && kfifo_len(&haptics->rtp_queue) < 4 * haptics->rtp_period))
+	if (haptics->rtp_active) {
+		ret = regmap_clear_bits(map, AW86927_SYSINTM_REG, AW86927_SYSINTM_FF_AEM);
+		return ret ?: aw86927_rtp_feed(haptics);
+	}
+	if (!haptics->rtp_firmware &&
+	    (kfifo_is_empty(&haptics->rtp_queue) ||
+	     (!haptics->rtp_eof && kfifo_len(&haptics->rtp_queue) < haptics->rtp_period)))
 		return 0;
 
 	ret = aw86927_stop(haptics);
@@ -535,7 +556,7 @@ static ssize_t custom_wave_show(struct device *dev, struct device_attribute *att
 	mutex_lock(&haptics->io_lock);
 	ret = aw86927_prepare_waveforms(haptics);
 	if (!ret)
-		ret = sysfs_emit(buf, "period_size=%u;\nmax_size=%u;free_size=%u;\ncustom_wave_id=%u;\n",
+		ret = sysfs_emit(buf, "period_size=%u;max_size=%u;free_size=%u;custom_wave_id=%u;",
 				 haptics->rtp_period, AW86927_RTP_QUEUE_SIZE,
 				 kfifo_avail(&haptics->rtp_queue), haptics->custom_wave_id);
 	mutex_unlock(&haptics->io_lock);
@@ -555,22 +576,23 @@ static ssize_t custom_wave_store(struct device *dev, struct device_attribute *at
 		return -EMSGSIZE;
 	mutex_lock(&haptics->io_lock);
 	epoch = haptics->rtp_epoch;
-	while (haptics->rtp_armed && haptics->rtp_epoch == epoch &&
-	       !haptics->rtp_eof && kfifo_avail(&haptics->rtp_queue) < count) {
+	while (haptics->rtp_armed && !haptics->rtp_firmware &&
+	       haptics->rtp_epoch == epoch && kfifo_avail(&haptics->rtp_queue) < count) {
 		mutex_unlock(&haptics->io_lock);
 		ret = wait_event_interruptible_timeout(haptics->rtp_wait,
-			READ_ONCE(haptics->rtp_epoch) != epoch || READ_ONCE(haptics->rtp_eof) ||
+			READ_ONCE(haptics->rtp_epoch) != epoch ||
 			READ_ONCE(haptics->rtp_space) >= count, msecs_to_jiffies(1000));
 		if (ret <= 0)
 			return ret ?: -ETIMEDOUT;
 		mutex_lock(&haptics->io_lock);
 	}
-	if (!haptics->rtp_armed || haptics->rtp_epoch != epoch || haptics->rtp_eof) {
+	if (!haptics->rtp_armed || haptics->rtp_firmware || haptics->rtp_epoch != epoch) {
 		ret = -EPIPE;
 		goto unlock;
 	}
 	kfifo_in(&haptics->rtp_queue, buf, count);
-	WRITE_ONCE(haptics->rtp_eof, count < haptics->rtp_period || count % haptics->rtp_period);
+	if (count % haptics->rtp_period)
+		haptics->rtp_eof = true;
 	aw86927_rtp_wake(haptics);
 	ret = aw86927_rtp_kick(haptics);
 	if (ret)
@@ -597,12 +619,8 @@ static int aw86927_upload(struct input_dev *dev, struct ff_effect *effect,
 {
 	struct aw86927_data *haptics = input_get_drvdata(dev);
 	s16 selector;
-	u8 wave;
+	u16 duration;
 	int ret;
-
-	ret = aw86927_prepare_waveforms(haptics);
-	if (ret)
-		return ret;
 
 	if (effect->type == FF_PERIODIC) {
 		if (effect->u.periodic.waveform != FF_CUSTOM ||
@@ -610,29 +628,46 @@ static int aw86927_upload(struct input_dev *dev, struct ff_effect *effect,
 			return -EINVAL;
 		if (get_user(selector, effect->u.periodic.custom_data))
 			return -EFAULT;
-		if (selector < 0)
+		if (selector < 0 || selector > haptics->custom_wave_id)
 			return -EINVAL;
-		if (selector >= haptics->effect_boundary)
-			return -EOPNOTSUPP;
-		wave = selector + 1;
 	} else {
 		/* Xiaomi reserves the next RAM entry for sustained vibration. */
-		wave = haptics->effect_boundary + 1;
+		selector = haptics->effect_boundary;
 	}
-	if (wave > haptics->wave_count)
-		return -EINVAL;
 
-	/* HyperOS reads the selected RAM effect's duration back in seconds/ms. */
+	mutex_lock(&haptics->io_lock);
+	ret = aw86927_prepare_waveforms(haptics);
+	if (ret)
+		goto out;
+
+	if (effect->type != FF_PERIODIC || selector < haptics->effect_boundary) {
+		if (selector >= haptics->wave_count) {
+			ret = -EINVAL;
+			goto out;
+		}
+		duration = haptics->ram_duration_ms[selector];
+	} else {
+		/* The stock HAL reads a 30-second limit for streaming effects. */
+		duration = 30000;
+	}
 	if (effect->type == FF_PERIODIC && effect->u.periodic.custom_len >= 3) {
-		u16 duration = haptics->ram_duration_ms[wave - 1];
-		s16 custom[] = { wave - 1, duration / 1000, duration % 1000 };
+		s16 custom[] = { selector, duration / 1000, duration % 1000 };
 
-		if (copy_to_user(effect->u.periodic.custom_data, custom, sizeof(custom)))
-			return -EFAULT;
+		if (copy_to_user(effect->u.periodic.custom_data, custom, sizeof(custom))) {
+			ret = -EFAULT;
+			goto out;
+		}
 	}
-
-	WRITE_ONCE(haptics->waveform[effect->id], wave);
-	return 0;
+	if (selector == haptics->custom_wave_id) {
+		ret = aw86927_rtp_clear(haptics);
+		if (ret)
+			goto out;
+		haptics->rtp_armed = true;
+	}
+	WRITE_ONCE(haptics->waveform[effect->id], selector + 1);
+out:
+	mutex_unlock(&haptics->io_lock);
+	return ret;
 }
 
 /* Xiaomi's AW86927 force-feedback values use a biased gain scale. */
@@ -674,6 +709,8 @@ static int aw86927_playback(struct input_dev *dev, int id, int value)
 	}
 	haptics->playing_id = value > 0 ? id : -1;
 	haptics->selected_wave = READ_ONCE(haptics->waveform[id]);
+	haptics->rtp_effect = effect->type == FF_PERIODIC &&
+			     haptics->selected_wave > haptics->effect_boundary;
 	haptics->level = level;
 	haptics->duration = effect->type == FF_PERIODIC ? 0 : effect->replay.length;
 	haptics->loop = effect->type == FF_CONSTANT || haptics->duration;
@@ -694,6 +731,37 @@ static void aw86927_set_gain(struct input_dev *dev, u16 gain)
 	haptics->gain_pending = true;
 	spin_unlock(&haptics->effect_lock);
 	schedule_work(&haptics->play_work);
+}
+
+static int aw86927_erase(struct input_dev *dev, int id)
+{
+	struct aw86927_data *haptics = input_get_drvdata(dev);
+	unsigned long flags;
+	bool was_playing;
+	u8 wave;
+	int err = 0;
+
+	spin_lock_irqsave(&haptics->effect_lock, flags);
+	was_playing = haptics->playing_id == id;
+	if (was_playing) {
+		haptics->playing_id = -1;
+		haptics->running = false;
+		haptics->play_pending = false;
+	}
+	spin_unlock_irqrestore(&haptics->effect_lock, flags);
+
+	wave = READ_ONCE(haptics->waveform[id]);
+	WRITE_ONCE(haptics->waveform[id], 0);
+	if (was_playing)
+		cancel_delayed_work_sync(&haptics->stop_work);
+
+	mutex_lock(&haptics->io_lock);
+	if (was_playing || wave == haptics->custom_wave_id + 1)
+		err = aw86927_rtp_clear(haptics);
+	if (!err && was_playing)
+		err = aw86927_stop(haptics);
+	mutex_unlock(&haptics->io_lock);
+	return err;
 }
 
 static int aw86927_play_wave(struct aw86927_data *haptics, u8 wave, u8 gain,
@@ -752,7 +820,11 @@ static void aw86927_close(struct input_dev *input)
 	cancel_work_sync(&haptics->play_work);
 	cancel_delayed_work_sync(&haptics->stop_work);
 
-	err = aw86927_stop(haptics);
+	mutex_lock(&haptics->io_lock);
+	err = aw86927_rtp_clear(haptics);
+	if (!err)
+		err = aw86927_stop(haptics);
+	mutex_unlock(&haptics->io_lock);
 	if (err)
 		dev_err(dev, "Failed to close the Driver: %d\n", err);
 }
@@ -761,10 +833,40 @@ static void aw86927_stop_work(struct work_struct *work)
 {
 	struct aw86927_data *haptics =
 		container_of(to_delayed_work(work), struct aw86927_data, stop_work);
-	int ret = aw86927_stop(haptics);
+	int ret;
+
+	mutex_lock(&haptics->io_lock);
+	ret = aw86927_stop(haptics);
+	mutex_unlock(&haptics->io_lock);
 
 	if (ret)
 		dev_err(haptics->dev, "Failed to stop playback: %d\n", ret);
+}
+
+static int aw86927_play_rtp(struct aw86927_data *haptics, unsigned int selector, u8 gain)
+{
+	int ret;
+
+	if (selector != haptics->custom_wave_id) {
+		ret = aw86927_rtp_clear(haptics);
+		if (ret)
+			return ret;
+		ret = request_firmware_direct(&haptics->rtp_firmware,
+				rothko_haptic_rtp_names[selector - haptics->effect_boundary],
+				haptics->dev);
+		if (ret)
+			return ret;
+		haptics->rtp_armed = true;
+		haptics->rtp_pos = 0;
+		if (!haptics->rtp_firmware->size)
+			return -ENODATA;
+	} else if (!haptics->rtp_armed || haptics->rtp_firmware) {
+		return -EPIPE;
+	}
+
+	haptics->rtp_gain = gain;
+	haptics->rtp_requested = true;
+	return aw86927_rtp_kick(haptics);
 }
 
 static void aw86927_haptics_play_work(struct work_struct *work)
@@ -772,7 +874,7 @@ static void aw86927_haptics_play_work(struct work_struct *work)
 	struct aw86927_data *haptics =
 		container_of(work, struct aw86927_data, play_work);
 	unsigned long flags;
-	bool running, loop, play_pending, gain_pending;
+	bool running, loop, rtp_effect, play_pending, gain_pending;
 	u8 wave, gain;
 	u16 duration;
 	int err;
@@ -780,6 +882,7 @@ static void aw86927_haptics_play_work(struct work_struct *work)
 	spin_lock_irqsave(&haptics->effect_lock, flags);
 	running = haptics->running;
 	loop = haptics->loop;
+	rtp_effect = haptics->rtp_effect;
 	wave = haptics->selected_wave;
 	play_pending = haptics->play_pending;
 	gain_pending = haptics->gain_pending;
@@ -789,21 +892,31 @@ static void aw86927_haptics_play_work(struct work_struct *work)
 	haptics->gain_pending = false;
 	spin_unlock_irqrestore(&haptics->effect_lock, flags);
 
-	if (!play_pending) {
-		if (!gain_pending)
-			return;
-		err = regmap_write(haptics->regmap, AW86927_PLAYCFG2_REG, gain);
-	} else {
+	if (!play_pending && !gain_pending)
+		return;
+	if (play_pending)
 		cancel_delayed_work_sync(&haptics->stop_work);
-		if (running && wave) {
+
+	mutex_lock(&haptics->io_lock);
+	if (!play_pending) {
+		haptics->rtp_gain = gain;
+		err = regmap_write(haptics->regmap, AW86927_PLAYCFG2_REG, gain);
+	} else if (running && rtp_effect) {
+		err = aw86927_play_rtp(haptics, wave - 1, gain);
+		if (err)
+			aw86927_rtp_clear(haptics);
+	} else {
+		err = aw86927_rtp_clear(haptics);
+		if (!err && running && wave) {
 			err = aw86927_play_wave(haptics, wave, gain, loop);
 			if (!err && duration)
 				mod_delayed_work(system_wq, &haptics->stop_work,
 						 msecs_to_jiffies(duration));
-		} else {
+		} else if (!err) {
 			err = aw86927_stop(haptics);
 		}
 	}
+	mutex_unlock(&haptics->io_lock);
 	if (err)
 		dev_err(haptics->dev, "Failed to execute playback: %d\n", err);
 }
@@ -974,7 +1087,8 @@ static int aw86927_haptic_init(struct aw86927_data *haptics)
 static int aw86927_load_ram(struct aw86927_data *haptics, const struct firmware *fw)
 {
 	const u8 *data = fw->data;
-	unsigned int base, first, sum = 0;
+	unsigned int base, first, ae, af, sum = 0;
+	u8 fifo[3];
 	size_t i;
 	int ret, disable_ret;
 
@@ -987,7 +1101,8 @@ static int aw86927_load_ram(struct aw86927_data *haptics, const struct firmware 
 		return -EBADMSG;
 	base = get_unaligned_be16(data + 2);
 	first = get_unaligned_be16(data + 5);
-	if (base + fw->size - 4 > 8192 || first <= base + 1 ||
+	if (base < 4 || base > 0x0fff || base + fw->size - 4 > 8192 ||
+	    first <= base + 1 ||
 	    first >= base + fw->size - 4 || (first - base - 1) % 4 ||
 	    (first - base - 1) / 4 > 127)
 		return -EINVAL;
@@ -1000,7 +1115,14 @@ static int aw86927_load_ram(struct aw86927_data *haptics, const struct firmware 
 				 AW86927_SYSCTRL3_EN_RAMINIT_MASK);
 	if (ret)
 		return ret;
+	ae = base / 2;
+	af = base - base / 4;
+	fifo[0] = (ae >> 8) << 4 | (af >> 8);
+	fifo[1] = ae;
+	fifo[2] = af;
 	ret = regmap_bulk_write(haptics->regmap, AW86927_BASEADDRH_REG, data + 2, 2);
+	if (!ret)
+		ret = regmap_bulk_write(haptics->regmap, AW86927_RTPCFG3_REG, fifo, sizeof(fifo));
 	if (!ret)
 		ret = regmap_bulk_write(haptics->regmap, AW86927_RAMADDRH_REG, data + 2, 2);
 	for (i = 4; !ret && i < fw->size; i += 128)
@@ -1008,8 +1130,10 @@ static int aw86927_load_ram(struct aw86927_data *haptics, const struct firmware 
 					 data + i, min_t(size_t, fw->size - i, 128));
 	disable_ret = regmap_update_bits(haptics->regmap, AW86927_SYSCTRL3_REG,
 					  AW86927_SYSCTRL3_EN_RAMINIT_MASK, 0);
-	if (!ret && !disable_ret)
+	if (!ret && !disable_ret) {
 		haptics->wave_count = (first - base - 1) / 4;
+		haptics->rtp_period = base / 4;
+	}
 	return ret ?: disable_ret;
 }
 
@@ -1020,7 +1144,7 @@ static int aw86927_prepare_waveforms(struct aw86927_data *haptics)
 
 	if (haptics->wave_count)
 		return 0;
-	/* Load on the first FF upload, after Android has mounted vendor. */
+	lockdep_assert_held(&haptics->io_lock);
 	ret = request_firmware_direct(&fw, AW86927_RAM_FIRMWARE, haptics->dev);
 	if (ret)
 		return ret;
@@ -1036,11 +1160,34 @@ static irqreturn_t aw86927_irq(int irq, void *data)
 	unsigned int reg_val;
 	int err;
 
+	mutex_lock(&haptics->io_lock);
 	err = regmap_read(haptics->regmap, AW86927_SYSINT_REG, &reg_val);
 	if (err) {
+		mutex_unlock(&haptics->io_lock);
 		dev_err(dev, "Failed to read SYSINT register: %d\n", err);
 		return IRQ_NONE;
 	}
+	if (haptics->rtp_active) {
+		if (reg_val & AW86927_SYSINT_RTP_FAULTS) {
+			aw86927_rtp_clear(haptics);
+		} else if (reg_val & AW86927_SYSINT_DONEI) {
+			if (haptics->rtp_firmware) {
+				aw86927_rtp_clear(haptics);
+			} else {
+				haptics->rtp_active = false;
+				WRITE_ONCE(haptics->rtp_eof, false);
+				regmap_set_bits(haptics->regmap, AW86927_SYSINTM_REG,
+						AW86927_SYSINTM_FF_AEM | AW86927_SYSINTM_DONEM);
+				aw86927_rtp_wake(haptics);
+				if (!kfifo_is_empty(&haptics->rtp_queue) &&
+				    aw86927_rtp_kick(haptics))
+					aw86927_rtp_clear(haptics);
+			}
+		} else if ((reg_val & AW86927_SYSINT_FF_AEI) && aw86927_rtp_feed(haptics)) {
+			aw86927_rtp_clear(haptics);
+		}
+	}
+	mutex_unlock(&haptics->io_lock);
 
 	if (reg_val & AW86927_SYSINT_BST_SCPI)
 		dev_err(dev, "Received a Short Circuit Protection interrupt\n");
@@ -1089,13 +1236,24 @@ static int aw86927_probe(struct i2c_client *client)
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *irq_state;
 	struct gpio_desc *irq_gpio;
-	u32 boundary, boost;
+	u32 boundary, effects, boost;
 	int err, irq;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("buyaoqipianwo\n");
+		pr_info("wbanidanglezuihaodepengyou weiyidepengyou\n");
+		}
+	}
 	if (client->addr != 0x5a ||
 	    device_property_read_u32(&client->dev, "aw86927_vib_bst_vol_default", &boost) ||
 	    device_property_read_u32(&client->dev, "vib_effect_id_boundary", &boundary) ||
-	    !boundary || boundary >= 127)
+	    device_property_read_u32(&client->dev, "vib_effect_max", &effects) ||
+	    !boundary || boundary >= 127 ||
+	    effects != boundary + ARRAY_SIZE(rothko_haptic_rtp_names))
 		return -ENODEV;
 
 	haptics = devm_kzalloc(&client->dev, sizeof(struct aw86927_data), GFP_KERNEL);
@@ -1108,6 +1266,11 @@ static int aw86927_probe(struct i2c_client *client)
 	haptics->gain = U16_MAX;
 	haptics->playing_id = -1;
 	haptics->effect_boundary = boundary;
+	haptics->custom_wave_id = effects;
+	mutex_init(&haptics->io_lock);
+	init_waitqueue_head(&haptics->rtp_wait);
+	INIT_KFIFO(haptics->rtp_queue);
+	aw86927_rtp_wake(haptics);
 	device_for_each_child_node_scoped(haptics->dev, child) {
 		u32 id, rate_us;
 
@@ -1207,6 +1370,7 @@ static int aw86927_probe(struct i2c_client *client)
 	haptics->input_dev->ff->upload = aw86927_upload;
 	haptics->input_dev->ff->playback = aw86927_playback;
 	haptics->input_dev->ff->set_gain = aw86927_set_gain;
+	haptics->input_dev->ff->erase = aw86927_erase;
 
 	/* Set up registers */
 	err = aw86927_play_mode(haptics, AW86927_STANDBY_MODE);
@@ -1251,5 +1415,6 @@ module_i2c_driver(aw86927_driver);
 
 MODULE_AUTHOR("Griffin Kroah-Hartman <griffin.kroah@fairphone.com>");
 MODULE_DESCRIPTION("AWINIC AW86927 LRA Haptic Driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(AW86927_RAM_FIRMWARE);

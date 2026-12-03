@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: N12 144Hz/165Hz DSC CMD panel driver adapted for rothko 6.18 by woaphone.
+ */
 /* N12-42/02/0a and N12-36/02/0b, recovered from OS2.0.207.0.VNNTWXM. */
 #include <linux/backlight.h>
 #include <linux/device.h>
@@ -16,6 +20,7 @@
 #include "n12_42-stock-core.h"
 #include "n12_42-stock-dsc.h"
 #include "vis_display.h"
+#include <linux/rothko_hwid.h>
 
 static char build_id[16];
 module_param_string(build_id, build_id, sizeof(build_id), 0600);
@@ -94,14 +99,21 @@ static void n12_42_unregister_panel_info(struct n12_42 *ctx)
 	.vtotal = 2786, \
 }
 static const struct drm_display_mode n12_mode_165 = N12_HIGH_REFRESH_MODE(165);
+#ifndef CONFIG_DRM_ROTHKO_N12_165_REPLACE_144
 static const struct drm_display_mode n12_mode_185 = N12_HIGH_REFRESH_MODE(185);
+#endif
 #endif
 
 static const struct drm_display_mode * const n12_42_modes[] = {
 	&n12_42_default_mode, &n12_42_middle_mode,
-	&n12_42_performence_mode, &n12_42_performence_mode_144,
+	&n12_42_performence_mode,
+#ifdef CONFIG_DRM_ROTHKO_N12_165_REPLACE_144
+	&n12_42_performence_mode_144, &n12_mode_165,
+#else
+	&n12_42_performence_mode_144,
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	&n12_mode_165, &n12_mode_185,
+#endif
 #endif
 };
 
@@ -120,10 +132,15 @@ static const struct drm_display_mode * const n12_42_modes[] = {
 }
 static struct mtk_panel_params n12_42_params[] = {
 	N12_42_PARAMS(16666, 3000, 560), N12_42_PARAMS(11111, 0, 560),
-	N12_42_PARAMS(8333, 0, 560), N12_42_PARAMS(6944, 0, 560),
+	N12_42_PARAMS(8333, 0, 560),
+#ifdef CONFIG_DRM_ROTHKO_N12_165_REPLACE_144
+	N12_42_PARAMS(6944, 0, 560), N12_42_PARAMS(6061, 0, 642),
+#else
+	N12_42_PARAMS(6944, 0, 560),
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	/* Scale the stock link rate by fps, rounding PLL MHz up. */
 	N12_42_PARAMS(6061, 0, 642), N12_42_PARAMS(5405, 0, 720),
+#endif
 #endif
 };
 
@@ -152,10 +169,15 @@ static int n12_42_param_index(struct drm_display_mode *mode)
 	case 60: return 0;
 	case 90: return 1;
 	case 120: return 2;
+#ifdef CONFIG_DRM_ROTHKO_N12_165_REPLACE_144
+	case 144: return 3;
+	case 165: return 4;
+#else
 	case 144: return 3;
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	case 165: return 4;
 	case 185: return 5;
+#endif
 #endif
 	default: return -EINVAL;
 	}
@@ -356,43 +378,61 @@ static int n12_42_ext_reset(struct drm_panel *panel, int on)
 	return ret;
 }
 
+static int n12_42_send_refresh(struct n12_42 *ctx, unsigned int fps)
+{
+	int ret;
+
+	n12_42_set_refresh(ctx, fps);
+	ret = ctx->error;
+	ctx->error = 0;
+	return ret;
+}
+
 static int n12_42_mode_switch(struct drm_panel *panel,
 		struct drm_connector *connector, unsigned int cur_mode,
 		unsigned int dst_mode, enum MTK_PANEL_MODE_SWITCH_STAGE stage)
 {
 	struct n12_42 *ctx = n12_42_from_panel(panel);
-	struct drm_display_mode *dst;
-	unsigned int old_fps = ctx->refresh_rate;
-	unsigned int fps;
-	int i;
+	struct mtk_dsi *dsi = container_of(ctx->dsi->host, struct mtk_dsi, host);
+	struct drm_display_mode *dst = n12_42_mode_by_id(connector, dst_mode);
+	unsigned int pending, fps;
+	int i, ret;
 
-	if (cur_mode == dst_mode)
-		return 0;
-	dst = n12_42_mode_by_id(connector, dst_mode);
 	i = n12_42_param_index(dst);
 	if (i < 0)
 		return i;
 	fps = drm_mode_vrefresh(dst);
+	if (cur_mode == dst_mode && ctx->refresh_rate == fps)
+		return 0;
+
 	if (stage == BEFORE_DSI_POWERDOWN) {
-		/* Analog bypass: this port does not submit a digital VIS UseCase. */
-		n12_42_set_refresh(ctx, fps);
-		ctx->refresh_rate = fps;
+		ctx->pending_refresh_rate = 0;
+		ret = n12_42_send_refresh(ctx, fps);
+		if (!ret)
+			ctx->pending_refresh_rate = fps;
+		return ret;
 	}
-	if (!is_mi_dev_support_nova())
-		return ctx->error;
 
-	if (IS_ENABLED(CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST)) {
-		struct drm_display_mode *src = n12_42_mode_by_id(connector, cur_mode);
+	pending = ctx->pending_refresh_rate;
+	ctx->pending_refresh_rate = 0;
+	if (dsi->data_rate != n12_42_params[i].data_rate)
+		return -EIO;
 
-		if (n12_42_vis_test_fps(fps) || n12_42_vis_test_fps(old_fps) ||
-		    (src && n12_42_vis_test_fps(drm_mode_vrefresh(src)))) {
-			if (stage == AFTER_DSI_POWERON)
-				n12_42_vis_sync_mode(ctx, fps, &n12_42_params[i]);
-			return ctx->error;
-		}
+	if (pending != fps) {
+		ret = n12_42_send_refresh(ctx, fps);
+		if (ret)
+			return ret;
 	}
-	vis_fps_notify(fps);
-	return ctx->error;
+
+	if (is_mi_dev_support_nova()) {
+		if (IS_ENABLED(CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST) &&
+		    (n12_42_vis_test_fps(fps) || n12_42_vis_test_fps(ctx->refresh_rate)))
+			n12_42_vis_sync_mode(ctx, fps, &n12_42_params[i]);
+		else
+			vis_fps_notify(fps);
+	}
+	ctx->refresh_rate = fps;
+	return 0;
 }
 
 /* VIS OSC enumeration 0..5 dispatch recovered from .rodata's byte jump table. */
@@ -740,6 +780,7 @@ static int n12_42_set_local_hbm(struct drm_panel *panel, unsigned int mode)
 	const struct mi_ddic_cmd *template;
 	struct mi_ddic_cmd *table;
 	unsigned int count, dbv, i;
+	u8 refresh_code = 0;
 	u16 alpha = 0;
 	u8 rgb[6];
 	bool hlpm = mode == 6 || mode == 7;
@@ -784,9 +825,22 @@ static int n12_42_set_local_hbm(struct drm_panel *panel, unsigned int mode)
 			return -EAGAIN;
 		dbv = ctx->doze_brightness == N12_DOZE_HBM ? 1024 : 61;
 	} else {
-		/* Every normal ON table starts with the 120 Hz DDIC setting. */
-		if (ctx->refresh_rate != 120)
+		switch (n12_ddic_refresh(ctx->refresh_rate)) {
+		case 60:
+			refresh_code = n12_42_mode_60hz_setting[1].para_list[0];
+			break;
+		case 90:
+			refresh_code = n12_42_mode_90hz_setting[0].para_list[0];
+			break;
+		case 120:
+			refresh_code = n12_42_mode_120hz_setting[0].para_list[0];
+			break;
+		case 144:
+			refresh_code = n12_42_mode_144hz_setting[0].para_list[0];
+			break;
+		default:
 			return -EOPNOTSUPP;
+		}
 		if (!ctx->last_backlight)
 			return -EAGAIN;
 		dbv = clamp(ctx->last_backlight, 15U, 15603U);
@@ -816,6 +870,8 @@ static int n12_42_set_local_hbm(struct drm_panel *panel, unsigned int mode)
 	table = kmemdup_array(template, count, sizeof(*table), GFP_KERNEL);
 	if (!table)
 		return -ENOMEM;
+	if (!hlpm)
+		table[0].para_list[0] = refresh_code;
 	for (i = 0; i < count; i++) {
 		if (table[i].command == 0xd1)
 			memcpy(table[i].para_list, rgb, sizeof(rgb));
@@ -1003,10 +1059,16 @@ static void n12_42_remove(struct mipi_dsi_device *dsi)
 
 static const struct of_device_id n12_42_of_match[] = {
 	{ .compatible = "n12_42_02_0a_dsc_cmd,lcm" },
-	{ .compatible = "n12_36_02_0b_dsc_cmd,lcm" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, n12_42_of_match);
+
+static const struct of_device_id n12_36_of_match[] = {
+	{ .compatible = "n12_36_02_0b_dsc_cmd,lcm" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, n12_36_of_match);
+
 static struct mipi_dsi_driver n12_42_driver = {
 	.probe = n12_42_probe, .remove = n12_42_remove,
 	.driver = {
@@ -1014,6 +1076,45 @@ static struct mipi_dsi_driver n12_42_driver = {
 		.of_match_table = n12_42_of_match,
 	},
 };
-module_mipi_dsi_driver(n12_42_driver);
+
+static struct mipi_dsi_driver n12_36_driver = {
+	.probe = n12_42_probe, .remove = n12_42_remove,
+	.driver = {
+		.name = "n12_36_02_0b_dsc_cmd,lcm",
+		.of_match_table = n12_36_of_match,
+	},
+};
+
+static int __init n12_panels_init(void)
+{
+	int ret;
+
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone only twice real heart\n");
+		pr_info("First: they had no feelings for me at all, it was pure deception\n");
+		pr_info("2026.3.22-2026.9.22\n");
+		}
+	}
+	ret = mipi_dsi_driver_register(&n12_42_driver);
+	if (ret)
+		return ret;
+	ret = mipi_dsi_driver_register(&n12_36_driver);
+	if (ret)
+		mipi_dsi_driver_unregister(&n12_42_driver);
+	return ret;
+}
+
+static void __exit n12_panels_exit(void)
+{
+	mipi_dsi_driver_unregister(&n12_36_driver);
+	mipi_dsi_driver_unregister(&n12_42_driver);
+}
+module_init(n12_panels_init);
+module_exit(n12_panels_exit);
 MODULE_DESCRIPTION("Recovered N12 42/02/0a and 36/02/0b command-mode DSC panels");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

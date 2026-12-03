@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 LEDs framework adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (C) 2021 MediaTek Inc.
  *
  */
@@ -992,6 +1001,7 @@ module_exit(mtk_leds_exit);
 
 MODULE_AUTHOR("Mediatek Corporation");
 MODULE_DESCRIPTION("MTK Disp Backlight Driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 
 

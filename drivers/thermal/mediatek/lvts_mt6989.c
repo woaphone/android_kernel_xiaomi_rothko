@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 LVTS on-die thermal sensor driver ported to 6.18 by woaphone.
+ */
+/*
  * MT6989 LVTS firmware hand-off driver.
  * Controller mapping and calibration based on the MediaTek MT6989
  * soc_temp_lvts driver, Copyright (c) 2020 MediaTek Inc.
@@ -18,6 +22,7 @@
 #include <linux/slab.h>
 #include <linux/thermal.h>
 #include <linux/unaligned.h>
+#include <linux/rothko_hwid.h>
 
 #define MT6989_LVTS_MONINT		0x00c
 #define MT6989_LVTS_MONINTSTS		0x010
@@ -269,6 +274,14 @@ static int mt6989_lvts_probe(struct platform_device *pdev)
 	int irq[MT6989_LVTS_NUM_DOMAINS];
 	int i, ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko lvts: I believe emm, I just want 99\n");
+		}
+	}
 	lvts = devm_kzalloc(dev, sizeof(*lvts), GFP_KERNEL);
 	if (!lvts)
 		return -ENOMEM;
@@ -327,4 +340,5 @@ static struct platform_driver mt6989_lvts_driver = {
 module_platform_driver(mt6989_lvts_driver);
 
 MODULE_DESCRIPTION("MediaTek MT6989 LVTS thermal driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

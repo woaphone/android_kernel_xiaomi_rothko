@@ -264,7 +264,8 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 				pd_connect_tbl[noti->pd_state.connected];
 		if (noti->pd_state.connected == PD_CONNECT_NONE)
 			pd_reset_xiaomi_state(adapter);
-		else if (noti->pd_state.connected == PD_CONNECT_PE_READY_SNK_PD30 ||
+		else if (noti->pd_state.connected == PD_CONNECT_PE_READY_SNK ||
+			 noti->pd_state.connected == PD_CONNECT_PE_READY_SNK_PD30 ||
 			 noti->pd_state.connected == PD_CONNECT_PE_READY_SNK_APDO)
 			adapter->uvdm_state = USBPD_UVDM_CONNECT;
 		find_active_idx_and_notification(info, idx);
@@ -557,6 +558,8 @@ static int pd_get_cap(struct adapter_device *dev, enum adapter_cap_type type,
 				break;
 			msleep(80);
 		}
+		if (ret_tcp == TCP_DPM_RET_SUCCESS)
+			msleep(200);
 		dev_info(info->dev, "%s: regain source_cap ret=%d retry=%d\n",
 			 __func__, ret_tcp, retry);
 	}
@@ -573,6 +576,11 @@ static int pd_get_cap(struct adapter_device *dev, enum adapter_cap_type type,
 
 	if (type == MTK_PD_APDO || type == MTK_PD_APDO_REGAIN) {
 		ret = pd_get_cap_apdo(info, active_idx, cap);
+		if (type == MTK_PD_APDO_REGAIN && ret == MTK_ADAPTER_OK) {
+			mutex_lock(&info->idx_lock);
+			info->pd_type[active_idx] = MTK_PD_CONNECT_PE_READY_SNK_APDO;
+			mutex_unlock(&info->idx_lock);
+		}
 		if (type == MTK_PD_APDO_REGAIN && info->adapter)
 			srcu_notifier_call_chain(&info->adapter->evt_nh,
 						 TA_ATTACH, &active_idx);
@@ -824,6 +832,11 @@ static int pd_get_svid(struct adapter_device *dev)
 	mutex_unlock(&info->idx_lock);
 
 	ret = tcpm_inquire_pd_partner_inform(info->tcpc[active_idx], vdos);
+	if (ret != TCPM_SUCCESS) {
+		tcpm_dpm_vdm_discover_id(info->tcpc[active_idx], NULL);
+		tcpm_dpm_vdm_discover_svids(info->tcpc[active_idx], NULL);
+		ret = tcpm_inquire_pd_partner_inform(info->tcpc[active_idx], vdos);
+	}
 	if (ret == TCPM_SUCCESS) {
 		dev->adapter_svid = vdos[0] & 0xffff;
 		dev->adapter_id = vdos[2] & 0xffff;
@@ -874,6 +887,9 @@ static int pd_request_vdm_cmd(struct adapter_device *dev, enum uvdm_state cmd,
 
 	if (!info || !info->tcpc)
 		return MTK_ADAPTER_ERROR;
+
+	if (dev->adapter_svid == 0 || dev->adapter_svid == 0xff00)
+		pd_get_svid(dev);
 
 	mutex_lock(&info->idx_lock);
 	active_idx = info->active_idx;

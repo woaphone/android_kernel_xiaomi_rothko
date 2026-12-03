@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Xiaomi MiWiLL low-latency link driver rebuilt for 6.18 by woaphone.
+ */
 /* Rothko MiWiLL Ethernet link and vendor userspace control ABI. */
 #include <linux/bitmap.h>
 #include <linux/etherdevice.h>
@@ -14,6 +18,7 @@
 #include <net/genetlink.h>
 #include <net/net_namespace.h>
 #include <net/rtnetlink.h>
+#include <linux/rothko_hwid.h>
 
 #define MIWILL_ETHERTYPE		0xeee1
 #define MIWILL_REDUNDANT	0x11
@@ -760,6 +765,14 @@ static int __init miwill_init(void)
 	struct net_device *dev;
 	int err;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko miwill: suiranwozhidaowobushidiyi yebushiweiyi, thinking of her\n");
+		}
+	}
 	err = genl_register_family(&miwill_family);
 	if (err)
 		return err;
@@ -803,4 +816,5 @@ module_init(miwill_init);
 module_exit(miwill_exit);
 MODULE_ALIAS_RTNL_LINK("miwill");
 MODULE_DESCRIPTION("Rothko MiWiLL redundancy network driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

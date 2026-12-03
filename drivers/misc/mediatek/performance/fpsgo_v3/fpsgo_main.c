@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 FPSGO v3 frame scheduler ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2019 MediaTek Inc.
  */
 #include <linux/kthread.h>
@@ -1508,6 +1517,7 @@ static int __init fpsgo_init(void)
 late_initcall_sync(fpsgo_init);
 module_exit(fpsgo_exit);
 
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("MediaTek FPSGO");
 MODULE_AUTHOR("MediaTek Inc.");

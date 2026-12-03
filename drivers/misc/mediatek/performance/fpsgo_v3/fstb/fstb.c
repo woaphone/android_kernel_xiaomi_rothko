@@ -1251,10 +1251,12 @@ EXPORT_SYMBOL(eara_pre_change_single_fp);
 static void fstb_change_tfps(struct FSTB_FRAME_INFO *iter, int target_fps,
 		int notify_eara)
 {
+	int (*pre_change)(int, unsigned long long, int);
 	int ret = -1;
 
-	if (notify_eara && eara_pre_change_single_fp)
-		ret = eara_pre_change_single_fp(iter->pid, iter->bufid, target_fps);
+	pre_change = READ_ONCE(eara_pre_change_single_fp);
+	if (notify_eara && pre_change)
+		ret = pre_change(iter->pid, iter->bufid, target_fps);
 
 	if ((notify_eara && (ret == -1))
 		|| iter->target_fps_notifying == target_fps) {
@@ -2126,8 +2128,12 @@ static void fstb_fps_stats(struct work_struct *work)
 
 	mutex_unlock(&fstb_lock);
 
-	if (eara_pre_change_fp)
-		eara_ret = eara_pre_change_fp();
+	{
+		int (*pre_change)(void) = READ_ONCE(eara_pre_change_fp);
+
+		if (pre_change)
+			eara_ret = pre_change();
+	}
 
 	if (eara_ret == -1) {
 		mutex_lock(&fstb_lock);

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Goodix GT9916 SPI touch + Xiaomi DT2W/AOD/FOD driver adapted by woaphone.
+ */
+/*
  * Goodix "Berlin" Touchscreen IC driver
  * Copyright (C) 2020 - 2021 Goodix, Inc.
  * Copyright (C) 2023 Linaro Ltd.
@@ -40,6 +44,7 @@
 
 #include "goodix_berlin.h"
 #include "rothko/ft3683/xiaomi_touch_common.h"
+#include <linux/rothko_hwid.h>
 
 #define GOODIX_BERLIN_MAX_TOUCH			10
 
@@ -76,13 +81,22 @@
 #define GOODIX_BERLIN_REPORT_DIRECT		0x81
 
 #define GOODIX_XIAOMI_CMD_SET_MODE		0
+#define GOODIX_XIAOMI_CMD_GET_MODE		1
 #define GOODIX_XIAOMI_MODE_FOD_ENABLE		10
+#define GOODIX_XIAOMI_MODE_AOD_ENABLE		11
+#define GOODIX_XIAOMI_MODE_DOUBLETAP		14
+#define GOODIX_XIAOMI_MODE_FOD_ICON		16
 #define GOODIX_XIAOMI_MODE_NONUI		17
 #define GOODIX_XIAOMI_NONUI_NO_GESTURE		2
 #define GOODIX_XIAOMI_MODE_REPORT_RATE		202
 #define GOODIX_XIAOMI_FOD_KEY			0x152
+#define GOODIX_BERLIN_GESTURE_BIT_SINGLE_TAP	BIT(0)
+#define GOODIX_BERLIN_GESTURE_BIT_DOUBLE_TAP	BIT(1)
+#define GOODIX_BERLIN_GESTURE_BIT_FOD		BIT(2)
 #define GOODIX_BERLIN_GESTURE_FOD_DOWN		0x46
+#define GOODIX_BERLIN_GESTURE_SINGLE_TAP	0x4c
 #define GOODIX_BERLIN_GESTURE_FOD_UP		0x55
+#define GOODIX_BERLIN_GESTURE_DOUBLE_TAP	0xcc
 #define GOODIX_BERLIN_CMD_GAME_ON		0x17
 #define GOODIX_BERLIN_CMD_GAME_OFF		0x18
 
@@ -236,11 +250,15 @@ struct goodix_berlin_core {
 	bool panel_blank;
 	s32 nonui_mode;
 	bool gesture_armed;
+	u8 gesture_mask_armed;
 	bool gesture_irq_pending;
 	bool gesture_slot_active;
 	u8 gesture_slot;
 	bool palm_enabled;
 	bool fod_enabled;
+	bool fod_icon_enabled;
+	bool aod_enabled;
+	bool double_tap_enabled;
 	bool fod_pressed;
 	bool report_rate_set;
 	u8 report_rate;
@@ -668,11 +686,23 @@ static void goodix_berlin_set_fod_pressed(struct goodix_berlin_core *cd, bool pr
 		xiaomi_touch_report_fod(cd->dev, pressed);
 }
 
-static bool goodix_berlin_wants_fod_gesture(struct goodix_berlin_core *cd)
+static u8 goodix_berlin_wants_gesture_mask(struct goodix_berlin_core *cd)
 {
-	/* Stock maps Touch_Fod_Enable to Berlin bit 2, except in NonUI 2. */
-	return cd->panel_blank && cd->fod_enabled &&
-	       cd->nonui_mode != GOODIX_XIAOMI_NONUI_NO_GESTURE;
+	u8 mask = 0;
+
+	/* Match stock xiaomi_get_gesture_type_common + brl_gesture mapping. */
+	if (!cd->panel_blank || cd->nonui_mode == GOODIX_XIAOMI_NONUI_NO_GESTURE)
+		return 0;
+
+	if (cd->fod_enabled)
+		mask |= GOODIX_BERLIN_GESTURE_BIT_FOD;
+	if (cd->nonui_mode == 0) {
+		if (cd->double_tap_enabled)
+			mask |= GOODIX_BERLIN_GESTURE_BIT_DOUBLE_TAP;
+		if (cd->aod_enabled || (cd->fod_enabled && cd->fod_icon_enabled))
+			mask |= GOODIX_BERLIN_GESTURE_BIT_SINGLE_TAP;
+	}
+	return mask;
 }
 
 static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd);
@@ -781,6 +811,39 @@ static int goodix_berlin_xiaomi_request(void *data,
 	u8 rate;
 	int error;
 
+	if (request->command == GOODIX_XIAOMI_CMD_GET_MODE) {
+		mutex_lock(&cd->cmd_lock);
+		switch (request->mode) {
+		case GOODIX_XIAOMI_MODE_FOD_ENABLE:
+			request->values[0] = cd->fod_enabled;
+			error = 0;
+			break;
+		case GOODIX_XIAOMI_MODE_AOD_ENABLE:
+			request->values[0] = cd->aod_enabled;
+			error = 0;
+			break;
+		case GOODIX_XIAOMI_MODE_DOUBLETAP:
+			request->values[0] = cd->double_tap_enabled;
+			error = 0;
+			break;
+		case GOODIX_XIAOMI_MODE_FOD_ICON:
+			request->values[0] = cd->fod_icon_enabled;
+			error = 0;
+			break;
+		case GOODIX_XIAOMI_MODE_NONUI:
+			request->values[0] = cd->nonui_mode;
+			error = 0;
+			break;
+		default:
+			error = -EOPNOTSUPP;
+			break;
+		}
+		if (!error)
+			request->length = 1;
+		mutex_unlock(&cd->cmd_lock);
+		return error;
+	}
+
 	if (request->command != GOODIX_XIAOMI_CMD_SET_MODE)
 		return -EOPNOTSUPP;
 	if (request->mode != GOODIX_XIAOMI_MODE_REPORT_RATE && request->length != 1)
@@ -800,6 +863,15 @@ static int goodix_berlin_xiaomi_request(void *data,
 				goodix_berlin_set_fod_pressed(cd, false);
 			error = goodix_berlin_update_gesture(cd);
 		}
+	} else if (request->mode == GOODIX_XIAOMI_MODE_AOD_ENABLE) {
+		cd->aod_enabled = value != 0;
+		error = goodix_berlin_update_gesture(cd);
+	} else if (request->mode == GOODIX_XIAOMI_MODE_DOUBLETAP) {
+		cd->double_tap_enabled = value != 0;
+		error = goodix_berlin_update_gesture(cd);
+	} else if (request->mode == GOODIX_XIAOMI_MODE_FOD_ICON) {
+		cd->fod_icon_enabled = value != 0;
+		error = goodix_berlin_update_gesture(cd);
 	} else if (request->mode == GOODIX_XIAOMI_MODE_NONUI) {
 		cd->nonui_mode = value;
 		error = goodix_berlin_update_gesture(cd);
@@ -935,40 +1007,62 @@ static void goodix_berlin_release_gesture_slot(struct goodix_berlin_core *cd)
 		xiaomi_touch_report_fod(cd->dev, false);
 }
 
-static int goodix_berlin_arm_fod(struct goodix_berlin_core *cd)
+static int goodix_berlin_arm_gesture(struct goodix_berlin_core *cd, u8 mask)
 {
-	/* Stock brl_gesture(gesture_type = BIT(2)), with other gestures off. */
+	/* Exact stock brl_gesture bitmask encoding:
+	 *   BIT(1) double-tap -> data[0] = 0x7f (bit7=0)
+	 *   BIT(0) single-tap -> data[1] &= ~0x10 (bit4=0)
+	 *   BIT(2) FOD        -> data[1] &= ~0x20 (bit5=0)
+	 */
+	u8 d0 = (mask & GOODIX_BERLIN_GESTURE_BIT_DOUBLE_TAP) ? 0x7f : 0xff;
+	u8 d1 = 0xff;
+
+	if (mask & GOODIX_BERLIN_GESTURE_BIT_SINGLE_TAP)
+		d1 &= ~0x10;
+	if (mask & GOODIX_BERLIN_GESTURE_BIT_FOD)
+		d1 &= ~0x20;
 	return goodix_berlin_send_command(cd, GOODIX_BERLIN_CMD_GESTURE,
-					  6, 0xff, 0xdf);
+					  6, d0, d1);
 }
 
 static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd)
 {
-	bool arm = goodix_berlin_wants_fod_gesture(cd);
+	u8 mask = goodix_berlin_wants_gesture_mask(cd);
 	int error;
 
-	if (cd->system_suspended || cd->powered_off || arm == cd->gesture_armed)
+	if (cd->system_suspended || cd->powered_off)
+		return 0;
+	if (!!mask == cd->gesture_armed && mask == cd->gesture_mask_armed)
 		return 0;
 
-	if (arm) {
-		error = enable_irq_wake(cd->irq);
-		if (error)
-			return error;
+	if (mask) {
+		bool was_armed = cd->gesture_armed;
 
-		error = goodix_berlin_arm_fod(cd);
+		if (!was_armed) {
+			error = enable_irq_wake(cd->irq);
+			if (error)
+				return error;
+		}
+
+		error = goodix_berlin_arm_gesture(cd, mask);
 		if (error) {
-			disable_irq_wake(cd->irq);
-			/* The IC may have accepted the command without an ACK. */
-			goodix_berlin_request_handle_reset(cd);
+			if (!was_armed) {
+				disable_irq_wake(cd->irq);
+				/* The IC may have accepted the command without an ACK. */
+				goodix_berlin_request_handle_reset(cd);
+			}
 			return error;
 		}
-		input_mt_sync_frame(cd->input_dev);
-		if (cd->fod_pressed)
-			goodix_berlin_set_fod_pressed(cd, false);
-		else
-			input_sync(cd->input_dev);
-		WRITE_ONCE(cd->palm, 0);
+		if (!was_armed) {
+			input_mt_sync_frame(cd->input_dev);
+			if (cd->fod_pressed)
+				goodix_berlin_set_fod_pressed(cd, false);
+			else
+				input_sync(cd->input_dev);
+			WRITE_ONCE(cd->palm, 0);
+		}
 		cd->gesture_armed = true;
+		cd->gesture_mask_armed = mask;
 		return 0;
 	}
 	/* Like stock, allow a real up to finish an outstanding blank press. */
@@ -978,6 +1072,7 @@ static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd)
 	goodix_berlin_release_gesture_slot(cd);
 	disable_irq_wake(cd->irq);
 	cd->gesture_armed = false;
+	cd->gesture_mask_armed = 0;
 	return goodix_berlin_request_handle_reset(cd);
 }
 
@@ -1019,10 +1114,31 @@ static void goodix_berlin_gesture_irq(struct goodix_berlin_core *cd)
 		}
 		return;
 	}
-	if (!valid_header || !(event.status & GOODIX_BERLIN_GESTURE_EVENT) ||
-	    event.type != GOODIX_BERLIN_GESTURE_FOD_DOWN)
+	if (!valid_header || !(event.status & GOODIX_BERLIN_GESTURE_EVENT))
 		goto rearm;
-	if (!goodix_berlin_wants_fod_gesture(cd) || cd->gesture_slot_active)
+
+	if (event.type == GOODIX_BERLIN_GESTURE_DOUBLE_TAP) {
+		if (goodix_berlin_wants_gesture_mask(cd) & GOODIX_BERLIN_GESTURE_BIT_DOUBLE_TAP) {
+			input_report_key(input, KEY_WAKEUP, 1);
+			input_sync(input);
+			input_report_key(input, KEY_WAKEUP, 0);
+			input_sync(input);
+		}
+		goto rearm;
+	}
+	if (event.type == GOODIX_BERLIN_GESTURE_SINGLE_TAP) {
+		if (goodix_berlin_wants_gesture_mask(cd) & GOODIX_BERLIN_GESTURE_BIT_SINGLE_TAP) {
+			input_report_key(input, KEY_GOTO, 1);
+			input_sync(input);
+			input_report_key(input, KEY_GOTO, 0);
+			input_sync(input);
+		}
+		goto rearm;
+	}
+	if (event.type != GOODIX_BERLIN_GESTURE_FOD_DOWN)
+		goto rearm;
+	if (!(goodix_berlin_wants_gesture_mask(cd) & GOODIX_BERLIN_GESTURE_BIT_FOD) ||
+	    cd->gesture_slot_active)
 		return;
 
 	x = le16_to_cpu(event.x) * cd->resolution_factor;
@@ -1050,11 +1166,18 @@ static void goodix_berlin_gesture_irq(struct goodix_berlin_core *cd)
 	return;
 
 rearm:
-	/* OEM Rothko direct-report mode rearms on rejected events, not valid edges. */
-	if (goodix_berlin_wants_fod_gesture(cd)) {
-		error = goodix_berlin_arm_fod(cd);
-		if (error)
-			dev_warn_ratelimited(cd->dev, "failed to rearm FOD gesture: %d\n", error);
+	/* OEM Rothko direct-report mode rearms after tap or rejected gesture events. */
+	{
+		u8 mask = goodix_berlin_wants_gesture_mask(cd);
+
+		if (mask) {
+			error = goodix_berlin_arm_gesture(cd, mask);
+			if (error)
+				dev_warn_ratelimited(cd->dev, "failed to rearm gesture(0x%x): %d\n",
+						     mask, error);
+			else
+				cd->gesture_mask_armed = mask;
+		}
 	}
 }
 
@@ -1204,6 +1327,8 @@ static int goodix_berlin_input_dev_config(struct goodix_berlin_core *cd,
 		/* The vendor FOD monitor looks up the stock evdev name. */
 		input_dev->name = "goodix_ts";
 		input_set_capability(input_dev, EV_KEY, GOODIX_XIAOMI_FOD_KEY);
+		input_set_capability(input_dev, EV_KEY, KEY_WAKEUP);
+		input_set_capability(input_dev, EV_KEY, KEY_GOTO);
 		input_set_capability(input_dev, EV_KEY, BTN_TOOL_FINGER);
 		input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, 0, 255, 0, 0);
 		input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR, 0, 255, 0, 0);
@@ -1301,6 +1426,7 @@ static void goodix_berlin_release_wake(void *data)
 	if (cd->gesture_armed) {
 		disable_irq_wake(cd->irq);
 		cd->gesture_armed = false;
+		cd->gesture_mask_armed = 0;
 	}
 	mutex_unlock(&cd->cmd_lock);
 }
@@ -1356,6 +1482,16 @@ int goodix_berlin_probe(struct device *dev, int irq, const struct input_id *id,
 	u32 irq_flags = 0;
 	int error;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("I believe emm\n");
+		pr_info("I dont know\n");
+		pr_info("I just want 99 with her\n");
+		}
+	}
 	if (irq <= 0) {
 		dev_err(dev, "Missing interrupt number\n");
 		return -EINVAL;
@@ -1478,6 +1614,7 @@ int goodix_berlin_probe(struct device *dev, int irq, const struct input_id *id,
 }
 EXPORT_SYMBOL_GPL(goodix_berlin_probe);
 
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Goodix Berlin Core Touchscreen driver");
 MODULE_AUTHOR("Neil Armstrong <neil.armstrong@linaro.org>");

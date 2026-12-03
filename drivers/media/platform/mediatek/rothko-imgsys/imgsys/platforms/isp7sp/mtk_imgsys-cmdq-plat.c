@@ -169,6 +169,11 @@ void imgsys_cmdq_release_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 
 	pr_info("%s: +\n", __func__);
 
+	/* QOF frees DMA buffers through the primary client. */
+	if (!IS_ERR_OR_NULL(imgsys_clt[0]))
+		MTK_IMGSYS_QOF_NEED_RUN(imgsys_dev->qof_ver,
+			mtk_imgsys_cmdq_qof_release(imgsys_dev, imgsys_clt[0]));
+
 	/* Destroy cmdq client */
 	for (idx = 0; idx < IMGSYS_NOR_THD; idx++) {
 		cmdq_mbox_destroy(imgsys_clt[idx]);
@@ -180,8 +185,6 @@ void imgsys_cmdq_release_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 		imgsys_sec_clt[idx] = NULL;
 	}
 	#endif
-
-	MTK_IMGSYS_QOF_NEED_RUN(imgsys_dev->qof_ver, mtk_imgsys_cmdq_qof_release(imgsys_dev, imgsys_clt[0]));
 
 	/* Release work_quque */
 #if CMDQ_CB_KTHREAD
@@ -1697,13 +1700,16 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	#if IMGSYS_SECURE_ENABLE
 	mutex_lock(&(imgsys_dev->sec_task_lock));
 	if (frm_info->is_secReq && (is_sec_task_create == 0)) {
-		imgsys_cmdq_sec_sendtask_plat7sp(imgsys_dev);
-		is_sec_task_create = 1;
-		pr_info(
-			"%s: create imgsys secure task is_secReq(%d)\n",
-			__func__, frm_info->is_secReq);
+		ret = imgsys_cmdq_sec_sendtask_plat7sp(imgsys_dev);
+		if (!ret) {
+			is_sec_task_create = 1;
+			pr_info("%s: create imgsys secure task is_secReq(%d)\n",
+				__func__, frm_info->is_secReq);
+		}
 	}
 	mutex_unlock(&(imgsys_dev->sec_task_lock));
+	if (ret)
+		return ret;
 	#endif
 
 	/* Allocate cmdq buffer for task timestamp */
@@ -2444,21 +2450,26 @@ static void imgsys_cmdq_sec_task_cb_plat7sp(struct cmdq_cb_data data)
 
 int imgsys_cmdq_sec_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 {
-	struct cmdq_client *clt_sec = NULL;
-	#if IMGSYS_SECURE_ENABLE
-	struct cmdq_pkt *pkt_sec = NULL;
-	#endif
-	int ret = 0;
+#if IMGSYS_SECURE_ENABLE
+	struct cmdq_client *clt_sec = imgsys_sec_clt[0];
+	struct cmdq_pkt *pkt_sec;
+	int ret;
 
-	clt_sec = imgsys_sec_clt[0];
-	#if IMGSYS_SECURE_ENABLE
+	if (IS_ERR_OR_NULL(clt_sec))
+		return clt_sec ? PTR_ERR(clt_sec) : -ENODEV;
 	pkt_sec = cmdq_pkt_create(clt_sec);
+	if (IS_ERR_OR_NULL(pkt_sec))
+		return pkt_sec ? PTR_ERR(pkt_sec) : -ENOMEM;
 	cmdq_sec_pkt_set_data(pkt_sec, 0, 0, CMDQ_SEC_DEBUG, CMDQ_METAEX_TZMP);
 	cmdq_sec_pkt_set_mtee(pkt_sec, true);
 	cmdq_pkt_finalize_loop(pkt_sec);
-	cmdq_pkt_flush_threaded(pkt_sec, imgsys_cmdq_sec_task_cb_plat7sp, (void *)pkt_sec);
-	#endif
-	return ret;
+	ret = cmdq_pkt_flush_threaded(pkt_sec, imgsys_cmdq_sec_task_cb_plat7sp, pkt_sec);
+	if (ret < 0) {
+		cmdq_pkt_destroy(pkt_sec);
+		return ret;
+	}
+#endif
+	return 0;
 }
 
 void imgsys_cmdq_sec_cmd_plat7sp(struct cmdq_pkt *pkt)

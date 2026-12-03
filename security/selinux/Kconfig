@@ -47,6 +47,13 @@ config SECURITY_SELINUX_ROTHKO_DIAGNOSTIC
 	  dmesg_restrict; retain normal permissions for log control operations.
 	  Enable only for the rothko bring-up diagnostic boot image.
 
+config SECURITY_SELINUX_ROTHKO_COMPAT
+	bool "Rothko Android SELinux compatibility"
+	depends on SECURITY_SELINUX && ARCH_MEDIATEK && !SECURITY_SELINUX_ROTHKO_DIAGNOSTIC
+	help
+	  Match the stock Rothko Android policy to relocated wakeup statistics
+	  and permit the picture-quality HAL to stat its thermal input.
+
 config SECURITY_SELINUX_AVC_STATS
 	bool "SELinux AVC Statistics"
 	depends on SECURITY_SELINUX

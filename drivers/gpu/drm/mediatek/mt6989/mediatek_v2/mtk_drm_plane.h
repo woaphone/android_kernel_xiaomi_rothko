@@ -15,6 +15,8 @@
 
 #define MTK_PLANE_OVL_TIMELINE_ID(x) (x)
 
+bool mtk_drm_format_is_semiplanar(u32 format);
+
 /* /============================
  */
 /* structure declarations */

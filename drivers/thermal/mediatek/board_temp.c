@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 board NTC thermal driver ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
 /* Copyright (c) 2021 MediaTek Inc. */
 
 #include <linux/bitfield.h>
@@ -133,4 +142,5 @@ static struct platform_driver board_ntc_driver = {
 module_platform_driver(board_ntc_driver);
 
 MODULE_DESCRIPTION("MediaTek MT6685 board thermistor driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

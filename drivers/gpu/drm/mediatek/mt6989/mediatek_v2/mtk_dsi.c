@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 DSI host controller (144Hz/165Hz) adapted for rothko 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2021 MediaTek Inc.
  */
 
@@ -3645,8 +3654,10 @@ static void mtk_dsi_rothko_touch_blank(struct mtk_dsi *dsi, bool blank)
 	int ret;
 
 	if (dsi->ddp_comp.id != DDP_COMPONENT_DSI0 || !dsi->panel ||
-	    !of_device_is_compatible(dsi->panel->dev->of_node,
-				     "n12_42_02_0a_dsc_cmd,lcm"))
+	    (!of_device_is_compatible(dsi->panel->dev->of_node,
+				      "n12_42_02_0a_dsc_cmd,lcm") &&
+	     !of_device_is_compatible(dsi->panel->dev->of_node,
+				      "n12_36_02_0b_dsc_cmd,lcm")))
 		return;
 	ret = xiaomi_touch_panel_blank(blank);
 	if (ret && ret != -ENODEV)
@@ -4102,7 +4113,7 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 
 #if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
 	if (is_mi_dev_support_nova())
-		n12_vis_panel_power(true);
+		vis_dsi_cmd_send(EN_DSI_CMD_POWER_ON, 0, NULL);
 #endif
 
 	if (!mtk_crtc || !mtk_state || !priv || !crtc) {
@@ -4522,7 +4533,7 @@ SKIP_WAIT_FRAME_DONE:
 		mtk_dsi_rothko_touch_blank(dsi, true);
 #if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
 	if (is_mi_dev_support_nova())
-		n12_vis_panel_power(false);
+		vis_dsi_cmd_send(EN_DSI_CMD_POWER_OFF, 0, NULL);
 #endif
 	DDPINFO("%s-\n", __func__);
 	CRTC_MMP_EVENT_END(crtc_idx, dsi_disable,

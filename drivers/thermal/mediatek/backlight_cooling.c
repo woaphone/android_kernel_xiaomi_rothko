@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 backlight cooling device ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
 /* Copyright (c) 2020 MediaTek Inc. */
 
 #include <linux/leds-mtk.h>
@@ -145,4 +154,5 @@ module_platform_driver(backlight_cooling_driver);
 MODULE_SOFTDEP("pre: leds_mtk_disp");
 MODULE_AUTHOR("Henry Huang <henry.huang@mediatek.com>");
 MODULE_DESCRIPTION("MediaTek backlight cooling driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

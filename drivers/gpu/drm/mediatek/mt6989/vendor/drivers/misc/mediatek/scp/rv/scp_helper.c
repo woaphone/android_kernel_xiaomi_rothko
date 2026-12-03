@@ -2936,8 +2936,10 @@ static int scp_device_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	if (!scp_resource_dump_init(pdev))
+	if (!scp_resource_dump_init(pdev)) {
+		scp_ipidev.ipi_inited = 0;
 		return -ENODEV;
+	}
 
 #if SCP_RESERVED_MEM && defined(CONFIG_OF)
 
@@ -2946,6 +2948,7 @@ static int scp_device_probe(struct platform_device *pdev)
 	ret = scp_reserve_memory_ioremap(pdev);
 	if (ret) {
 		pr_notice("[SCP]scp_reserve_memory_ioremap failed\n");
+		scp_ipidev.ipi_inited = 0;
 		return ret;
 	}
 #endif
@@ -2954,12 +2957,15 @@ static int scp_device_probe(struct platform_device *pdev)
 	ret = scp_feature_table_probe(pdev);
 	if (ret) {
 		pr_notice("[SCP] feature_table_probe failed\n");
+		scp_ipidev.ipi_inited = 0;
 		return ret;
 	}
 	/* scp memorydump size probe */
 	ret = memorydump_size_probe(pdev);
-	if (ret)
+	if (ret) {
+		scp_ipidev.ipi_inited = 0;
 		return ret;
+	}
 
 	scp_enable[SCP_A_ID] = 1;
 	return 0;
@@ -3112,10 +3118,40 @@ static struct notifier_block scp_semaphore_init_notifier = {
 /*
  * driver initialization entry point
  */
+static bool __init scp_is_recovery_boot(void)
+{
+	struct {
+		u32 size;
+		u32 tag;
+		u32 bootmode;
+		u32 boottype;
+	} const *tag;
+	struct device_node *chosen;
+	int len = 0;
+	bool is_rec = false;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		chosen = of_find_node_by_path("/chosen@0");
+	if (!chosen)
+		return false;
+
+	tag = of_get_property(chosen, "atag,boot", &len);
+	if (tag && len >= 12 && tag->bootmode == 2)
+		is_rec = true;
+	of_node_put(chosen);
+	return is_rec;
+}
+
 static int __init scp_init(void)
 {
 	int ret = 0;
 	int i = 0;
+
+	if (scp_is_recovery_boot()) {
+		pr_notice("[SCP] recovery boot detected; skipping SCP init\n");
+		return 0;
+	}
 	scp_ipi_resume_dbg = false;
 	/* scp platform initialise */
 	pr_debug("[SCP2] %s begins\n", __func__);

@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Xiaomi touch ioctl/FOD/gesture bridge written by woaphone.
+ */
 /* Xiaomi touch v3 userspace transport backed by the bound touch controller. */
 #include <linux/compat.h>
 #include <linux/device.h>
@@ -10,6 +14,7 @@
 #include <linux/uaccess.h>
 
 #include "xiaomi_touch_common.h"
+#include <linux/rothko_hwid.h>
 
 struct xiaomi_touch_backend {
 	struct class *class;
@@ -152,6 +157,14 @@ int devm_xiaomi_touch_register(struct device *dev,
 	struct xiaomi_touch_backend *backend;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko touch: wbanidanglezuihaodepengyou weiyidepengyou\n");
+		}
+	}
 	backend = devm_kzalloc(dev, sizeof(*backend), GFP_KERNEL);
 	if (!backend)
 		return -ENOMEM;
@@ -237,4 +250,5 @@ void xiaomi_touch_report_fod(struct device *dev, bool pressed)
 EXPORT_SYMBOL_GPL(xiaomi_touch_report_fod);
 
 MODULE_DESCRIPTION("Xiaomi touch v3 transport and controller-backed status");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

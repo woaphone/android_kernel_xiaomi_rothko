@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 charger cooling device adapted for rothko 6.18 by woaphone.
+ */
 /* Copyright (c) 2020 MediaTek Inc. */
 
 #include <linux/module.h>
@@ -6,24 +10,36 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/thermal.h>
+#include "../../power/supply/rothko_pd_cp.h"
+#include <linux/rothko_hwid.h>
 
 struct charger_cooling {
 	struct power_supply *psy;
 	unsigned long state;
+	bool last_fast;
 };
 
-/* MT6375 charge current limits in microamps; -1 releases the limit. */
-static const int charger_limits_ua[] = {
+/* Stock MT6375 charger cooling table (default mode 0) vs fast mode (mode 1). */
+static const int charger_limits_stock_ua[] = {
 	-1, 5200000, 4600000, 4200000, 3800000, 3400000, 3000000, 2600000,
 	2200000, 1800000, 1400000, 1000000, 700000, 500000, 0,
 };
 
+static const int charger_limits_fast_ua[] = {
+	-1, 22500000, 19000000, 16000000, 13000000, 11000000, 9000000, 7500000,
+	6000000, 5000000, 4000000, 3000000, 2200000, 1500000, 0,
+};
+
+#define CHARGER_LIMITS_COUNT ARRAY_SIZE(charger_limits_stock_ua)
+
 static int charger_cooling_apply(struct charger_cooling *cooler, unsigned long state)
 {
-	const union power_supply_propval val = { .intval = charger_limits_ua[state] };
+	bool fast = rothko_fastchg_mode_enabled();
+	const int *table = fast ? charger_limits_fast_ua : charger_limits_stock_ua;
+	const union power_supply_propval val = { .intval = table[state] };
 	int ret;
 
-	if (cooler->state == state)
+	if (cooler->state == state && cooler->last_fast == fast)
 		return 0;
 
 	ret = power_supply_set_property(cooler->psy,
@@ -32,13 +48,14 @@ static int charger_cooling_apply(struct charger_cooling *cooler, unsigned long s
 		return ret;
 
 	WRITE_ONCE(cooler->state, state);
+	cooler->last_fast = fast;
 	power_supply_changed(cooler->psy);
 	return 0;
 }
 
 static int charger_cooling_max(struct thermal_cooling_device *cdev, unsigned long *state)
 {
-	*state = ARRAY_SIZE(charger_limits_ua) - 1;
+	*state = CHARGER_LIMITS_COUNT - 1;
 	return 0;
 }
 
@@ -52,7 +69,7 @@ static int charger_cooling_get(struct thermal_cooling_device *cdev, unsigned lon
 
 static int charger_cooling_set(struct thermal_cooling_device *cdev, unsigned long state)
 {
-	if (state >= ARRAY_SIZE(charger_limits_ua))
+	if (state >= CHARGER_LIMITS_COUNT)
 		return -EINVAL;
 	return charger_cooling_apply(cdev->devdata, state);
 }
@@ -81,6 +98,14 @@ static int charger_cooling_probe(struct platform_device *pdev)
 	struct device *supplier;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko chg_cool: danshiwozhendeshishikekedouzaixiangni\n");
+		}
+	}
 	cooler = devm_kzalloc(dev, sizeof(*cooler), GFP_KERNEL);
 	if (!cooler)
 		return -ENOMEM;
@@ -131,4 +156,5 @@ module_platform_driver(charger_cooling_driver);
 MODULE_SOFTDEP("pre: mt6375_charger mtk_charger");
 MODULE_AUTHOR("Henry Huang <henry.huang@mediatek.com>");
 MODULE_DESCRIPTION("MediaTek MT6375 charger cooling driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

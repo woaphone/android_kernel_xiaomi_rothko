@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 DMA-BUF system heap ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (C) 2023 MediaTek Inc.
  *
  * DMABUF System heap exporter
@@ -1762,5 +1771,6 @@ EXPORT_SYMBOL_GPL(dma_buf_get_gid);
 
 module_init(mtk_system_heap_create);
 module_exit(mtk_system_heap_exit);
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("DMA_BUF");

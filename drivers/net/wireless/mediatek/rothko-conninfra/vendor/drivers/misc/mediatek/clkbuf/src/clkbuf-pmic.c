@@ -976,7 +976,11 @@ struct clkbuf_dts *parse_pmic_dts(struct clkbuf_dts *array,
 	}
 
 	pmic_dev = of_find_device_by_node(pmic_node);
-	pmic_base = dev_get_regmap(pmic_dev->dev.parent, NULL);
+	if (of_device_is_compatible(pmic_node, "mediatek,mt6685-clkbuf"))
+		pmic_base = platform_get_drvdata(pmic_dev);
+	else
+		pmic_base = dev_get_regmap(pmic_dev->dev.parent, NULL);
+	put_device(&pmic_dev->dev);
 
 	/*start parsing pmic dcxo dts*/
 	for_each_child_of_node(pmic_node, xo_buf) {

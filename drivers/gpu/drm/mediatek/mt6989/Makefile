@@ -5,7 +5,7 @@ subdir-ccflags-y += -I$(MT6989_DISPLAY_PATH)/include -I$(MT6989_DISPLAY_PATH)/in
 subdir-ccflags-y += -I$(MT6989_DISPLAY_PATH)/mediatek_v2 -I$(MT6989_DISPLAY_PATH)/mml -I$(MT6989_DISPLAY_PATH)/dpc
 subdir-ccflags-y += -I$(MT6989_DISPLAY_PATH)/include/mt-plat
 # Register the panel driver before the DSI host creates its child devices.
-obj-$(CONFIG_DRM_ROTHKO_N12) += n12/vis_display.o n12/panel-n12-42-02-0a-dsc-cmd.o
+obj-$(CONFIG_DRM_ROTHKO_N12) += n12/vis_display.o n12/vis_display_spi.o n12/vis_display_fw.o n12/vis_display_ops.o n12/panel-n12-42-02-0a-dsc-cmd.o
 CFLAGS_n12/panel-n12-42-02-0a-dsc-cmd.o += \
 	-I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/mtk-interconnect \
 	-I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/cmdq/mailbox \

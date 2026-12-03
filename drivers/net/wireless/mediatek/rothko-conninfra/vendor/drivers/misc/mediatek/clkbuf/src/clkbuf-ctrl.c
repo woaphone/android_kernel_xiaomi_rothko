@@ -3,6 +3,8 @@
  * Copyright (c) 2022 MediaTek Inc.
  * Author: Kuan-Hsin Lee <Kuan-Hsin.Lee@mediatek.com>
  */
+#include <linux/regmap.h>
+#include <linux/of_platform.h>
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -221,9 +223,23 @@ static int clkbuf_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int nums = 0, i;
 
+	struct platform_device *pmic;
+	struct device_node *pmic_node __free(device_node) = NULL;
 	int (**init_call)(struct clkbuf_dts *, struct device *) = sub_init;
+	bool ready;
 
 	CLKBUF_DBG("\n");
+
+	pmic_node = of_parse_phandle(dev->of_node, "pmic", 0);
+	if (of_device_is_compatible(pmic_node, "mediatek,mt6685-clkbuf")) {
+		pmic = of_find_device_by_node(pmic_node);
+		if (!pmic)
+			return -EPROBE_DEFER;
+		ready = !!platform_get_drvdata(pmic);
+		put_device(&pmic->dev);
+		if (!ready)
+			return -EPROBE_DEFER;
+	}
 
 	array = parse_dt(pdev);
 	if (!array)
@@ -342,7 +358,50 @@ static struct platform_driver clkbuf_driver = {
 			.pm = &clk_buf_suspend_ops,
 	},
 };
-module_platform_driver(clkbuf_driver);
+/*
+ * Rothko's pmic-supply points to the MT6685 clkbuf child. Publish its
+ * parent's regmap once the MFD has created the actual supplier device.
+ */
+static int mt6685_clkbuf_probe(struct platform_device *pdev)
+{
+	struct regmap *regmap = dev_get_regmap(pdev->dev.parent, NULL);
+
+	if (!regmap)
+		return -EPROBE_DEFER;
+
+	platform_set_drvdata(pdev, regmap);
+	return 0;
+}
+
+static const struct of_device_id mt6685_clkbuf_match[] = {
+	{ .compatible = "mediatek,mt6685-clkbuf" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, mt6685_clkbuf_match);
+
+static struct platform_driver mt6685_clkbuf_driver = {
+	.probe = mt6685_clkbuf_probe,
+	.driver = {
+		.name = "mt6685-clkbuf",
+		.of_match_table = mt6685_clkbuf_match,
+	},
+};
+
+static struct platform_driver * const clkbuf_drivers[] = {
+	&mt6685_clkbuf_driver,
+	&clkbuf_driver,
+};
+static int __init clkbuf_init(void)
+{
+	return platform_register_drivers(clkbuf_drivers, ARRAY_SIZE(clkbuf_drivers));
+}
+module_init(clkbuf_init);
+
+static void __exit clkbuf_exit(void)
+{
+	platform_unregister_drivers(clkbuf_drivers, ARRAY_SIZE(clkbuf_drivers));
+}
+module_exit(clkbuf_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("MediaTek CLKBUF CTRL Driver");
 MODULE_AUTHOR("Kuan-Hsin Lee <kuan-hsin.lee@mediatek.com>");

@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Rothko optical fingerprint netlink/power driver written by woaphone.
+ */
 /* Rothko Goodix FOD hardware controls for the Xiaomi TEE HAL. */
 
 #include <linux/compat.h>
@@ -26,6 +30,7 @@
 #include <linux/uaccess.h>
 #include <net/net_namespace.h>
 #include <net/netlink.h>
+#include <linux/rothko_hwid.h>
 
 #define FP_NAME			"xiaomi-fp"
 #define FP_HAL_UID		KUIDT_INIT(1000)
@@ -517,6 +522,15 @@ static int rothko_fp_probe(struct platform_device *pdev)
 	u32 protocol;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("xiwangnibuyaoqipianwo woxiangxinnide\n");
+		pr_info("woaphone trusts her\n");
+		}
+	}
 	ret = of_property_read_u32(dev->of_node, "netlink-event", &protocol);
 	if (ret || protocol != 29)
 		return dev_err_probe(dev, ret ?: -EINVAL, "invalid netlink event protocol\n");
@@ -634,4 +648,5 @@ static struct platform_driver rothko_fp_driver = {
 module_platform_driver(rothko_fp_driver);
 
 MODULE_DESCRIPTION("Rothko Goodix FOD TEE hardware transport");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

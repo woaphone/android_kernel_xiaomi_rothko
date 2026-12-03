@@ -4768,7 +4768,7 @@ static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
 	struct mtk_drm_lyeblob_ids *lyeblob_ids;
 	enum SCN_FACTOR scn_decision_flag = SCN_NO_FACTOR;
 	int crtc_num, crtc_mask;
-	int disp_idx = 0, hrt_idx;
+	int disp_idx = 0, hrt_idx, i;
 	struct debug_gles_range dbg_gles = {-1, -1};
 	struct mtk_lye_ddp_state lye_state = {0};
 	struct mtk_drm_private *priv = dev->dev_private;
@@ -4842,6 +4842,19 @@ static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
 	if (disp_idx == 0 && layering_info.layer_num[HRT_PRIMARY] > 0) {
 		check_is_mml_layer(disp_idx, &layering_info,
 			dev, _layering_rule_get_hrt_idx(disp_idx));
+		if (priv->data->mmsys_id == MMSYS_MT6989 &&
+		    priv->crtc[0] && !to_mtk_crtc(priv->crtc[0])->path_data->is_discrete_path) {
+			for (i = 0; i < layering_info.layer_num[HRT_PRIMARY]; i++) {
+				struct drm_mtk_layer_config *layer =
+					&layering_info.input_config[HRT_PRIMARY][i];
+
+				/* A raw semiplanar buffer needs conversion before OVL scanout. */
+				if (!layer->secure &&
+				    mtk_drm_format_is_semiplanar(layer->src_fmt) &&
+				    !(layer->layer_caps & DISP_MML_CAPS_MASK))
+					mtk_rollback_layer_to_GPU(&layering_info, HRT_PRIMARY, i);
+			}
+		}
 		check_gles_change(&dbg_gles, __LINE__, false);
 	}
 

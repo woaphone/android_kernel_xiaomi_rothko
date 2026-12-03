@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * Rothko secondary camera VCM driver ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
 // Copyright (c) 2019 MediaTek Inc.
 
 #include <linux/delay.h>
@@ -618,4 +627,5 @@ module_i2c_driver(main2_vcm_i2c_driver);
 
 MODULE_AUTHOR("Po-Hao Huang <Po-Hao.Huang@mediatek.com>");
 MODULE_DESCRIPTION("MAIN2_VCM VCM driver");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

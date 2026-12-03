@@ -368,6 +368,13 @@ struct dma_buf_ops {
  *
  * Device DMA access is handled by the separate &struct dma_buf_attachment.
  */
+#ifdef CONFIG_DMABUF_SYSFS_STATS
+struct dma_buf_sysfs_entry {
+	struct kobject kobj;
+	struct dma_buf *dmabuf;
+};
+#endif
+
 struct dma_buf {
 	/**
 	 * @size:
@@ -506,19 +513,6 @@ struct dma_buf {
 
 		__poll_t active;
 	} cb_in, cb_out;
-#ifdef CONFIG_DMABUF_SYSFS_STATS
-	/**
-	 * @sysfs_entry:
-	 *
-	 * For exposing information about this buffer in sysfs. See also
-	 * `DMA-BUF statistics`_ for the uapi this enables.
-	 */
-	struct dma_buf_sysfs_entry {
-		struct kobject kobj;
-		struct dma_buf *dmabuf;
-	} *sysfs_entry;
-#endif
-
 	/**
 	 * @nr_task_refs:
 	 *
@@ -526,7 +520,12 @@ struct dma_buf {
 	 */
 	atomic64_t nr_task_refs;
 
+#ifdef CONFIG_DMABUF_SYSFS_STATS
+	/* Reserve slot 2 for mtk_system_heap.c (stores dmabuf inode no.). */
+	ANDROID_KABI_USE(1, struct dma_buf_sysfs_entry *sysfs_entry);
+#else
 	ANDROID_KABI_RESERVE(1);
+#endif
 	ANDROID_KABI_RESERVE(2);
 };
 

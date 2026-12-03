@@ -210,6 +210,13 @@ config CPU_FREQ_GOV_SCHEDUTIL
 
 	  If in doubt, say N.
 
+config ROTHKO_CPU_FREQ_GOV_SUGOV_EXT
+	bool "MediaTek sugov_ext governor for Rothko"
+	depends on CPU_FREQ_GOV_SCHEDUTIL && MT6989_OPP_CAPACITY
+	help
+	  Use the MT6989 firmware capacity table to select CPU frequencies
+	  and expose separate rate limits for raising and lowering frequency.
+
 comment "CPU frequency scaling drivers"
 
 config CPUFREQ_DT

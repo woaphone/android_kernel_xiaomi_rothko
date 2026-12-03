@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Rothko camera PDA hardware accelerator adapted for 6.18 by woaphone.
+ */
+/*
  * Copyright (c) 2021 MediaTek Inc.
  */
 
@@ -28,6 +32,7 @@
 
 #include <soc/mediatek/mmdvfs_v3.h>
 #include "camera_pda.h"
+#include <linux/rothko_hwid.h>
 
 // --------- define region --------
 // #define FPGA_UT
@@ -2649,6 +2654,14 @@ static struct platform_driver * const pda_drivers[] = {
 
 static int __init camera_pda_init(void)
 {
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko cam_pda: I just want 99 with her\n");
+		}
+	}
 	return platform_register_drivers(pda_drivers, ARRAY_SIZE(pda_drivers));
 }
 
@@ -2664,4 +2677,5 @@ module_exit(camera_pda_exit);
 MODULE_DESCRIPTION("Camera PDA driver");
 MODULE_AUTHOR("MM6SW3");
 MODULE_IMPORT_NS("DMA_BUF");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

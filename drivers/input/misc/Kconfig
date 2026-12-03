@@ -994,6 +994,14 @@ config INPUT_STPMIC1_ONKEY
 
 source "drivers/input/misc/rothko_aw8697/Kconfig"
 
+config ROTHKO_SIH6887_HAPTIC
+	tristate "Rothko SIH6887 haptic controller"
+	depends on I2C && OF
+	select INPUT_FF_MEMLESS
+	select REGMAP_I2C
+	help
+	  Enable the Silicon 6887 haptic controller with the 0809 actuator.
+
 config ROTHKO_FINGERPRINT
 	bool "Xiaomi Rothko Goodix TEE fingerprint controls"
 	depends on OF && PINCTRL && REGULATOR && NET && PM

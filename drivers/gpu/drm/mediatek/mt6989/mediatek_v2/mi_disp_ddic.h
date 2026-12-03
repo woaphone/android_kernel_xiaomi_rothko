@@ -21,5 +21,6 @@ struct mi_ddic_cmd {
 /* With WAIT_TE, stock bit 3 is passed as blocking, not as skip_lock. */
 int mi_disp_panel_ddic_send_cmd(const struct mi_ddic_cmd *table,
 		unsigned int count, unsigned int flags);
+int mi_dsi_panel_chk_tricking_status(void);
 
 #endif

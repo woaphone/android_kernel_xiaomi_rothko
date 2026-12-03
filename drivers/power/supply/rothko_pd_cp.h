@@ -18,6 +18,12 @@ bool rothko_pd_cp_active(struct mtk_charger *info);
 bool rothko_pd_cp_attached(struct mtk_charger *info);
 bool rothko_pd_cp_switching(struct mtk_charger *info);
 bool rothko_pd_cp_verifying(struct mtk_charger *info);
+bool rothko_fastchg_mode_enabled(void);
+int rothko_get_thermal_level(void);
+int rothko_set_thermal_level(int level);
+int rothko_get_thermal_fcc_override_ua(void);
+int rothko_set_thermal_fcc_override_ua(int ua);
+int rothko_pd_cp_stock_buck_limit_ua(struct mtk_charger *info);
 #else
 static inline void rothko_pd_cp_init(struct mtk_charger *info) { }
 static inline bool rothko_pd_cp_poll(struct mtk_charger *info, bool allow) { return false; }
@@ -25,6 +31,12 @@ static inline bool rothko_pd_cp_active(struct mtk_charger *info) { return false;
 static inline bool rothko_pd_cp_attached(struct mtk_charger *info) { return false; }
 static inline bool rothko_pd_cp_switching(struct mtk_charger *info) { return false; }
 static inline bool rothko_pd_cp_verifying(struct mtk_charger *info) { return false; }
+static inline bool rothko_fastchg_mode_enabled(void) { return false; }
+static inline int rothko_get_thermal_level(void) { return 0; }
+static inline int rothko_set_thermal_level(int level) { return 0; }
+static inline int rothko_get_thermal_fcc_override_ua(void) { return -1; }
+static inline int rothko_set_thermal_fcc_override_ua(int ua) { return 0; }
+static inline int rothko_pd_cp_stock_buck_limit_ua(struct mtk_charger *info) { return -1; }
 #endif
 
 #endif

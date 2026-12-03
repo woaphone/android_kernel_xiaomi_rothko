@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 ARM SMMU v3 driver ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2023 MediaTek Inc.
  * Author: Ning Li <ning.li@mediatek.com>
  */
@@ -3619,4 +3628,5 @@ EXPORT_SYMBOL_GPL(mtk_smmu_unregister_pmu_device);
 #endif
 
 MODULE_DESCRIPTION("MediaTek SMMUv3 Customization");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

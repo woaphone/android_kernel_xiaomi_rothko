@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 ConnInfra v3 core ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2022 MediaTek Inc.
  */
 
@@ -42,6 +51,8 @@
 */
 #include <linux/delay.h>
 #include <linux/ratelimit.h>
+#include <linux/rwsem.h>
+#include <linux/suspend.h>
 
 /*******************************************************************************
 *                              C O N S T A N T S
@@ -100,6 +111,41 @@ static void connv3_core_wake_lock_put(void);
 
 struct connv3_ctx g_connv3_ctx;
 static struct osal_wake_lock g_connv3_wake_lock;
+
+/*
+ * The connv3 reset coordinator waits for the WLAN reset thread, so both
+ * must be able to hold the read side. Suspend never waits on active resets.
+ */
+static DECLARE_RWSEM(connv3_reset_pm);
+
+int connv3_reset_suspend_prepare(void)
+{
+	return down_write_trylock(&connv3_reset_pm) ? 0 : -EBUSY;
+}
+EXPORT_SYMBOL_GPL(connv3_reset_suspend_prepare);
+
+void connv3_reset_suspend_finish(void)
+{
+	up_write(&connv3_reset_pm);
+}
+EXPORT_SYMBOL_GPL(connv3_reset_suspend_finish);
+
+void connv3_reset_begin(void)
+{
+	if (down_read_trylock(&connv3_reset_pm))
+		return;
+
+	/* A reset requested during s2idle needs the devices to resume first. */
+	pm_system_wakeup();
+	down_read(&connv3_reset_pm);
+}
+EXPORT_SYMBOL_GPL(connv3_reset_begin);
+
+void connv3_reset_end(void)
+{
+	up_read(&connv3_reset_pm);
+}
+EXPORT_SYMBOL_GPL(connv3_reset_end);
 
 /*******************************************************************************
 *                           P R I V A T E   D A T A
@@ -538,10 +584,12 @@ static int opfunc_chip_rst(struct msg_op_data *op)
 	const unsigned int subdrv_all_done = (0x1 << CONNV3_DRV_TYPE_MAX) - 1;
 	struct timespec64 pre_begin, pre_end, reset_end, done_end;
 
+	connv3_reset_begin();
+
 	if (g_connv3_ctx.core_status == DRV_STS_POWER_OFF) {
 		pr_info("No subsys on, just return");
 		_connv3_core_update_rst_status(CHIP_RST_NONE);
-		return 0;
+		goto out;
 	}
 
 	osal_gettimeofday(&pre_begin);
@@ -627,6 +675,8 @@ static int opfunc_chip_rst(struct msg_op_data *op)
 				timespec64_to_ms(&pre_end, &reset_end),
 				timespec64_to_ms(&reset_end, &done_end));
 
+out:
+	connv3_reset_end();
 	return 0;
 }
 

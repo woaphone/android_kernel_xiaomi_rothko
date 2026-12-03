@@ -1664,6 +1664,55 @@ out:
 }
 EXPORT_SYMBOL(mi_disp_panel_ddic_send_cmd);
 
+int mi_dsi_panel_chk_tricking_status(void)
+{
+	static const struct mi_ddic_cmd page1_cmd = {
+		.command = 0xf0,
+		.count = 5,
+		.para_list = { 0x55, 0xaa, 0x52, 0x08, 0x01 },
+	};
+	struct mtk_ddic_dsi_msg *cmd_msg;
+	u8 tx[1] = { 0xc3 };
+	u8 *rx;
+	int ret;
+
+	ret = mi_disp_panel_ddic_send_cmd(&page1_cmd, 1, 0);
+	if (ret)
+		return ret;
+
+	cmd_msg = kzalloc(sizeof(*cmd_msg), GFP_KERNEL);
+	rx = kzalloc(9, GFP_KERNEL);
+	if (!cmd_msg || !rx) {
+		kfree(rx);
+		kfree(cmd_msg);
+		return -ENOMEM;
+	}
+
+	cmd_msg->channel = 0;
+	cmd_msg->tx_cmd_num = 1;
+	cmd_msg->type[0] = 0x06;
+	cmd_msg->tx_buf[0] = tx;
+	cmd_msg->tx_len[0] = 1;
+	cmd_msg->rx_cmd_num = 1;
+	cmd_msg->rx_buf[0] = rx;
+	cmd_msg->rx_len[0] = 9;
+
+	ret = mtk_ddic_dsi_read_cmd(cmd_msg);
+	if (!ret) {
+		if (rx[4] == 0x00)
+			ret = 0;
+		else if (rx[4] == 0xff)
+			ret = 1;
+		else
+			ret = 2;
+	}
+
+	kfree(rx);
+	kfree(cmd_msg);
+	return ret;
+}
+EXPORT_SYMBOL(mi_dsi_panel_chk_tricking_status);
+
 static void set_cwb_info_buffer(struct drm_crtc *crtc, int format)
 {
 

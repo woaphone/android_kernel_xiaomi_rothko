@@ -42,6 +42,7 @@ struct n12_42 {
 	int error;
 	u8 build_id;
 	unsigned int refresh_rate;
+	unsigned int pending_refresh_rate;
 	unsigned int gir_status;
 	unsigned int gray_level;
 };

@@ -3727,6 +3727,28 @@ filegroup(
 )
 
 filegroup(
+    name = "rothko_nogz_vhe_n12_165_rekernel_defconfigs",
+    srcs = [
+        "arch/arm64/configs/rothko_kernelsu_defconfig",
+        "arch/arm64/configs/rothko_nogz_hcrx_test_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_n12_power_defconfig",
+        "arch/arm64/configs/rothko_165_rekernel_defconfig",
+    ],
+)
+
+filegroup(
+    name = "rothko_nogz_vhe_n12_165_rekernel_android17_defconfigs",
+    srcs = [
+        "arch/arm64/configs/rothko_kernelsu_defconfig",
+        "arch/arm64/configs/rothko_nogz_hcrx_test_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_n12_power_defconfig",
+        "arch/arm64/configs/rothko_165_rekernel_android17_defconfig",
+    ],
+)
+
+filegroup(
     name = "rothko_sleep_pstore_defconfigs",
     srcs = [
         ":rothko_kernelsu_defconfigs",
@@ -3801,21 +3823,7 @@ kernel_build(
     makefile = ":Makefile",
     module_implicit_outs = get_rothko_gki_modules_list() + get_kunit_modules_list("arm64"),
     post_defconfig_fragments = ["arch/arm64/configs/rothko_gki.fragment"],
-    module_outs = [
-        "drivers/media/platform/mediatek/rothko-camera/camera_dpe_isp7sp.ko",
-        "drivers/media/platform/mediatek/rothko-camera/camera_eeprom_v4l2.ko",
-        "net/rothko_minet/minet.ko",
-        "drivers/net/rothko_miwill/miwill.ko",
-        "drivers/media/platform/mediatek/rothko-camera/main2_vcm.ko",
-        "drivers/media/platform/mediatek/rothko-camera/main_vcm.ko",
-        "drivers/media/platform/mediatek/rothko-camera/pda_drv_mt6989.ko",
-        "drivers/misc/mediatek/rothko-irtx/mtk-pwm.ko",
-        "drivers/misc/mediatek/rothko-irtx/mtk_irtx_pwm.ko",
-        "drivers/nvmem/nvmem_mt635x_efuse.ko",
-        "drivers/thermal/mediatek/backlight_cooling.ko",
-        "drivers/thermal/mediatek/charger_cooling.ko",
-        "drivers/thermal/mediatek/pmic_temp.ko",
-    ],
+    module_outs = [],
 )
 
 kernel_modules_install(

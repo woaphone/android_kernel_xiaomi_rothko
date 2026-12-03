@@ -191,6 +191,12 @@ if ! test -e ${objtree}/include/config/auto.conf; then
 	exit 1
 fi
 
+rothko_release=$(sed -n 's/^CONFIG_ROTHKO_KERNEL_RELEASE=//p' "${objtree}/include/config/auto.conf")
+if test -n "$rothko_release"; then
+	echo "$rothko_release"
+	exit 0
+fi
+
 # version string from CONFIG_LOCALVERSION
 config_localversion=$(sed -n 's/^CONFIG_LOCALVERSION=\(.*\)$/\1/p' ${objtree}/include/config/auto.conf)
 

@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 DDR devfreq provider adapted for rothko 6.18 by woaphone.
+ */
 #include <linux/arm-smccc.h>
 #include <linux/devfreq.h>
 #include <linux/kobject.h>
@@ -11,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <soc/mediatek/dramc.h>
+#include <linux/rothko_hwid.h>
 
 /* MT6989 firmware enumerates gears from lowest to highest. */
 #define DVFSRC_DDR_GET_FREQ_INFO		5
@@ -127,6 +132,14 @@ static int mtk_ddr_probe(struct platform_device *pdev)
 	struct devfreq *df;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko dvfsrc: wbanidanglezuihaodepengyou weiyidepengyou\n");
+		}
+	}
 	if (!mtk_dramc_get_data_rate())
 		return -EPROBE_DEFER;
 
@@ -169,4 +182,5 @@ static struct platform_driver mtk_ddr_driver = {
 	},
 };
 module_platform_driver(mtk_ddr_driver);
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Rothko IR blaster PWM driver written for 6.18 by woaphone.
+ */
+/*
  * Copyright (c) 2019 MediaTek Inc.
  * MT6989 port with the original rothko /dev/irtx ABI.
  */
@@ -22,6 +26,7 @@
 #include <linux/unaligned.h>
 
 #include "mtk-pwm.h"
+#include <linux/rothko_hwid.h>
 
 #define IRTX_SET_CARRIER	_IOW('R', 0, __u32)
 #define IRTX_GET_FEATURES	_IOR('R', 1, __u32)
@@ -287,6 +292,14 @@ static int mtk_irtx_probe(struct platform_device *pdev)
 	u32 invert;
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
+			__rothko_wm_once = true;
+		pr_info("danshiwozhendeshishikekedouzaixiangnixiwangnibuyaoqipianwowoxiangxinnide - woaphone for her\n");
+		}
+	}
 	ir = kzalloc(sizeof(*ir), GFP_KERNEL);
 	if (!ir)
 		return -ENOMEM;
@@ -389,4 +402,5 @@ static struct platform_driver mtk_irtx_driver = {
 module_platform_driver(mtk_irtx_driver);
 
 MODULE_DESCRIPTION("MediaTek MT6989 PWM infrared transmitter");
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

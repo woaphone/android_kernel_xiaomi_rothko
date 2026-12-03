@@ -1778,7 +1778,8 @@ static void glBusSetMsiEnable(struct pci_dev *dev, int enable)
 {
 	uint16_t control;
 
-	pci_read_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, &control);
+	if (pci_read_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, &control))
+		return;
 	control &= ~PCI_MSI_FLAGS_ENABLE;
 	if (enable)
 		control |= PCI_MSI_FLAGS_ENABLE;

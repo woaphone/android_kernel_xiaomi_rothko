@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Hardware identity supplied by the rothko bootloader. */
+/*
+ * Hardware identity supplied by the rothko bootloader.
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 port)
+ */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/rothko_hwid.h>
+
+bool rothko_board_diag_flag;
+EXPORT_SYMBOL_GPL(rothko_board_diag_flag);
 
 static unsigned int hwid_value;
 static char *project_name;
@@ -23,4 +29,5 @@ const char *product_name_get(void)
 }
 EXPORT_SYMBOL_GPL(product_name_get);
 
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
