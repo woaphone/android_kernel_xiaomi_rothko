@@ -30,6 +30,7 @@
 #include <linux/srcu.h>
 #include <linux/oom.h>          /* check_stable_address_space */
 #include <linux/pagewalk.h>
+#include <linux/ptshare.h>
 
 #include <linux/uprobes.h>
 
@@ -141,6 +142,11 @@ static bool valid_vma(struct vm_area_struct *vma, bool is_register)
 
 	if (is_register)
 		flags |= VM_WRITE;
+
+	if (vma_is_ptshare_shadow(vma))
+		return false;
+	if (!is_register && vma_is_ptshare_client(vma))
+		return false;
 
 	return vma->vm_file && (vma->vm_flags & flags) == VM_MAYEXEC;
 }
@@ -834,7 +840,7 @@ static struct uprobe *hprobe_expire(struct hprobe *hprobe, bool get)
 		if (try_cmpxchg(&hprobe->state, &hstate, uprobe ? HPROBE_STABLE : HPROBE_GONE)) {
 			/* We won the race, we are the ones to unlock SRCU */
 			__srcu_read_unlock(&uretprobes_srcu, hprobe->srcu_idx);
-			return get ? get_uprobe(uprobe) : uprobe;
+			return get && uprobe ? get_uprobe(uprobe) : uprobe;
 		}
 
 		/*
@@ -1160,6 +1166,10 @@ static int install_breakpoint(struct uprobe *uprobe, struct vm_area_struct *vma,
 	int ret;
 
 	ret = prepare_uprobe(uprobe, vma->vm_file, mm, vaddr);
+	if (ret)
+		return ret;
+
+	ret = ptshare_unshare_vma_locked(vma);
 	if (ret)
 		return ret;
 
@@ -1613,6 +1623,9 @@ int uprobe_mmap(struct vm_area_struct *vma)
 		delayed_ref_ctr_inc(vma);
 
 	if (!valid_vma(vma, true))
+		return 0;
+
+	if (vma_is_ptshare_client(vma))
 		return 0;
 
 	inode = file_inode(vma->vm_file);

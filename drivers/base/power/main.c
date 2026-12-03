@@ -292,6 +292,10 @@ static void dpm_wait_on(struct device *dev, bool async, unsigned int attempt,
 	if (!dev)
 		return;
 
+	/* Devices with no PM support don't use the completion. */
+	if (dev->power.no_pm)
+		return;
+
 	if (async || (pm_async_enabled && dev->power.async_suspend)) {
 		bool record = attempt && !completion_done(&dev->power.completion);
 
@@ -2376,6 +2380,7 @@ unlock:
 
 	if (ret < 0) {
 		suspend_report_result(dev, callback, ret);
+		pm_runtime_unblock(dev);
 		pm_runtime_put(dev);
 		return ret;
 	}
