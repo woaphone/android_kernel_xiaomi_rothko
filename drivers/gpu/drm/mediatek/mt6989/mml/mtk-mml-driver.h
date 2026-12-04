@@ -260,6 +260,8 @@ void mml_record_dump(struct mml_dev *mml);
 
 s32 mml_subcomp_init(struct platform_device *comp_pdev,
 	int subcomponent, struct mml_comp *comp);
+s32 mml_subcomp_init_shared(struct platform_device *comp_pdev,
+	int subcomponent, struct mml_comp *comp, const struct mml_comp *shared);
 s32 mml_register_comp(struct device *master, struct mml_comp *comp);
 void mml_unregister_comp(struct device *master, struct mml_comp *comp);
 

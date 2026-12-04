@@ -564,7 +564,7 @@ static inline int of_mml_read_comp_name_index(const struct device_node *np,
 static const char *comp_clock_names = "comp-clock-names";
 
 static s32 comp_init(struct platform_device *pdev, struct mml_comp *comp,
-	const char *clkpropname)
+	const char *clkpropname, const struct mml_comp *shared)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *node = dev->of_node;
@@ -575,12 +575,17 @@ static s32 comp_init(struct platform_device *pdev, struct mml_comp *comp,
 
 	mml_msg("%s comp id %u %s (%s)", __func__, comp->id, comp->name, clkpropname);
 
-	comp->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
-	if (!res) {
-		dev_err(dev, "failed to get resource\n");
-		return -EINVAL;
+	if (shared) {
+		/* Logical MML SYS components occupy the same register window. */
+		comp->base = shared->base;
+		comp->base_pa = shared->base_pa;
+	} else {
+		comp->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+		if (IS_ERR(comp->base))
+			return PTR_ERR(comp->base);
+
+		comp->base_pa = res->start;
 	}
-	comp->base_pa = res->start;
 
 	/* ignore clks if clkpropname is null as subcomponent */
 	if (!clkpropname)
@@ -647,12 +652,12 @@ s32 mml_comp_init(struct platform_device *comp_pdev, struct mml_comp *comp)
 	}
 	comp->id = comp_id;
 	of_mml_read_comp_name_index(node, 0, &comp->name);
-	return comp_init(comp_pdev, comp, comp_clock_names);
+	return comp_init(comp_pdev, comp, comp_clock_names, NULL);
 }
 EXPORT_SYMBOL_GPL(mml_comp_init);
 
-s32 mml_subcomp_init(struct platform_device *comp_pdev,
-	int subcomponent, struct mml_comp *comp)
+s32 mml_subcomp_init_shared(struct platform_device *comp_pdev,
+	int subcomponent, struct mml_comp *comp, const struct mml_comp *shared)
 {
 	struct device *dev = &comp_pdev->dev;
 	struct device_node *node = dev->of_node;
@@ -680,7 +685,12 @@ s32 mml_subcomp_init(struct platform_device *comp_pdev,
 	} else if (!comp->sub_idx) {
 		name_ptr = comp_clock_names;
 	}
-	return comp_init(comp_pdev, comp, name_ptr);
+	return comp_init(comp_pdev, comp, name_ptr, shared);
+}
+s32 mml_subcomp_init(struct platform_device *comp_pdev,
+	int subcomponent, struct mml_comp *comp)
+{
+	return mml_subcomp_init_shared(comp_pdev, subcomponent, comp, NULL);
 }
 EXPORT_SYMBOL_GPL(mml_subcomp_init);
 
