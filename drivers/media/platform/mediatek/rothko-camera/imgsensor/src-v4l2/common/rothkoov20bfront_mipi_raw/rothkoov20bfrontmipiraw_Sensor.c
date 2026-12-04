@@ -640,8 +640,9 @@ static struct subdrv_pw_seq_entry pw_seq[] = {
 	{HW_ID_RST, 0, 1},
 	{HW_ID_MCLK1_DRIVING_CURRENT, 6, 1},
 	{HW_ID_DOVDD, 1800000, 0},
-	{HW_ID_AVDD, 1, 0},
-	{HW_ID_DVDD, 1, 5},
+	/* The TW207 board supplies both voltages through LDO init-voltage. */
+	{HW_ID_AVDD, ADAPTOR_RAIL_ENABLE_ONLY, 0},
+	{HW_ID_DVDD, ADAPTOR_RAIL_ENABLE_ONLY, 5},
 	{HW_ID_RST, 1, 4}
 };
 

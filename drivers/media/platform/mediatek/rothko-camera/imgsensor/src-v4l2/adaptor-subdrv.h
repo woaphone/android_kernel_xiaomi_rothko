@@ -138,6 +138,9 @@ enum GENERI_LONG_PACKET_DT {
 	GLP_DT_0X17,
 };
 
+/* Enable a regulator at its already configured voltage. */
+#define ADAPTOR_RAIL_ENABLE_ONLY (-1)
+
 struct subdrv_pw_seq_entry {
 	int id;
 	int val;
