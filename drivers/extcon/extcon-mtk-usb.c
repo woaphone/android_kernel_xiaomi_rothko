@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_graph.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regulator/consumer.h>
@@ -45,6 +46,7 @@ struct mtk_extcon_info {
 	struct mutex lock;
 	enum usb_role cur_role;
 	bool role_synced;
+	unsigned int attach_seq;
 
 	struct tcpc_device *tcpc_dev;
 	struct notifier_block tcpc_nb;
@@ -218,10 +220,9 @@ static bool mtk_usb_psy_check_one(const char *name)
 		return false;
 	}
 
-	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &usb_type) &&
-	    (usb_type.intval == POWER_SUPPLY_USB_TYPE_SDP ||
-	     usb_type.intval == POWER_SUPPLY_USB_TYPE_CDP))
-		is_data = true;
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &usb_type))
+		is_data = usb_type.intval == POWER_SUPPLY_USB_TYPE_SDP ||
+			  usb_type.intval == POWER_SUPPLY_USB_TYPE_CDP;
 	else if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_TYPE, &ptype) &&
 		 (ptype.intval == POWER_SUPPLY_TYPE_USB ||
 		  ptype.intval == POWER_SUPPLY_TYPE_USB_CDP))
@@ -231,7 +232,7 @@ static bool mtk_usb_psy_check_one(const char *name)
 	return is_data;
 }
 
-static bool mtk_usb_psy_is_data_host(struct mtk_extcon_info *extcon)
+static bool mtk_usb_psy_is_data_host(void)
 {
 	if (mtk_usb_psy_check_one("mtk-master-charger"))
 		return true;
@@ -242,23 +243,44 @@ static bool mtk_usb_psy_is_data_host(struct mtk_extcon_info *extcon)
 	return false;
 }
 
+static bool mtk_extcon_is_sink(u8 state)
+{
+	return state == TYPEC_ATTACHED_SNK || state == TYPEC_ATTACHED_NORP_SRC ||
+	       state == TYPEC_ATTACHED_CUSTOM_SRC || state == TYPEC_ATTACHED_DBGACC_SNK;
+}
+
 static void mtk_usb_extcon_psy_detector(struct work_struct *work)
 {
 	struct mtk_extcon_info *extcon =
 		container_of(to_delayed_work(work), struct mtk_extcon_info, wq_psy);
+	struct tcpc_device *tcpc = extcon->tcpc_dev;
+	unsigned int attach_seq;
 	enum usb_role cur;
 
 	mutex_lock(&extcon->lock);
-	cur = extcon->role_dirty ? extcon->pending_role : extcon->cur_role;
+	attach_seq = extcon->attach_seq;
 	mutex_unlock(&extcon->lock);
 
-	if (cur == USB_ROLE_HOST)
+	if (!mtk_extcon_is_sink(tcpm_inquire_typec_attach_state(tcpc)))
 		return;
 
-	if (mtk_usb_psy_is_data_host(extcon))
-		mtk_usb_extcon_set_role(extcon, USB_ROLE_DEVICE);
-	else
-		mtk_usb_extcon_set_role(extcon, USB_ROLE_NONE);
+	if (!mtk_usb_psy_is_data_host() &&
+	    !(tcpm_inquire_pd_connected(tcpc) && tcpm_inquire_usb_comm(tcpc)))
+		return;
+
+	/*
+	 * Charger classification can select device mode, but an established
+	 * role is owned by Type-C attach/detach and data-role swap events.
+	 */
+	mutex_lock(&extcon->lock);
+	cur = extcon->role_dirty ? extcon->pending_role : extcon->cur_role;
+	if (attach_seq == extcon->attach_seq && cur == USB_ROLE_NONE &&
+	    mtk_extcon_is_sink(tcpm_inquire_typec_attach_state(tcpc))) {
+		extcon->pending_role = USB_ROLE_DEVICE;
+		extcon->role_dirty = true;
+		queue_work(extcon->extcon_wq, &extcon->wq_role);
+	}
+	mutex_unlock(&extcon->lock);
 }
 
 static int mtk_usb_extcon_psy_notifier(struct notifier_block *nb,
@@ -268,7 +290,7 @@ static int mtk_usb_extcon_psy_notifier(struct notifier_block *nb,
 		container_of(nb, struct mtk_extcon_info, psy_nb);
 	struct power_supply *psy = data;
 
-	if (event != PSY_EVENT_PROP_CHANGED || !psy)
+	if (!extcon->bypss_typec_sink || event != PSY_EVENT_PROP_CHANGED || !psy)
 		return NOTIFY_DONE;
 
 	if (!strcmp(psy->desc->name, "mtk-master-charger") ||
@@ -296,6 +318,9 @@ static int mtk_extcon_tcpc_notifier(struct notifier_block *nb,
 	case TCP_NOTIFY_TYPEC_STATE:
 		old_state = noti->typec_state.old_state;
 		new_state = noti->typec_state.new_state;
+		mutex_lock(&extcon->lock);
+		extcon->attach_seq++;
+		mutex_unlock(&extcon->lock);
 		dev_info(extcon->dev, "TCPC typec state %u -> %u\n",
 			 old_state, new_state);
 		if (new_state == TYPEC_ATTACHED_SRC ||
@@ -310,22 +335,23 @@ static int mtk_extcon_tcpc_notifier(struct notifier_block *nb,
 			mtk_usb_extcon_queue_vbus(extcon, false);
 			mtk_usb_extcon_set_role(extcon, USB_ROLE_NONE);
 		} else if (old_state == TYPEC_UNATTACHED &&
-			   (new_state == TYPEC_ATTACHED_SNK ||
-			    new_state == TYPEC_ATTACHED_NORP_SRC ||
-			    new_state == TYPEC_ATTACHED_CUSTOM_SRC ||
-			    new_state == TYPEC_ATTACHED_DBGACC_SNK)) {
+			   mtk_extcon_is_sink(new_state)) {
 			if (extcon->bypss_typec_sink)
 				queue_delayed_work(extcon->extcon_wq, &extcon->wq_psy,
 						   msecs_to_jiffies(100));
 			else
 				mtk_usb_extcon_set_role(extcon, USB_ROLE_DEVICE);
-		} else if ((old_state == TYPEC_ATTACHED_SNK ||
-			    old_state == TYPEC_ATTACHED_NORP_SRC ||
-			    old_state == TYPEC_ATTACHED_CUSTOM_SRC ||
-			    old_state == TYPEC_ATTACHED_DBGACC_SNK) &&
+		} else if (mtk_extcon_is_sink(old_state) &&
 			   new_state == TYPEC_UNATTACHED) {
 			mtk_usb_extcon_set_role(extcon, USB_ROLE_NONE);
 		}
+		break;
+	case TCP_NOTIFY_PD_STATE:
+		if (extcon->bypss_typec_sink &&
+		    (noti->pd_state.connected == PD_CONNECT_PE_READY_SNK ||
+		     noti->pd_state.connected == PD_CONNECT_PE_READY_SNK_PD30 ||
+		     noti->pd_state.connected == PD_CONNECT_PE_READY_SNK_APDO))
+			queue_delayed_work(extcon->extcon_wq, &extcon->wq_psy, 0);
 		break;
 	case TCP_NOTIFY_DR_SWAP:
 		dev_info(extcon->dev, "TCPC dr_swap new_role=%u\n",
@@ -436,6 +462,23 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
 	extcon->tcpc_registered = true;
 	platform_set_drvdata(pdev, extcon);
 
+	if (extcon->bypss_typec_sink && extcon->role_sw) {
+		struct device_node *usb = of_graph_get_remote_node(np, -1, -1);
+
+		if (usb) {
+			struct property *block = of_find_property(usb, "cdp-block", NULL);
+
+			/*
+			 * The UDC and role switch are registered. Let BC1.2 run
+			 * now because this port waits for its result before
+			 * enabling the gadget pull-up.
+			 */
+			if (block && !of_remove_property(usb, block))
+				dev_info(dev, "released cdp-block for USB role detection\n");
+			of_node_put(usb);
+		}
+	}
+
 	/* Sync initial role at boot (preserve PC ADB if plugged in, or Host if OTG). */
 	init_state = tcpm_inquire_typec_attach_state(extcon->tcpc_dev);
 	if (init_state == TYPEC_ATTACHED_SRC || init_state == TYPEC_ATTACHED_DEBUG) {
@@ -443,9 +486,7 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
 		mtk_usb_extcon_set_role(extcon, USB_ROLE_HOST);
 	} else if (extcon->bypss_typec_sink) {
 		queue_delayed_work(extcon->extcon_wq, &extcon->wq_psy, msecs_to_jiffies(200));
-	} else if (init_state == TYPEC_ATTACHED_SNK ||
-		   init_state == TYPEC_ATTACHED_NORP_SRC ||
-		   init_state == TYPEC_ATTACHED_CUSTOM_SRC) {
+	} else if (mtk_extcon_is_sink(init_state)) {
 		mtk_usb_extcon_set_role(extcon, USB_ROLE_DEVICE);
 	} else {
 		mtk_usb_extcon_set_role(extcon, USB_ROLE_NONE);

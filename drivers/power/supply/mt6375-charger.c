@@ -26,6 +26,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/usb/role.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
@@ -1396,6 +1397,26 @@ static bool is_usb_rdy(struct device *dev)
 	return ready;
 }
 
+static bool mt6375_usb_device_role(struct device *dev)
+{
+	struct device_node *usb;
+	struct usb_role_switch *sw;
+	enum usb_role role;
+
+	usb = of_parse_phandle(dev->of_node, "usb", 0);
+	if (!usb)
+		return false;
+
+	sw = usb_role_switch_find_by_fwnode(of_fwnode_handle(usb));
+	of_node_put(usb);
+	if (IS_ERR_OR_NULL(sw))
+		return false;
+
+	role = usb_role_switch_get_role(sw);
+	usb_role_switch_put(sw);
+	return role == USB_ROLE_DEVICE;
+}
+
 static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en)
 {
 	int i, ret, attach;
@@ -1428,6 +1449,10 @@ static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en)
 			dev_notice(ddata->dev, "%s: CDP timeout\n", __func__);
 		else
 			dev_info(ddata->dev, "%s: CDP free\n", __func__);
+
+		/* Keep DP/DM with the gadget once USB data mode is selected. */
+		if (mt6375_usb_device_role(ddata->dev))
+			return -EBUSY;
 	}
 #ifdef OPLUS_FEATURE_CHG_BASIC
 /* oplus add for dp after bc12 */
