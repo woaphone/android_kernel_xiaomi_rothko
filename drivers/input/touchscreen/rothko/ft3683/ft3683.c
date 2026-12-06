@@ -11,20 +11,25 @@
 #include <linux/align.h>
 #include <linux/cache.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
+#include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/platform_data/spi-mt65xx.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
+#include <linux/wait.h>
 
 #include "xiaomi_touch_common.h"
+#include <linux/mtk_tui.h>
 #include <linux/rothko_hwid.h>
 
 #define FT3683_POINTS		10
@@ -33,6 +38,51 @@
 #define FT3683_TRANSFER_LEN	(FT3683_REPORT_LEN + FT3683_DATA_OFFSET + 2)
 #define FT3683_DMA_BUF_LEN	ALIGN(FT3683_TRANSFER_LEN, 128)
 #define FT3683_SPI_RETRIES	3
+
+/* Xiaomi v3 touch modes mirrored from the Goodix baseline in the same tree. */
+#define FT_MODE_FOD_ENABLE	10
+#define FT_MODE_AOD_ENABLE	11
+#define FT_MODE_DOUBLETAP	14
+#define FT_MODE_FOD_ICON	16
+#define FT_MODE_NONUI		17
+#define FT_MODE_REPORT_RATE	202
+
+/* FocalTech hardware protocol constants recovered from focaltech_touch_rothko.ko
+ * (OS2.0.207.0.VNNTWXM, aarch64-linux-gnu-objdump):
+ *   fts_palm_on@0x19e8            reg 0x9A = 5 (on) / 0 (off), wait completion
+ *   fts_enable_touch_raw@0x20e0   reg 0x9E = 0x41 (on) / 0x00 (off), readback x2
+ *   fts_thp_ic_write_interfaces@0xb20  interface 0x13, u16 payload
+ *   fts_switch_report_rate@0x72bc       interface 0x13 = 0xF0 / 0x87
+ *   fts_fod_reg_write@0x14ebc     RMW reg 0xCF, FOD bit = 1 << 2, verify x5
+ *   fts_gesture_reg_write@0x153dc RMW reg 0xD0, gesture bit = 1 << 1, verify x5
+ *   fts_ex_mode_switch@0x13e38    glove off via reg 0xC0; charger via reg 0x8B
+ *   focal_tpd_enter_tui@0x34530 / focal_tpd_exit_tui@0x34810  TUI 5-step sequence
+ */
+#define FT_REG_PALM		0x9a
+#define FT_REG_RAW		0x9e
+#define FT_REG_CHARGING		0x8b
+#define FT_REG_GESTURE		0xd0
+#define FT_REG_FOD		0xcf
+#define FT_REG_EX_MODE_OFF	0xc0
+#define FT_REG_EX_MODE_GLOVE	0xc1
+#define FT_REG_FW_VERSION	0xa6
+#define FT_REG_RESET_BOOT	0x07
+
+#define FT_THP_IFACE_RATE	0x13
+#define FT_IFACE_RESET_BOOT	0x07
+#define FT_THP_RATE_TUI		60
+#define FT_THP_RATE_NORMAL	135
+#define FT_THP_RATE_HIGH	240
+
+#define FT_FOD_BIT		BIT(2)
+#define FT_GESTURE_BIT		BIT(1)
+
+/* The stock firmware file is named by focaltech_ts_fw_rothko[.bin]; the
+ * proprietary in-bootloader packet format is not reconstructed here. */
+#define FT_FW_NAME		"focaltech_ts_fw_rothko.bin"
+
+/* Single bound controller instance for the TUI broker callbacks. */
+static struct ft3683 *ft3683_tui_dev;
 
 struct ft3683 {
 	struct spi_device *spi;
@@ -56,6 +106,17 @@ struct ft3683 {
 	bool double_tap_enabled;
 	s32 nonui_mode;
 	bool gesture_armed;
+	/* Xiaomi mode surface (0..31) and hardware-backed switches. */
+	bool fod_enabled;
+	bool fod_icon_enabled;
+	bool aod_enabled;
+	bool charger_mode;
+	bool glove_mode;
+	bool raw_enabled;
+	u8 report_rate_hz;
+	/* TUI exclusivity: provider flag + waiters woken by exit_tui. */
+	bool tui_active;
+	wait_queue_head_t tui_wait;
 	u8 tx[FT3683_DMA_BUF_LEN] ____cacheline_aligned;
 	u8 rx[FT3683_DMA_BUF_LEN] ____cacheline_aligned;
 };
@@ -156,6 +217,120 @@ static int ft3683_write_reg(struct ft3683 *ts, u8 reg, u8 value)
 		udelay(200);
 	}
 	return ret;
+}
+
+/* RMW with readback verification, same shape as fts_fod_reg_write@0x14ebc and
+ * fts_gesture_reg_write@0x153dc: write, 1 ms delay, read back up to 5 times. */
+static int ft3683_rmw_reg(struct ft3683 *ts, u8 reg, u8 mask, bool set)
+{
+	u8 value = 0;
+	int attempt, ret;
+
+	ret = ft3683_read(ts, reg, &value, 1);
+	if (ret)
+		return ret;
+
+	for (attempt = 0; attempt < 5; attempt++) {
+		u8 want = set ? (value | mask) : (value & ~mask);
+
+		if (want == value)
+			return 0;
+		ret = ft3683_write_reg(ts, reg, want);
+		if (ret)
+			return ret;
+		msleep(1);
+		ret = ft3683_read(ts, reg, &value, 1);
+		if (ret)
+			return ret;
+		if (value == want)
+			return 0;
+	}
+	return -EIO;
+}
+
+/* fts_write@0x32ea4 / fts_thp_ic_write_interfaces@0xb20: byte0 is the
+ * interface code, bytes 3/2 the payload length, payload starts at byte 7.
+ * This is the same framing as ft3683_write_reg with an arbitrary payload. */
+static int ft3683_write_iface(struct ft3683 *ts, u8 iface,
+			      const u8 *payload, size_t len)
+{
+	struct spi_transfer transfer = {
+		.tx_buf = ts->tx,
+		.rx_buf = ts->rx,
+		.len = FT3683_DATA_OFFSET + len + 2,
+	};
+	int attempt, ret = -EIO;
+
+	if (transfer.len > FT3683_DMA_BUF_LEN || len > U16_MAX)
+		return -EINVAL;
+
+	for (attempt = 0; attempt < FT3683_SPI_RETRIES; attempt++) {
+		memset(ts->tx, 0, transfer.len);
+		memset(ts->rx, 0, transfer.len);
+		ts->tx[0] = iface;
+		ts->tx[1] = 0xa0;
+		ts->tx[2] = len >> 8;
+		ts->tx[3] = len;
+		memcpy(ts->tx + FT3683_DATA_OFFSET, payload, len);
+
+		ret = ft3683_spi_sync_retry(ts, &transfer);
+		udelay(150);
+		if (ret)
+			continue;
+		if (ts->rx[3] & 0xa0) {
+			ret = -EIO;
+			udelay(200);
+			continue;
+		}
+		return 0;
+	}
+	return ret;
+}
+
+/* fts_thp_ic_write_interfaces@0xb20: interface 0x13 takes a 2-byte payload
+ * (little-endian u16 scan rate) stored by the vendor at fts_data+3012. */
+static int ft3683_thp_set_rate(struct ft3683 *ts, u16 rate)
+{
+	u8 payload[2] = { rate & 0xff, rate >> 8 };
+
+	return ft3683_write_iface(ts, FT_THP_IFACE_RATE, payload, sizeof(payload));
+}
+
+/* fts_enable_touch_raw@0x20e0: reg 0x9E = 0x41 on / 0x00 off with readback. */
+static int ft3683_enable_touch_raw(struct ft3683 *ts, bool enable)
+{
+	u8 value = enable ? 0x41 : 0x00;
+	u8 readback = 0;
+	int attempt, ret;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = ft3683_write_reg(ts, FT_REG_RAW, value);
+		if (ret)
+			return ret;
+		msleep(1);
+		ret = ft3683_read(ts, FT_REG_RAW, &readback, 1);
+		if (ret)
+			return ret;
+		if (readback == value) {
+			ts->raw_enabled = enable;
+			return 0;
+		}
+	}
+	return -EIO;
+}
+
+/* fts_ex_mode_switch@0x13e38: glove on/off via reg 0xC0/0xC1, charger via
+ * fts_charger_on@0x16ec writing reg 0x8B. */
+static int __maybe_unused ft3683_set_ex_mode(struct ft3683 *ts, u8 mode, bool enable)
+{
+	u8 reg = mode ? FT_REG_EX_MODE_GLOVE : FT_REG_EX_MODE_OFF;
+
+	return ft3683_write_reg(ts, reg, enable ? 1 : 0);
+}
+
+static int __maybe_unused ft3683_set_charger(struct ft3683 *ts, bool enable)
+{
+	return ft3683_write_reg(ts, FT_REG_CHARGING, enable ? 1 : 0);
 }
 
 static void ft3683_select_active_pinctrl(struct ft3683 *ts)
@@ -382,6 +557,15 @@ static void ft3683_handle_gesture_locked(struct ft3683 *ts)
 		input_report_key(ts->input, KEY_WAKEUP, 0);
 		input_sync(ts->input);
 	}
+	/* fts_gesture_readdata@0x148ec: gesture code 0x25 = FOD down,
+	 * 0x24 = FOD up (when the FOD gesture is enabled). Only 0x24 is the
+	 * double-tap gesture when FOD is off, so gate on fod_enabled. */
+	if (ts->fod_enabled) {
+		if (gbuf[0] == 0x25)
+			xiaomi_touch_report_fod(&ts->spi->dev, true);
+		else if (gbuf[0] == 0x24)
+			xiaomi_touch_report_fod(&ts->spi->dev, false);
+	}
 }
 
 static irqreturn_t ft3683_irq(int irq, void *arg)
@@ -428,12 +612,6 @@ static ssize_t firmware_version_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(firmware_version);
 
-static struct attribute *ft3683_attrs[] = {
-	&dev_attr_firmware_version.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(ft3683);
-
 static void ft3683_power_off(void *arg)
 {
 	struct ft3683 *ts = arg;
@@ -453,6 +631,26 @@ static int ft3683_read_palm(void *data, u8 *palm)
 	}
 	mutex_lock(&ts->lock);
 	ret = ft3683_read(ts, 0x9b, palm, 1);
+	mutex_unlock(&ts->lock);
+	mutex_unlock(&ts->pm_lock);
+	return ret;
+}
+
+/* fts_palm_on@0x19e8: write reg 0x9A = 5 (on) / 0 (off). The vendor function
+ * first waits on fts_data->completion when a palm transaction is in flight;
+ * our pm_lock/lock pair provides the same serialization. */
+static int ft3683_write_palm(void *data, bool enable)
+{
+	struct ft3683 *ts = data;
+	int ret;
+
+	mutex_lock(&ts->pm_lock);
+	if (ts->suspended) {
+		mutex_unlock(&ts->pm_lock);
+		return -EHOSTDOWN;
+	}
+	mutex_lock(&ts->lock);
+	ret = ft3683_write_reg(ts, FT_REG_PALM, enable ? 5 : 0);
 	mutex_unlock(&ts->lock);
 	mutex_unlock(&ts->pm_lock);
 	return ret;
@@ -547,49 +745,349 @@ static int ft3683_panel_blank(void *data, bool blank)
 	return ret;
 }
 
-static int ft3683_xiaomi_request(void *data, struct xiaomi_touch_request *request)
+/* GET_MODE: modes 0..31 follow the vendor xiaomi_touch_get_mode_value shape.
+ * Hardware-backed values are cached here; modes without a controller
+ * implementation return -EOPNOTSUPP rather than a fake success. */
+static int ft3683_get_mode(struct ft3683 *ts, struct xiaomi_touch_request *req)
 {
-	struct ft3683 *ts = data;
+	s32 value;
 
-	if (request->command == 1) {
-		mutex_lock(&ts->pm_lock);
-		if (request->mode == 14) {
-			request->values[0] = ts->double_tap_enabled;
-			request->length = 1;
-			mutex_unlock(&ts->pm_lock);
-			return 0;
-		}
-		if (request->mode == 17) {
-			request->values[0] = ts->nonui_mode;
-			request->length = 1;
-			mutex_unlock(&ts->pm_lock);
-			return 0;
-		}
+	mutex_lock(&ts->pm_lock);
+	switch (req->mode) {
+	case FT_MODE_FOD_ENABLE:
+		value = ts->fod_enabled;
+		break;
+	case FT_MODE_AOD_ENABLE:
+		value = ts->aod_enabled;
+		break;
+	case FT_MODE_DOUBLETAP:
+		value = ts->double_tap_enabled;
+		break;
+	case FT_MODE_FOD_ICON:
+		value = ts->fod_icon_enabled;
+		break;
+	case FT_MODE_NONUI:
+		value = ts->nonui_mode;
+		break;
+	default:
 		mutex_unlock(&ts->pm_lock);
 		return -EOPNOTSUPP;
 	}
+	mutex_unlock(&ts->pm_lock);
+	req->values[0] = value;
+	req->length = 1;
+	return 0;
+}
+
+/* SET_MODE: apply to hardware where the vendor sequence is known. */
+static int ft3683_set_mode(struct ft3683 *ts, struct xiaomi_touch_request *req)
+{
+	s32 value = req->values[0];
+	int ret = 0;
+
+	switch (req->mode) {
+	case FT_MODE_FOD_ENABLE:
+		if (value > 3)
+			return -EINVAL;
+		/* fts_fod_reg_write@0x14ebc sets/clears reg 0xCF bit 2; the
+		 * vendor driver enables the FOD gesture through reg 0xD0 too. */
+		mutex_lock(&ts->lock);
+		ret = ft3683_rmw_reg(ts, FT_REG_FOD, FT_FOD_BIT, value != 0);
+		if (!ret)
+			ret = ft3683_rmw_reg(ts, FT_REG_GESTURE, FT_GESTURE_BIT,
+					     value != 0);
+		mutex_unlock(&ts->lock);
+		if (!ret) {
+			ts->fod_enabled = value != 0;
+			if (!ts->fod_enabled)
+				xiaomi_touch_report_fod(&ts->spi->dev, false);
+		}
+		return ret;
+	case FT_MODE_AOD_ENABLE:
+		/* fts_htc_enter_idle@0x1e3c: AOD shares the gesture/HTC idle
+		 * path. We track the flag and arm/disarm the same gesture bit. */
+		mutex_lock(&ts->lock);
+		ret = ft3683_rmw_reg(ts, FT_REG_GESTURE, FT_GESTURE_BIT,
+				     value != 0 || ts->fod_enabled ||
+				     ts->double_tap_enabled);
+		mutex_unlock(&ts->lock);
+		if (!ret)
+			ts->aod_enabled = value != 0;
+		return ret;
+	case FT_MODE_DOUBLETAP:
+		ts->double_tap_enabled = value != 0;
+		/* Gesture wiring is re-applied at suspend via
+		 * ft3683_enter_sleep_locked(); no immediate register write. */
+		return 0;
+	case FT_MODE_FOD_ICON:
+		/* FOD icon is a host-side display concept; on FocalTech the
+		 * gesture bit covers both FOD enable and icon. */
+		ts->fod_icon_enabled = value != 0;
+		return 0;
+	case FT_MODE_NONUI:
+		ts->nonui_mode = value;
+		return 0;
+	case FT_MODE_REPORT_RATE:
+		/* fts_switch_report_rate@0x72bc: high rate = 0xF0 on interface
+		 * 0x13, normal = 0x87. "value" is 0/1 in the Xiaomi ABI. */
+		mutex_lock(&ts->lock);
+		ret = ft3683_thp_set_rate(ts, value ? FT_THP_RATE_HIGH :
+						      FT_THP_RATE_NORMAL);
+		mutex_unlock(&ts->lock);
+		if (!ret)
+			ts->report_rate_hz = value ? FT_THP_RATE_HIGH :
+						     FT_THP_RATE_NORMAL;
+		return ret;
+	default:
+		/* Game modes (0..8) and charger/glove (vendor-only sysfs, not
+		 * part of the Xiaomi mode ABI) have no verified mapping here. */
+		return -EOPNOTSUPP;
+	}
+}
+
+static int ft3683_xiaomi_request(void *data, struct xiaomi_touch_request *request)
+{
+	struct ft3683 *ts = data;
+	int ret;
+
+	if (request->command == 1)
+		return ft3683_get_mode(ts, request);
 	if (request->command != 0 || request->length != 1 || request->values[0] < 0)
 		return -EINVAL;
+
 	mutex_lock(&ts->pm_lock);
-	if (request->mode == 14) {
-		ts->double_tap_enabled = request->values[0] != 0;
+	if (ts->suspended && request->mode != FT_MODE_DOUBLETAP &&
+	    request->mode != FT_MODE_NONUI) {
 		mutex_unlock(&ts->pm_lock);
-		return 0;
+		return -EBUSY;
 	}
-	if (request->mode == 17) {
-		ts->nonui_mode = request->values[0];
-		mutex_unlock(&ts->pm_lock);
-		return 0;
-	}
+	ret = ft3683_set_mode(ts, request);
 	mutex_unlock(&ts->pm_lock);
+	return ret;
+}
+
+static int ft3683_common_enable_raw(void *data, bool enable)
+{
+	struct ft3683 *ts = data;
+	int ret;
+
+	mutex_lock(&ts->pm_lock);
+	mutex_lock(&ts->lock);
+	ret = ft3683_enable_touch_raw(ts, enable);
+	mutex_unlock(&ts->lock);
+	mutex_unlock(&ts->pm_lock);
+	return ret;
+}
+
+static int ft3683_common_thp_cmd(void *data, u8 cmd, const u32 *in,
+				  size_t in_len, u32 *out, size_t *out_len)
+{
+	struct ft3683 *ts = data;
+	/* Only the rate interface (0x13) is reconstructed; other interfaces
+	 * are deliberately rejected instead of issuing unverified commands. */
+	if (cmd != FT_THP_IFACE_RATE || in_len < 1 || in_len > 2)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&ts->lock);
+	{
+		u16 rate = in[0] > U16_MAX ? U16_MAX : in[0];
+		int ret = ft3683_thp_set_rate(ts, rate);
+
+		mutex_unlock(&ts->lock);
+		if (ret)
+			return ret;
+	}
+	if (out && *out_len >= 1) {
+		out[0] = in[0];
+		*out_len = 1;
+	} else {
+		*out_len = 0;
+	}
+	return 0;
+}
+
+/* Firmware upgrade: request_firmware() and reset-to-boot entry are verified
+ * from fts_upgrade_bin@0x2f46c / fts_fwupg_reset_in_boot@0x2ba94. The
+ * proprietary packet encoder/decoder (fts_fwupg_upgrade@0x2fca8) is NOT
+ * reconstructed, so after loading the file we return -EOPNOTSUPP instead of
+ * writing an unverified image to the controller. */
+static int ft3683_common_upgrade(void *data, const char *name, bool force)
+{
+	struct ft3683 *ts = data;
+	const struct firmware *fw = NULL;
+	char fw_name[128];
+	u8 boot[1] = { FT_REG_RESET_BOOT };
+	int ret;
+
+	/* Both upgrade_bin and force_upgrade reach here; the payload encoder is
+	 * not ported, so the distinction (skip version check) has no effect. */
+	(void)force;
+
+	snprintf(fw_name, sizeof(fw_name), "%s.bin",
+		 name && *name ? name : FT_FW_NAME);
+	ret = request_firmware(&fw, fw_name, &ts->spi->dev);
+	if (ret)
+		return ret;
+	dev_info(&ts->spi->dev, "firmware %s loaded (%zu bytes); packet format not ported\n",
+		 fw_name, fw->size);
+	release_firmware(fw);
+
+	/* Verified boot entry: fts_fwupg_reset_in_boot@0x2ba94 calls
+	 * fts_write(iface 7, payload {0x07}) then waits 50 ms. */
+	mutex_lock(&ts->pm_lock);
+	mutex_lock(&ts->lock);
+	ret = ft3683_write_iface(ts, FT_IFACE_RESET_BOOT, boot, sizeof(boot));
+	mutex_unlock(&ts->lock);
+	msleep(50);
+	mutex_unlock(&ts->pm_lock);
+	if (ret)
+		return ret;
 	return -EOPNOTSUPP;
 }
 
 static const struct xiaomi_touch_ops ft3683_xiaomi_ops = {
 	.read_palm = ft3683_read_palm,
+	.write_palm = ft3683_write_palm,
 	.request = ft3683_xiaomi_request,
 	.panel_blank = ft3683_panel_blank,
+	.reports_fod = true,
+	.enable_touch_raw = ft3683_common_enable_raw,
+	.thp_cmd = ft3683_common_thp_cmd,
+	.upgrade_bin = ft3683_common_upgrade,
 };
+
+/* upgrade_bin / force_upgrade mirror fts_upgrade_bin_store@0x11ba8 and
+ * fts_force_upgrade_store@0x11db8. The packet encoder is not ported, so a
+ * successful store means the firmware was located and the controller was
+ * put into boot mode; the store returns -EOPNOTSUPP for the flash step. */
+static ssize_t upgrade_bin_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct ft3683 *ts = dev_get_drvdata(dev);
+	char name[128];
+	size_t len = count;
+	int ret;
+
+	if (len >= sizeof(name))
+		return -EINVAL;
+	memcpy(name, buf, len);
+	name[len] = '\0';
+	strim(name);
+
+	ret = ft3683_common_upgrade(ts, name, false);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(upgrade_bin);
+
+static ssize_t force_upgrade_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct ft3683 *ts = dev_get_drvdata(dev);
+	char name[128];
+	size_t len = count;
+	int ret;
+
+	if (len >= sizeof(name))
+		return -EINVAL;
+	memcpy(name, buf, len);
+	name[len] = '\0';
+	strim(name);
+
+	ret = ft3683_common_upgrade(ts, name, true);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(force_upgrade);
+
+static struct attribute *ft3683_attrs[] = {
+	&dev_attr_firmware_version.attr,
+	&dev_attr_upgrade_bin.attr,
+	&dev_attr_force_upgrade.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(ft3683);
+
+/* ---- TUI exclusivity provider -------------------------------------------
+ * Sequence recovered from focal_tpd_enter_tui@0x34530 and
+ * focal_tpd_exit_tui@0x34810 in focaltech_touch_rothko.ko:
+ *   enter: raw off -> THP 0x13 = 60 -> irq disable -> SPI master clk on -> flag
+ *   exit:  SPI master clk off -> irq enable -> raw on -> THP 0x13 = 135
+ *          -> complete_all (wake waiters) -> flag clear
+ * Registered through the C-owned broker mtk_tpd_register_tui_request().
+ * The broker deliberately ignores the callback return (stock semantics), so
+ * failures are surfaced through ts->tui_active and the waitqueue instead.
+ */
+static int ft3683_tui_enter(void)
+{
+	struct ft3683 *ts = ft3683_tui_dev;
+	int ret;
+
+	if (!ts)
+		return -ENODEV;
+
+	mutex_lock(&ts->pm_lock);
+	if (ts->tui_active) {
+		mutex_unlock(&ts->pm_lock);
+		return 0;
+	}
+
+	mutex_lock(&ts->lock);
+	/* 1) raw off */
+	ret = ft3683_enable_touch_raw(ts, false);
+	/* 2) restrict scan rate to 60 Hz on THP interface 0x13 */
+	if (!ret)
+		ret = ft3683_thp_set_rate(ts, FT_THP_RATE_TUI);
+	mutex_unlock(&ts->lock);
+	if (ret) {
+		dev_err(&ts->spi->dev, "TUI enter prepare failed: %d\n", ret);
+		mutex_unlock(&ts->pm_lock);
+		return ret;
+	}
+
+	/* 3) stop normal-world touch interrupts */
+	disable_irq(ts->spi->irq);
+	/* 4) hand SPI master clock to the secure side */
+	mt_spi_enable_master_clk(ts->spi);
+	/* 5) publish the exclusivity flag */
+	WRITE_ONCE(ts->tui_active, true);
+	dev_info(&ts->spi->dev, "TUI enter: raw off, rate 60, irq off, spi clk on\n");
+	mutex_unlock(&ts->pm_lock);
+	return 0;
+}
+
+static int ft3683_tui_exit(void)
+{
+	struct ft3683 *ts = ft3683_tui_dev;
+
+	if (!ts)
+		return -ENODEV;
+
+	mutex_lock(&ts->pm_lock);
+	if (!READ_ONCE(ts->tui_active)) {
+		mutex_unlock(&ts->pm_lock);
+		return 0;
+	}
+
+	/* 1) release SPI master clock back to normal world */
+	mt_spi_disable_master_clk(ts->spi);
+	/* 2) re-enable normal-world touch interrupts */
+	enable_irq(ts->spi->irq);
+
+	mutex_lock(&ts->lock);
+	/* 3) raw back on */
+	(void)ft3683_enable_touch_raw(ts, true);
+	/* 4) restore the 135 Hz scan rate */
+	(void)ft3683_thp_set_rate(ts, FT_THP_RATE_NORMAL);
+	mutex_unlock(&ts->lock);
+
+	/* 5) wake waiters, then clear the flag (stock complete_all order). */
+	WRITE_ONCE(ts->tui_active, false);
+	wake_up_all(&ts->tui_wait);
+	dev_info(&ts->spi->dev, "TUI exit: spi clk off, irq on, raw on, rate 135\n");
+	mutex_unlock(&ts->pm_lock);
+	return 0;
+}
 
 static u32 ft3683_resolve_factor(struct device *dev, const u32 coords[4])
 {
@@ -634,6 +1132,7 @@ static int ft3683_probe(struct spi_device *spi)
 	ts->spi = spi;
 	mutex_init(&ts->lock);
 	mutex_init(&ts->pm_lock);
+	init_waitqueue_head(&ts->tui_wait);
 	spi_set_drvdata(spi, ts);
 	ts->max_points = FT3683_POINTS;
 	device_property_read_u32(dev, "focaltech,max-touch-number", &ts->max_points);
@@ -741,7 +1240,19 @@ static int ft3683_probe(struct spi_device *spi)
 		 spi->irq, fw_ver, !!ts->cs_spi_mode, ts->coords[0], ts->coords[2],
 		 ts->coords[1], ts->coords[3], ts->factor);
 	device_init_wakeup(dev, true);
-	return devm_xiaomi_touch_register(dev, &ft3683_xiaomi_ops, ts, ts->factor);
+	ret = devm_xiaomi_touch_register(dev, &ft3683_xiaomi_ops, ts, ts->factor);
+	if (ret)
+		return ret;
+
+	/* Register the TUI exclusivity provider with the C-owned broker. */
+	ft3683_tui_dev = ts;
+	ret = mtk_tpd_register_tui_request(ft3683_tui_enter, ft3683_tui_exit);
+	if (ret) {
+		ft3683_tui_dev = NULL;
+		dev_warn(dev, "TUI provider registration failed: %d\n", ret);
+		/* Non-fatal: normal touch operation must continue. */
+	}
+	return 0;
 }
 
 static int ft3683_suspend(struct device *dev)
@@ -769,6 +1280,16 @@ static int ft3683_resume(struct device *dev)
 	return ret;
 }
 
+static void ft3683_remove(struct spi_device *spi)
+{
+	/* The broker keeps raw callbacks; unregister before private data goes
+	 * away (header contract). Clear on suspend/exit first. */
+	if (READ_ONCE(ft3683_tui_dev) == spi_get_drvdata(spi)) {
+		WRITE_ONCE(ft3683_tui_dev, NULL);
+		mtk_tpd_register_tui_request(NULL, NULL);
+	}
+}
+
 static DEFINE_SIMPLE_DEV_PM_OPS(ft3683_pm_ops, ft3683_suspend, ft3683_resume);
 
 static const struct of_device_id ft3683_of_match[] = {
@@ -793,6 +1314,7 @@ static struct spi_driver ft3683_driver = {
 		.dev_groups = ft3683_groups,
 	},
 	.probe = ft3683_probe,
+	.remove = ft3683_remove,
 	.id_table = ft3683_ids,
 };
 module_spi_driver(ft3683_driver);

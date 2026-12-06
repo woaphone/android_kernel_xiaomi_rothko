@@ -1817,8 +1817,11 @@ static int mtk_pcie_probe(struct platform_device *pdev)
 	}
 
 	err = pci_host_probe(host);
-	if (!err)
+	if (!err) {
+		if (pcie->soc->flags & MT6989_PORT0)
+			device_init_wakeup(dev, true);
 		return 0;
+	}
 
 	if (pcie->soc->flags & MT6989_PORT0) {
 		raw_spin_lock_irqsave(&mt6989_lock, flags);
@@ -1846,6 +1849,7 @@ static void mtk_pcie_remove(struct platform_device *pdev)
 	pci_unlock_rescan_remove();
 
 	if (pcie->soc->flags & MT6989_PORT0) {
+		device_init_wakeup(pcie->dev, false);
 		raw_spin_lock_irqsave(&mt6989_lock, flags);
 		mt6989_port0 = NULL;
 		raw_spin_unlock_irqrestore(&mt6989_lock, flags);
@@ -1913,8 +1917,10 @@ static int mtk_pcie_suspend_noirq(struct device *dev)
 	int err;
 	u32 val;
 
-	if (pcie->soc->flags & MT6989_PORT0)
+	if (pcie->soc->flags & MT6989_PORT0) {
+		mtk_pcie_irq_save(pcie);
 		return mtk_pcie_hw_control_vote(0, true, 0);
+	}
 
 	/* Trigger link to L2 state */
 	err = mtk_pcie_turn_off_link(pcie);
@@ -1943,8 +1949,14 @@ static int mtk_pcie_resume_noirq(struct device *dev)
 	struct mtk_gen3_pcie *pcie = dev_get_drvdata(dev);
 	int err;
 
-	if (pcie->soc->flags & MT6989_PORT0)
-		return mtk_pcie_hw_control_vote(0, false, 0);
+	if (pcie->soc->flags & MT6989_PORT0) {
+		err = mtk_pcie_hw_control_vote(0, false, 0);
+		if (err)
+			return err;
+		mtk_pcie_enable_msi(pcie);
+		mtk_pcie_irq_restore(pcie);
+		return 0;
+	}
 
 	err = pcie->soc->power_up(pcie);
 	if (err)

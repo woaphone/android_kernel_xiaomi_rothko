@@ -7,14 +7,18 @@
 #include <linux/compat.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/limits.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/string.h>
 
 #include "xiaomi_touch_common.h"
 #include <linux/rothko_hwid.h>
+
+#define THP_IC_MAX_WORDS	256
 
 struct xiaomi_touch_backend {
 	struct class *class;
@@ -24,6 +28,10 @@ struct xiaomi_touch_backend {
 	void *data;
 	u32 factor;
 	bool fod_pressed;
+	bool touch_raw_enabled;
+	u32 thp_cmd;
+	u32 thp_out[THP_IC_MAX_WORDS];
+	size_t thp_out_len;
 };
 
 /* Also serializes unbind against open descriptors and backend requests. */
@@ -72,7 +80,10 @@ static ssize_t palm_sensor_store(struct device *dev,
 	ret = backend->ops->write_palm(backend->data, enable);
 	return ret ? ret : count;
 }
-static DEVICE_ATTR_RW(palm_sensor);
+/* Vendor xiaomi_touch_common.ko dev_attr_palm_sensor mode is 0x1b4 (0664);
+ * group-write is only granted when a controller has a real write_palm, since
+ * is_visible() downgrades the node to 0444 when the op is absent. */
+static DEVICE_ATTR(palm_sensor, 0664, palm_sensor_show, palm_sensor_store);
 
 static ssize_t fod_press_status_show(struct device *dev,
 				     struct device_attribute *attr, char *buf)
@@ -83,10 +94,156 @@ static ssize_t fod_press_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(fod_press_status);
 
+/* Stock xiaomi_touch_common.ko exposes enable_touch_raw / touch_thp_ic_cmd /
+ * touch_thp_ic_cmd_data as the controller-backed raw-data channel. Every
+ * indirect ops call is NULL-guarded before the CFI-checked branch. */
+static ssize_t enable_touch_raw_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct xiaomi_touch_backend *backend = dev_get_drvdata(dev);
+
+	if (!backend || !backend->ops || !backend->ops->enable_touch_raw)
+		return -EOPNOTSUPP;
+	return sysfs_emit(buf, "%d\n", READ_ONCE(backend->touch_raw_enabled));
+}
+
+static ssize_t enable_touch_raw_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct xiaomi_touch_backend *backend = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	if (!backend || !backend->ops || !backend->ops->enable_touch_raw)
+		return -EOPNOTSUPP;
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+	ret = backend->ops->enable_touch_raw(backend->data, enable);
+	if (ret)
+		return ret;
+	WRITE_ONCE(backend->touch_raw_enabled, enable);
+	return count;
+}
+static DEVICE_ATTR_RW(enable_touch_raw);
+
+static ssize_t touch_thp_ic_cmd_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct xiaomi_touch_backend *backend = dev_get_drvdata(dev);
+
+	if (!backend || !backend->ops || !backend->ops->thp_cmd)
+		return -EOPNOTSUPP;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(backend->thp_cmd));
+}
+
+static ssize_t touch_thp_ic_cmd_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct xiaomi_touch_backend *backend = dev_get_drvdata(dev);
+	u32 cmd;
+	int ret;
+
+	if (!backend || !backend->ops || !backend->ops->thp_cmd)
+		return -EOPNOTSUPP;
+	ret = kstrtou32(buf, 0, &cmd);
+	if (ret)
+		return ret;
+	if (cmd > U8_MAX)
+		return -EINVAL;
+	WRITE_ONCE(backend->thp_cmd, cmd);
+	return count;
+}
+static DEVICE_ATTR_RW(touch_thp_ic_cmd);
+
+static ssize_t touch_thp_ic_cmd_data_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	struct xiaomi_touch_backend *backend = dev_get_drvdata(dev);
+	size_t len = 0;
+	size_t i;
+	ssize_t n;
+
+	if (!backend || !backend->ops || !backend->ops->thp_cmd)
+		return -EOPNOTSUPP;
+	mutex_lock(&xiaomi_touch_lock);
+	for (i = 0; i < backend->thp_out_len; i++) {
+		n = sysfs_emit_at(buf, len, "%s%u", i ? " " : "", backend->thp_out[i]);
+		if (n < 0) {
+			mutex_unlock(&xiaomi_touch_lock);
+			return n;
+		}
+		len += n;
+	}
+	if (len)
+		len += sysfs_emit_at(buf, len, "\n");
+	mutex_unlock(&xiaomi_touch_lock);
+	return len;
+}
+
+static ssize_t touch_thp_ic_cmd_data_store(struct device *dev,
+					   struct device_attribute *attr,
+					   const char *buf, size_t count)
+{
+	struct xiaomi_touch_backend *backend = dev_get_drvdata(dev);
+	u32 in[THP_IC_MAX_WORDS];
+	size_t in_len = 0, out_len = ARRAY_SIZE(backend->thp_out);
+	char *copy, *tok, *sep;
+	int ret = -EINVAL;
+
+	if (!backend || !backend->ops || !backend->ops->thp_cmd)
+		return -EOPNOTSUPP;
+	if (count > THP_IC_MAX_WORDS * 12)
+		return -EINVAL;
+	copy = memdup_user_nul(buf, count);
+	if (IS_ERR(copy))
+		return PTR_ERR(copy);
+
+	tok = strim(copy);
+	while (tok && *tok && in_len < ARRAY_SIZE(in)) {
+		unsigned long val;
+
+		ret = kstrtoul(tok, 0, &val);
+		if (ret)
+			goto out;
+		if (val > U32_MAX) {
+			ret = -EINVAL;
+			goto out;
+		}
+		in[in_len++] = (u32)val;
+		sep = strpbrk(tok, ", \t\n");
+		if (!sep)
+			break;
+		tok = skip_spaces(sep + 1);
+	}
+	if (!in_len) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	mutex_lock(&xiaomi_touch_lock);
+	backend->thp_out_len = 0;
+	ret = backend->ops->thp_cmd(backend->data, READ_ONCE(backend->thp_cmd),
+				    in, in_len, backend->thp_out, &out_len);
+	if (!ret)
+		backend->thp_out_len = min_t(size_t, out_len,
+					     ARRAY_SIZE(backend->thp_out));
+	mutex_unlock(&xiaomi_touch_lock);
+out:
+	kfree(copy);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(touch_thp_ic_cmd_data);
+
 static struct attribute *xiaomi_touch_attrs[] = {
 	&dev_attr_resolution_factor.attr,
 	&dev_attr_palm_sensor.attr,
 	&dev_attr_fod_press_status.attr,
+	&dev_attr_enable_touch_raw.attr,
+	&dev_attr_touch_thp_ic_cmd.attr,
+	&dev_attr_touch_thp_ic_cmd_data.attr,
 	NULL,
 };
 static umode_t xiaomi_touch_attr_is_visible(struct kobject *kobj,
@@ -99,6 +256,13 @@ static umode_t xiaomi_touch_attr_is_visible(struct kobject *kobj,
 	if (attr == &dev_attr_palm_sensor.attr && !backend->ops->write_palm)
 		return 0444;
 	if (attr == &dev_attr_fod_press_status.attr && !backend->ops->reports_fod)
+		return 0;
+	if (attr == &dev_attr_enable_touch_raw.attr &&
+	    !backend->ops->enable_touch_raw)
+		return 0;
+	if ((attr == &dev_attr_touch_thp_ic_cmd.attr ||
+	     attr == &dev_attr_touch_thp_ic_cmd_data.attr) &&
+	    !backend->ops->thp_cmd)
 		return 0;
 	return attr->mode;
 }

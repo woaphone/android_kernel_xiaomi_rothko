@@ -1114,7 +1114,23 @@ static void device_resume_early(struct device *dev, pm_message_t state, bool asy
 	}
 
 Run:
-	error = dpm_run_callback(callback, dev, state, info);
+	{
+		unsigned int s2idle_att = (callback && rothko_s2idle_force_sync_noirq()) ?
+					  rothko_s2idle_attempt() : 0;
+		char stage_buf[64];
+
+		if (s2idle_att) {
+			scnprintf(stage_buf, sizeof(stage_buf), "noirq+ %.48s",
+				  dev_name(dev));
+			rothko_pstore_suspend_stage(s2idle_att, stage_buf, 0);
+		}
+		error = dpm_run_callback(callback, dev, state, info);
+		if (s2idle_att) {
+			scnprintf(stage_buf, sizeof(stage_buf), "noirq- %.48s",
+				  dev_name(dev));
+			rothko_pstore_suspend_stage(s2idle_att, stage_buf, error);
+		}
+	}
 
 End:
 	dpm_watchdog_clear(&wd);
@@ -1724,7 +1740,7 @@ static int dpm_noirq_suspend_devices(pm_message_t state)
 	 */
 	list_for_each_entry_reverse(dev, &dpm_late_early_list, power.entry) {
 		dpm_clear_async_state(dev);
-		if (dpm_leaf_device(dev))
+		if (!rothko_s2idle_force_sync_noirq() && dpm_leaf_device(dev))
 			dpm_async_with_cleanup(dev, async_suspend_noirq);
 	}
 
@@ -1733,7 +1749,8 @@ static int dpm_noirq_suspend_devices(pm_message_t state)
 
 		list_move(&dev->power.entry, &dpm_noirq_list);
 
-		if (dpm_async_fn(dev, async_suspend_noirq))
+		if (!rothko_s2idle_force_sync_noirq() &&
+		    dpm_async_fn(dev, async_suspend_noirq))
 			continue;
 
 		get_device(dev);
@@ -1779,10 +1796,18 @@ static int dpm_noirq_suspend_devices(pm_message_t state)
  */
 int dpm_suspend_noirq(pm_message_t state)
 {
+	unsigned int s2idle_att = rothko_s2idle_force_sync_noirq() ?
+				  rothko_s2idle_attempt() : 0;
 	int ret;
 
+	if (s2idle_att)
+		rothko_pstore_suspend_stage(s2idle_att, "noirq arm wake irqs", 0);
 	device_wakeup_arm_wake_irqs();
+	if (s2idle_att)
+		rothko_pstore_suspend_stage(s2idle_att, "noirq suspend irqs", 0);
 	suspend_device_irqs();
+	if (s2idle_att)
+		rothko_pstore_suspend_stage(s2idle_att, "noirq devices start", 0);
 
 	ret = dpm_noirq_suspend_devices(state);
 	if (ret)

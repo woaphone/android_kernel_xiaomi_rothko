@@ -28,18 +28,22 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/completion.h>
 #include <linux/export.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
+#include <linux/mtk_tui.h>
 #include <linux/mutex.h>
+#include <linux/platform_data/spi-mt65xx.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
+#include <linux/spi/spi.h>
 #include <linux/unaligned.h>
 
 #include "goodix_berlin.h"
@@ -267,6 +271,15 @@ struct goodix_berlin_core {
 	struct goodix_berlin_game game;
 	u8 game_data[2];
 	u8 palm;
+
+	/* Trusted-UI exclusive ownership: mirrors vendor goodix_tui_flag @0x52d4
+	 * and the waitqueue head at core+0x820 woken by complete_all(). */
+	struct completion tui_done;
+	bool tui_active;
+	bool tui_irq_disabled;
+	bool tui_clk_enabled;
+	u8 tui_saved_rate;
+	bool tui_saved_rate_set;
 
 	/* Runtime parameters extracted from IC_INFO buffer  */
 	u32 cmd_addr;
@@ -630,6 +643,242 @@ static int goodix_berlin_restore_reporting(struct goodix_berlin_core *cd)
 	}
 
 	return 0;
+}
+
+/*
+ * Trusted-UI (TUI) exclusive touch ownership.
+ *
+ * Vendor reference: goodix_core_rothko.ko (Android16 / Android15 forensics).
+ *   goodix_tpd_enter_tui @ 0x33ec0:
+ *     0x33f14 goodix_htc_enable(0)                - HTC scan/report gate off
+ *     0x33f18 goodix_htc_set_active_scan_rate(60)  - 60 Hz scan rate
+ *     0x33f40 goodix_ts_report_finger(..., 0)      - clear slots / release fingers
+ *     0x33f6c brl_irq_enbale(spi, 0)               - IRQ gate off
+ *     0x33f78 mt_spi_enable_master_clk(spi)        - secure SPI clock on
+ *     0x33f84 goodix_tui_flag = 1                  - publish ownership flag
+ *   goodix_tpd_exit_tui @ 0x34154:
+ *     0x341ac mt_spi_disable_master_clk(spi)       - secure SPI clock off
+ *     0x341d4 / 0x341fc brl_irq_enbale(spi, 0/1)   - IRQ gate re-sync
+ *     0x34200 goodix_htc_enable(1)                 - HTC/report gate on
+ *     0x34208 goodix_htc_set_active_scan_rate(135) - 135 Hz restored
+ *     0x3422c complete_all(core+0x820)             - wake waiters
+ *     0x34234 goodix_tui_flag = 0                  - ownership released
+ *
+ * The two indirect "blr x8" callbacks (struct offset +48, called with
+ * (spi, 0) on enter and (spi, 0) then (spi, 1) on exit) are INFERRED to be
+ * brl_irq_enbale(): the CFI type hash checked just before each call is
+ * 0x8b2f27b8 (bytes b8 27 2f 8b stored at brl_irq_enbale-4, address 0x54f0),
+ * and that function calls disable_irq_nosync() for arg 0 and enable_irq()
+ * for arg 1. The vendor's two exit calls are its refcounted wrapper being
+ * driven to 0 then back to 1; our net action is one enable_irq(). This is a
+ * high-confidence inference, NOT an objdump-resolved symbol name. Hardware
+ * check: during a TUI session confirm /sys/.../irq_info reports the touch
+ * IRQ masked, and that it is live again immediately after TUI exit.
+ *
+ * This GKI core has no vendor HTC helper: it drives HTC/report mode and the
+ * rate through goodix_berlin_send_report_command(). The Xiaomi rate command
+ * is a 0/1 selector (0 = normal ~60 Hz, 1 = high ~135 Hz), so the vendor's
+ * 60/135 Hz values map to 0/1 and the previously configured rate is saved
+ * and restored. The exact Hz mapping needs real-hardware confirmation.
+ */
+static DEFINE_MUTEX(goodix_berlin_tui_lock);
+static struct goodix_berlin_core *goodix_berlin_tui_core;
+
+static struct goodix_berlin_core *goodix_berlin_tui_get(void)
+{
+	struct goodix_berlin_core *cd;
+
+	mutex_lock(&goodix_berlin_tui_lock);
+	cd = goodix_berlin_tui_core;
+	mutex_unlock(&goodix_berlin_tui_lock);
+	return cd;
+}
+
+static void goodix_berlin_tui_put(void *data)
+{
+	struct goodix_berlin_core *cd = data;
+	bool was_provider;
+
+	mutex_lock(&goodix_berlin_tui_lock);
+	was_provider = goodix_berlin_tui_core == cd;
+	if (was_provider)
+		goodix_berlin_tui_core = NULL;
+	mutex_unlock(&goodix_berlin_tui_lock);
+
+	/* Broker contract: unregister before our private data goes away. Only
+	 * do so if we were the registered provider, so we do not clear another
+	 * provider that replaced us in the broker's single-slot table. */
+	if (was_provider)
+		mtk_tpd_register_tui_request(NULL, NULL);
+}
+
+static struct spi_device *goodix_berlin_tui_spi(struct goodix_berlin_core *cd)
+{
+	if (!IS_ENABLED(CONFIG_SPI_MT65XX) || !cd->dev ||
+	    cd->dev->bus != &spi_bus_type)
+		return NULL;
+	return to_spi_device(cd->dev);
+}
+
+/* Vendor goodix_ts_report_finger(cd, buf, 0): drop every reported finger. */
+static void goodix_berlin_tui_release_slots(struct goodix_berlin_core *cd)
+{
+	int i;
+
+	if (!cd->input_dev)
+		return;
+	for (i = 0; i < GOODIX_BERLIN_MAX_TOUCH; i++) {
+		input_mt_slot(cd->input_dev, i);
+		input_mt_report_slot_state(cd->input_dev, MT_TOOL_FINGER, false);
+	}
+	input_mt_sync_frame(cd->input_dev);
+	input_sync(cd->input_dev);
+	if (cd->touch_data_addr)
+		regmap_write(cd->regmap, cd->touch_data_addr, 0);
+	WRITE_ONCE(cd->palm, 0);
+}
+
+/*
+ * Common restore path for TUI exit and for rolling back a partially failed
+ * enter. Called with cd->cmd_lock held. Returns the first command error but
+ * always completes the recovery sequence (clock, IRQ, flag, waiters).
+ */
+static int goodix_berlin_tui_restore_hw(struct goodix_berlin_core *cd,
+					bool wake_waiters)
+{
+	struct spi_device *spi = goodix_berlin_tui_spi(cd);
+	int error = 0, ret;
+
+	/* Vendor 0x341ac: release the secure SPI master clock first. */
+	if (spi && cd->tui_clk_enabled) {
+		mt_spi_disable_master_clk(spi);
+		cd->tui_clk_enabled = false;
+	}
+
+	/*
+	 * Vendor 0x341d4/0x341fc: the refcounted IRQ wrapper is driven to 0
+	 * then back to 1; the net effect is making the line live again after
+	 * the enter-time gate. Re-enable unconditionally: the threaded handler
+	 * already drops events while system_suspended/powered_off, so this is
+	 * safe even if the TUI session straddles a system suspend.
+	 */
+	if (cd->tui_irq_disabled) {
+		enable_irq(cd->irq);
+		cd->tui_irq_disabled = false;
+	}
+
+	/* Vendor 0x34200/0x34208: HTC + reporting/rate restore. */
+	if (cd->cmd_addr) {
+		ret = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_HTC_SCAN, 0);
+		if (ret && !error)
+			error = ret;
+		ret = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_REPORT_MODE,
+					GOODIX_BERLIN_REPORT_DIRECT);
+		if (ret && !error)
+			error = ret;
+		/* Do not perturb the firmware default on a failed enter. */
+		if (cd->tui_active || cd->tui_saved_rate_set) {
+			ret = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_REPORT_RATE,
+					cd->tui_saved_rate_set ?
+					cd->tui_saved_rate : 1);
+			if (ret && !error)
+				error = ret;
+		}
+	}
+	cd->report_rate = cd->tui_saved_rate;
+	cd->report_rate_set = cd->tui_saved_rate_set;
+
+	/* Vendor 0x3422c complete_all(); 0x34234 goodix_tui_flag = 0. */
+	if (wake_waiters)
+		complete_all(&cd->tui_done);
+	WRITE_ONCE(cd->tui_active, false);
+	return error;
+}
+
+static int goodix_berlin_tui_enter(void)
+{
+	struct goodix_berlin_core *cd = goodix_berlin_tui_get();
+	struct spi_device *spi;
+	int error = -ENODEV;
+
+	if (!cd)
+		return -ENODEV;
+
+	mutex_lock(&cd->cmd_lock);
+	if (cd->tui_active || cd->system_suspended || cd->powered_off ||
+	    !cd->cmd_addr) {
+		error = -EBUSY;
+		goto unlock;
+	}
+
+	/* A fresh wait generation; exit (or a failed enter) completes it. */
+	reinit_completion(&cd->tui_done);
+	cd->tui_saved_rate = cd->report_rate;
+	cd->tui_saved_rate_set = cd->report_rate_set;
+
+	/* Vendor 0x33f14: goodix_htc_enable(0). Nothing changed on failure. */
+	error = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_HTC_SCAN, 0);
+	if (error)
+		goto unlock;
+	error = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_REPORT_MODE,
+					GOODIX_BERLIN_REPORT_DIRECT);
+	if (error)
+		goto restore;
+
+	/* Vendor 0x33f18: active scan rate 60 -> normal-rate selector 0. */
+	error = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_REPORT_RATE, 0);
+	if (error)
+		goto restore;
+
+	/* Vendor 0x33f40: clear touches, release fingers to Android. */
+	goodix_berlin_tui_release_slots(cd);
+
+	/* Vendor 0x33f6c: brl_irq_enbale(spi, 0) -> mask the touch IRQ. */
+	disable_irq_nosync(cd->irq);
+	cd->tui_irq_disabled = true;
+
+	/* Vendor 0x33f78: mt_spi_enable_master_clk(spi). */
+	spi = goodix_berlin_tui_spi(cd);
+	if (spi) {
+		mt_spi_enable_master_clk(spi);
+		cd->tui_clk_enabled = true;
+	}
+
+	/* Vendor 0x33f84: goodix_tui_flag = 1 (publish last). */
+	WRITE_ONCE(cd->tui_active, true);
+	error = 0;
+	goto unlock;
+
+restore:
+	/* Roll back every step above, including waiter wakeup. */
+	goodix_berlin_tui_restore_hw(cd, true);
+unlock:
+	mutex_unlock(&cd->cmd_lock);
+	return error;
+}
+
+static int goodix_berlin_tui_exit(void)
+{
+	struct goodix_berlin_core *cd = goodix_berlin_tui_get();
+	int error;
+
+	if (!cd)
+		return -ENODEV;
+
+	mutex_lock(&cd->cmd_lock);
+	if (!cd->tui_active) {
+		mutex_unlock(&cd->cmd_lock);
+		return 0;
+	}
+	error = goodix_berlin_tui_restore_hw(cd, true);
+	mutex_unlock(&cd->cmd_lock);
+	return error;
 }
 
 static bool goodix_berlin_report_state(struct goodix_berlin_core *cd, int n)
@@ -1188,7 +1437,7 @@ static irqreturn_t goodix_berlin_irq(int irq, void *data)
 	int error;
 
 	mutex_lock(&cd->cmd_lock);
-	if (cd->powered_off)
+	if (cd->powered_off || READ_ONCE(cd->tui_active))
 		goto out;
 	if (cd->system_suspended) {
 		/* System PM can deliver a wake IRQ before SPI is available. */
@@ -1362,7 +1611,7 @@ static int goodix_berlin_suspend(struct device *dev)
 
 	mutex_lock(&cd->cmd_lock);
 	cd->system_suspended = true;
-	if (!cd->gesture_armed && !cd->powered_off) {
+	if (!cd->tui_active && !cd->gesture_armed && !cd->powered_off) {
 		/* The threaded handler takes cmd_lock and checks powered_off. */
 		disable_irq_nosync(cd->irq);
 		WRITE_ONCE(cd->palm, 0);
@@ -1382,6 +1631,10 @@ static int goodix_berlin_resume(struct device *dev)
 
 	mutex_lock(&cd->cmd_lock);
 	cd->system_suspended = false;
+	/* While TUI owns the device its enter/exit manage SPI, IRQ and
+	 * reporting; do not race them with a power cycle here. */
+	if (cd->tui_active)
+		goto out_unlock;
 	if (cd->powered_off) {
 		error = goodix_berlin_power_on(cd);
 		if (error)
@@ -1507,6 +1760,7 @@ int goodix_berlin_probe(struct device *dev, int irq, const struct input_id *id,
 	cd->ic_data = ic_data;
 	cd->resolution_factor = 1;
 	mutex_init(&cd->cmd_lock);
+	init_completion(&cd->tui_done);
 
 	if (device_is_compatible(dev, "xiaomi,touch-spi")) {
 		struct pinctrl *pinctrl;
@@ -1605,6 +1859,27 @@ int goodix_berlin_probe(struct device *dev, int irq, const struct input_id *id,
 		if (error)
 			dev_warn(dev, "failed to register Xiaomi touch features: %d\n",
 				 error);
+	}
+
+	/* TUI ownership is only meaningful on the Xiaomi SPI touch node. */
+	if (IS_ENABLED(CONFIG_SPI_MT65XX) &&
+	    device_is_compatible(dev, "xiaomi,touch-spi")) {
+		mutex_lock(&goodix_berlin_tui_lock);
+		goodix_berlin_tui_core = cd;
+		mutex_unlock(&goodix_berlin_tui_lock);
+		error = mtk_tpd_register_tui_request(goodix_berlin_tui_enter,
+						     goodix_berlin_tui_exit);
+		if (error) {
+			mutex_lock(&goodix_berlin_tui_lock);
+			if (goodix_berlin_tui_core == cd)
+				goodix_berlin_tui_core = NULL;
+			mutex_unlock(&goodix_berlin_tui_lock);
+			dev_warn(dev, "failed to register TUI request: %d\n", error);
+		} else {
+			error = devm_add_action_or_reset(dev, goodix_berlin_tui_put, cd);
+			if (error)
+				return error;
+		}
 	}
 
 	dev_dbg(dev, "Goodix Berlin %s Touchscreen Controller",

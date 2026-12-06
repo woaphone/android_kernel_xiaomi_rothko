@@ -73,12 +73,25 @@ static DEFINE_RAW_SPINLOCK(s2idle_lock);
 static unsigned int s2idle_attempt;
 static bool s2idle_recording;
 static unsigned int s2idle_record_round; /* protected by s2idle_lock */
+/*
+ * Runtime override for s2idle testing:
+ *   0 = keep SPM readiness gate (default safe mode)
+ *   1 = bypass SPM gate and enter s2idle with pstore noirq tracing
+ *   2 = bypass SPM gate and force synchronous noirq suspend for exact fault isolation
+ */
+static unsigned int rothko_s2idle_force = 1;
+module_param(rothko_s2idle_force, uint, 0644);
 
 #if defined(CONFIG_DRM_ROTHKO_N12) && defined(CONFIG_PSTORE_CONSOLE) && \
     defined(CONFIG_PSTORE_RAM)
 unsigned int rothko_s2idle_attempt(void)
 {
 	return READ_ONCE(s2idle_recording) ? READ_ONCE(s2idle_attempt) : 0;
+}
+
+bool rothko_s2idle_force_sync_noirq(void)
+{
+	return READ_ONCE(s2idle_recording) && READ_ONCE(rothko_s2idle_force) >= 2;
 }
 #endif
 
@@ -826,9 +839,10 @@ static int enter_state(suspend_state_t state)
 		 * s2idle without it leaves the power-down sequence incomplete
 		 * and the board powers off. Keep the system awake instead.
 		 */
-		if (!mt6989_lpm_s2idle_allowed()) {
+		if (!mt6989_lpm_s2idle_allowed() && !READ_ONCE(rothko_s2idle_force)) {
 			pr_info_ratelimited("SPM s2idle gate not ready, staying awake");
-			return -EBUSY;
+			error = -EBUSY;
+			goto Unlock;
 		}
 		WRITE_ONCE(s2idle_attempt, s2idle_attempt + 1);
 		WRITE_ONCE(s2idle_recording, true);

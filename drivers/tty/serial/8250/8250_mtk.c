@@ -667,13 +667,14 @@ mtk8250_set_termios(struct uart_port *port, struct ktermios *termios,
 		if (data->hub_baud && UARTHUB_provider_ready() && !UARTHUB_is_bypass_mode()) {
 			int ret;
 
-			ret = UARTHUB_config_internal_baud_rate(0, data->hub_baud);
+			baud = data->hub_baud;
+			ret = UARTHUB_config_internal_baud_rate(0, baud);
 			if (!ret)
-				ret = UARTHUB_config_external_baud_rate(data->hub_baud);
-			if (ret)
+				ret = UARTHUB_config_external_baud_rate(baud);
+			if (ret == -101)
+				dev_dbg(port->dev, "UART HUB asleep while setting baud (%d)\n", ret);
+			else if (ret)
 				dev_err(port->dev, "failed to set UART HUB baud: %d\n", ret);
-			else
-				baud = data->hub_baud;
 		}
 	}
 #endif

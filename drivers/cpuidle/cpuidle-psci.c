@@ -180,6 +180,11 @@ static int psci_enter_s2idle_domain_idle_state(struct cpuidle_device *dev,
 {
 	int ret;
 
+	if (!mt6989_lpm_spm_suspend_ready()) {
+		cpu_do_idle();
+		return 0;
+	}
+
 	/* Keep the MT6989 suspend source set only around this CPU's s2idle entry. */
 	mt6989_lpm_suspend_source(dev->cpu, true);
 	ret = __psci_enter_domain_idle_state(dev, drv, idx, true);
@@ -337,6 +342,11 @@ static __cpuidle int mt6989_enter_s2idle_state(struct cpuidle_device *dev,
 					      struct cpuidle_driver *drv, int idx)
 {
 	int ret;
+
+	if (!mt6989_lpm_spm_suspend_ready()) {
+		cpu_do_idle();
+		return 0;
+	}
 
 	mt6989_lpm_suspend_source(dev->cpu, true);
 	ret = __psci_enter_idle_state(dev, idx, true);

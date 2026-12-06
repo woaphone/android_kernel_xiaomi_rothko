@@ -789,6 +789,24 @@ static int mt6989_spm_sodi_show(struct seq_file *m, void *unused)
 	return 0;
 }
 
+static int mt6989_spm_rc_diag_show(struct seq_file *m, void *unused)
+{
+	int id;
+
+	seq_printf(m, "spm_status=0x%lx fw_type=%ld\n",
+		   (unsigned long)lpm_smc_spm(MT_SPM_SMC_UID_STATUS, MT_LPM_SMC_ACT_GET, 0, 0),
+		   (long)lpm_smc_spm(MT_SPM_SMC_UID_FW_TYPE, MT_LPM_SMC_ACT_GET, 0, 0));
+	for (id = 0; id < 4; id++) {
+		long sw_m1 = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_SWITCH, MT_LPM_SMC_ACT_GET, id, -1);
+		long sw_0 = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_SWITCH, MT_LPM_SMC_ACT_GET, id, 0);
+		long cnt = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_CNT, MT_LPM_SMC_ACT_GET, id, 0);
+		long blk = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_COND_BLOCK, MT_LPM_SMC_ACT_GET, id, 0);
+		seq_printf(m, "rc[%d]: switch(-1)=0x%lx switch(0)=0x%lx cnt=%ld block=0x%lx\n",
+			   id, (unsigned long)sw_m1, (unsigned long)sw_0, cnt, (unsigned long)blk);
+	}
+	return 0;
+}
+
 static int __init mt6989_lpm_proc_init(void)
 {
 	struct proc_dir_entry *root, *idle, *state, *spm, *suspend;
@@ -809,6 +827,7 @@ static int __init mt6989_lpm_proc_init(void)
 	    !proc_create_single("spmfw_version", 0444, spm, mt6989_spm_fw_show) ||
 	    !proc_create_single("system_stat", 0444, spm, mt6989_spm_stat_show) ||
 	    !proc_create_single("common_sodi", 0444, spm, mt6989_spm_sodi_show) ||
+	    !proc_create_single("rc_diag", 0444, spm, mt6989_spm_rc_diag_show) ||
 	    !proc_create_single("spm_sleep_count", 0444, suspend, mt6989_spm_sleep_show))
 		goto fail;
 	return 0;

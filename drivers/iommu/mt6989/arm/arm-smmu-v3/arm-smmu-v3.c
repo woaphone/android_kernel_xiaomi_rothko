@@ -81,6 +81,44 @@ static void arm_smmu_rmr_install_bypass_ste(struct arm_smmu_device *smmu);
 static int arm_smmu_device_reset(struct arm_smmu_device *smmu, bool bypass);
 static int arm_smmu_rpm_get(struct arm_smmu_device *smmu);
 static int arm_smmu_rpm_put(struct arm_smmu_device *smmu);
+static struct arm_smmu_cmdq *arm_smmu_get_cmdq(struct arm_smmu_device *smmu);
+
+/*
+ * One-shot CMD_SYNC timeout dump for the mt6989 GPU SMMU. Reads back
+ * the CMDQ base and raw producer/consumer registers so that a firmware
+ * CERROR_ILL can be correlated with the queue DMA address, SMMU CR1
+ * attributes and GERROR state. Never changes queue or reset state.
+ */
+static void arm_smmu_cmdq_sync_timeout_dump(struct arm_smmu_device *smmu,
+					   u32 waited_prod)
+{
+	struct arm_smmu_cmdq *cmdq = arm_smmu_get_cmdq(smmu);
+	struct arm_smmu_queue *q = &cmdq->q;
+	u64 cmdq_base, q_base;
+	u32 cons, hwprod, hwcons, err_idx;
+
+	if (smmu->cmdq_sync_dump_done)
+		return;
+	smmu->cmdq_sync_dump_done = true;
+
+	cmdq_base = readq_relaxed(smmu->base + ARM_SMMU_CMDQ_BASE);
+	q_base = q->q_base;
+	hwprod = readl_relaxed(q->prod_reg);
+	cons = readl_relaxed(q->cons_reg);
+	hwcons = cons;
+	err_idx = FIELD_GET(CMDQ_CONS_ERR, cons);
+
+	dev_err_ratelimited(smmu->dev,
+			    "CMD_SYNC_DIAG waited_prod=0x%08x hwprod=0x%08x hwcons=0x%08x err=%u idx=%u cr1=0x%08x gerror=0x%08x cmdq_base=0x%016llx q_base=0x%016llx base_dma=0x%016llx ent_dwords=%zu shift=%u\n",
+			    waited_prod, hwprod, hwcons,
+			    (cons & CMDQ_CONS_ERR) ? 1U : 0U, err_idx,
+			    readl_relaxed(smmu->base + ARM_SMMU_CR1),
+			    readl_relaxed(smmu->base + ARM_SMMU_GERROR),
+			    (unsigned long long)cmdq_base,
+			    (unsigned long long)q_base,
+			    (unsigned long long)q->base_dma,
+			    q->ent_dwords, q->llq.max_n_shift);
+}
 
 /*
  * Special value used by SVA when a process dies, to quiesce a CD without
@@ -854,6 +892,7 @@ static int arm_smmu_cmdq_issue_cmdlist(struct arm_smmu_device *smmu,
 		llq.prod = queue_inc_prod_n(&llq, n);
 		ret = arm_smmu_cmdq_poll_until_sync(smmu, &llq);
 		if (ret) {
+			arm_smmu_cmdq_sync_timeout_dump(smmu, llq.prod);
 			dev_err_ratelimited(smmu->dev,
 					    "CMD_SYNC timeout at 0x%08x [hwprod 0x%08x, hwcons 0x%08x]\n",
 					    llq.prod,
@@ -2889,8 +2928,11 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
 
 			ret = arm_smmu_rpm_get(smmu);
 			if (ret) {
-				dev_info(smmu->dev, "[%s] power_status:%d\n", __func__, ret);
+				dev_info(smmu->dev, "[%s] power_status:%d (ready:%d)\n",
+					 __func__, ret, smmu->iommu.ready);
 				mutex_unlock(&smmu->init_mutex);
+				if (!smmu->iommu.ready)
+					return ERR_PTR(-ENODEV);
 				return ERR_PTR(ret);
 			}
 
@@ -3597,16 +3639,35 @@ static int arm_smmu_device_reset(struct arm_smmu_device *smmu, bool bypass)
 
 	/* Invalidate any cached configuration */
 	cmd.opcode = CMDQ_OP_CFGI_ALL;
-	arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+	ret = arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+	if (ret) {
+		dev_err_ratelimited(smmu->dev,
+				    "CFG_ALL sync failed during reset: %d\n", ret);
+		goto out_sync_warn;
+	}
 
 	/* Invalidate any stale TLB entries */
 	if (smmu->features & ARM_SMMU_FEAT_HYP) {
 		cmd.opcode = CMDQ_OP_TLBI_EL2_ALL;
-		arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+		ret = arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+		if (ret) {
+			dev_err_ratelimited(smmu->dev,
+					    "TLBI_EL2_ALL sync failed during reset: %d\n", ret);
+			goto out_sync_warn;
+		}
 	}
 
 	cmd.opcode = CMDQ_OP_TLBI_NSNH_ALL;
-	arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+	ret = arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+	if (ret)
+		dev_err_ratelimited(smmu->dev,
+				    "TLBI_NSNH_ALL sync failed during reset: %d\n", ret);
+
+out_sync_warn:
+	/*
+	 * Stock firmware ignores these sync returns and continues reset.
+	 * Keep that bypass behaviour, but make the failure visible.
+	 */
 
 	/* Event queue */
 	writeq_relaxed(smmu->evtq.q.q_base, smmu->base + ARM_SMMU_EVTQ_BASE);
@@ -3946,8 +4007,12 @@ static int arm_smmu_device_dt_probe(struct platform_device *pdev,
 
 	parse_driver_options(smmu);
 
-	if (of_dma_is_coherent(dev->of_node))
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6989-gpu-smmu")) {
+		dev->dma_coherent = false;
+		dev_info(smmu->dev, "[%s] force non-coherent queues for gpu-smmu\n", __func__);
+	} else if (of_dma_is_coherent(dev->of_node)) {
 		smmu->features |= ARM_SMMU_FEAT_COHERENCY;
+	}
 
 	dev_info(smmu->dev, "[%s] coherent:%d(%d), options:0x%x, features:0x%x\n",
 		 __func__, of_dma_is_coherent(dev->of_node),

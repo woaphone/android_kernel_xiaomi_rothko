@@ -29,6 +29,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/sysfs.h>
 
 #include <ufs/ufshcd.h>
 #include "ufshcd-pltfrm.h"
@@ -47,6 +48,17 @@ static void _ufs_mtk_clk_scale(struct ufs_hba *hba, bool scale_up);
 
 #define MAX_SUPP_MAC 64
 #define MCQ_QUEUE_OFFSET(c) ((((c) >> 16) & 0xFF) * 0x200)
+
+/*
+ * Local vendor-DT flag bits, kept in this .c because this change is
+ * confined to the host driver file. Bit 11 mirrors the original MTK 6.1
+ * UFS_MTK_CAP_MPHY_DUMP; bit 12 records mediatek,ufs-qos (original 6.1
+ * uses plain bools for QoS). No register programming is derived from them.
+ */
+#define UFS_MTK_CAP_MPHY_DUMP_LOCAL \
+	((enum ufs_mtk_host_caps)(1 << 11))
+#define UFS_MTK_CAP_UFS_QOS_LOCAL \
+	((enum ufs_mtk_host_caps)(1 << 12))
 
 static const struct ufs_dev_quirk ufs_mtk_dev_fixups[] = {
 	{ .wmanufacturerid = UFS_ANY_VENDOR,
@@ -143,6 +155,20 @@ static bool ufs_mtk_is_rtff_mtcmos(struct ufs_hba *hba)
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 
 	return host->caps & UFS_MTK_CAP_RTFF_MTCMOS;
+}
+
+static bool ufs_mtk_is_mphy_dump(struct ufs_hba *hba)
+{
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+
+	return !!(host->caps & UFS_MTK_CAP_MPHY_DUMP_LOCAL);
+}
+
+static bool ufs_mtk_is_ufs_qos(struct ufs_hba *hba)
+{
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+
+	return !!(host->caps & UFS_MTK_CAP_UFS_QOS_LOCAL);
 }
 
 static bool ufs_mtk_is_allow_vccqx_lpm(struct ufs_hba *hba)
@@ -707,8 +733,71 @@ static void ufs_mtk_init_host_caps(struct ufs_hba *hba)
 	if (of_property_read_bool(np, "mediatek,ufs-broken-rtc"))
 		host->caps |= UFS_MTK_CAP_MCQ_BROKEN_RTC;
 
+	/*
+	 * mediatek,ufs-qos: the original 6.1 driver sets qos_enabled and
+	 * qos_allowed as intent flags; its PM QoS requests themselves are
+	 * installed unconditionally and those bools have no other reader.
+	 * Record the flag locally with no behavioral change. Wiring a real
+	 * PM QoS request is pending vendor 6.1 behavior comparison.
+	 */
+	if (of_property_read_bool(np, "mediatek,ufs-qos"))
+		host->caps |= UFS_MTK_CAP_UFS_QOS_LOCAL;
+
+	/*
+	 * mediatek,ufs-mphy-debug: original 6.1 driver (debug build only)
+	 * sets UFS_MTK_CAP_MPHY_DUMP and starts a periodic MPHY register dump
+	 * from ufs-mediatek-dbg.c. That dump/workqueue infrastructure is absent
+	 * in this tree. Only parse and expose the flag here; register operations
+	 * and the dump thread are pending vendor 6.1 driver or spec comparison.
+	 * Do not invent register writes.
+	 */
+	if (of_property_read_bool(np, "mediatek,ufs-mphy-debug"))
+		host->caps |= UFS_MTK_CAP_MPHY_DUMP_LOCAL;
+
 	dev_info(hba->dev, "caps: 0x%x", host->caps);
+	dev_info_once(hba->dev,
+		"rothko UFS DT flags: ufs-qos=%d pmc-via-fastauto=%d "
+		"mphy-debug=%d tx-skew-fix=%d rtff-mtcmos=%d\n",
+		!!(host->caps & UFS_MTK_CAP_UFS_QOS_LOCAL),
+		!!(host->caps & UFS_MTK_CAP_PMC_VIA_FASTAUTO),
+		!!(host->caps & UFS_MTK_CAP_MPHY_DUMP_LOCAL),
+		!!(host->caps & UFS_MTK_CAP_TX_SKEW_FIX),
+		!!(host->caps & UFS_MTK_CAP_RTFF_MTCMOS));
 }
+
+/* Expose the original vendor DT flags (0/1) for validation. */
+#define UFS_MTK_DT_FLAG_SHOW(_name, _test) \
+static ssize_t _name##_show(struct device *dev, \
+			    struct device_attribute *attr, char *buf) \
+{ \
+	struct ufs_hba *hba = dev_get_drvdata(dev); \
+ \
+	return sysfs_emit(buf, "%d\n", hba && (_test)); \
+} \
+static DEVICE_ATTR_RO(_name)
+
+UFS_MTK_DT_FLAG_SHOW(mtk_dt_ufs_qos, ufs_mtk_is_ufs_qos(hba));
+UFS_MTK_DT_FLAG_SHOW(mtk_dt_ufs_pmc_via_fastauto,
+		     ufs_mtk_is_pmc_via_fastauto(hba));
+UFS_MTK_DT_FLAG_SHOW(mtk_dt_ufs_mphy_debug, ufs_mtk_is_mphy_dump(hba));
+UFS_MTK_DT_FLAG_SHOW(mtk_dt_ufs_tx_skew_fix,
+		     ufs_mtk_is_tx_skew_fix(hba));
+UFS_MTK_DT_FLAG_SHOW(mtk_dt_ufs_rtff_mtcmos,
+		     ufs_mtk_is_rtff_mtcmos(hba));
+
+static struct attribute *ufs_mtk_vendor_dt_attrs[] = {
+	&dev_attr_mtk_dt_ufs_qos.attr,
+	&dev_attr_mtk_dt_ufs_pmc_via_fastauto.attr,
+	&dev_attr_mtk_dt_ufs_mphy_debug.attr,
+	&dev_attr_mtk_dt_ufs_tx_skew_fix.attr,
+	&dev_attr_mtk_dt_ufs_rtff_mtcmos.attr,
+	NULL,
+};
+
+static const struct attribute_group ufs_mtk_vendor_dt_attr_group = {
+	.name = "vendor_dt",
+	.attrs = ufs_mtk_vendor_dt_attrs,
+};
 
 static void ufs_mtk_scale_perf(struct ufs_hba *hba, bool scale_up)
 {
@@ -2359,6 +2448,10 @@ skip_phy:
 	 * entering LPM.
 	 */
 	ufs_mtk_dev_vreg_set_lpm(hba, false);
+
+	/* Read-only vendor DT flags; failure must not break probe. */
+	if (devm_device_add_group(dev, &ufs_mtk_vendor_dt_attr_group))
+		dev_warn(dev, "failed to create vendor DT sysfs group\n");
 
 out:
 	of_node_put(phy_node);

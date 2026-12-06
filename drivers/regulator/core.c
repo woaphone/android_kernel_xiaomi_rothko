@@ -1858,6 +1858,63 @@ static const struct file_operations constraint_flags_fops = {
 #endif
 };
 
+/*
+ * Create a debugfs directory under @parent, appending a deterministic
+ * numeric suffix when @name is already taken.
+ *
+ * create_regulator() prefixes the supply name with the consumer device's
+ * kobj name, so several struct regulator objects (e.g. camera sensors that
+ * share an i2c address and re-request the same supply) can end up wanting
+ * the same debugfs directory name under one rdev.  debugfs_create_dir()
+ * returns -EEXIST in that case, which loses the whole debugfs view and
+ * spams the kernel log.  Pick the first free "@name-N" instead: the number
+ * comes only from creation order, never from random state, so a given
+ * probe sequence always yields the same names.
+ *
+ * debugfs_lookup() is used for the pre-check because, unlike
+ * debugfs_create_dir(), it does not log an error for an occupied name.
+ */
+static struct dentry *regulator_debugfs_create_dir(const char *name,
+						    struct dentry *parent)
+{
+	struct dentry *dentry = NULL, *existing;
+	char *unique = NULL;
+	unsigned int suffix = 1;
+	size_t size;
+
+	/* Fast path: no collision, create directly. */
+	existing = debugfs_lookup(name, parent);
+	if (IS_ERR_OR_NULL(existing))
+		return debugfs_create_dir(name, parent);
+	dput(existing);
+
+	/* "-<suffix>" plus the terminating NUL needs at most 12 bytes. */
+	size = strlen(name) + 13;
+	unique = kmalloc(size, GFP_KERNEL);
+	if (!unique)
+		return ERR_PTR(-ENOMEM);
+
+	for (;;) {
+		snprintf(unique, size, "%s-%u", name, suffix);
+		existing = debugfs_lookup(unique, parent);
+		if (!IS_ERR_OR_NULL(existing)) {
+			/* Someone else already took this name; try next. */
+			dput(existing);
+			suffix++;
+			continue;
+		}
+
+		dentry = debugfs_create_dir(unique, parent);
+		if (!IS_ERR(dentry) || PTR_ERR(dentry) != -EEXIST)
+			break;
+		/* Lost a race between lookup and create; try next suffix. */
+		suffix++;
+	}
+
+	kfree(unique);
+	return dentry;
+}
+
 static void link_and_create_debugfs(struct regulator *regulator, struct regulator_dev *rdev,
 				    struct device *dev)
 {
@@ -1877,7 +1934,8 @@ static void link_and_create_debugfs(struct regulator *regulator, struct regulato
 	}
 
 	if (err != -EEXIST) {
-		regulator->debugfs = debugfs_create_dir(regulator->supply_name, rdev->debugfs);
+		regulator->debugfs = regulator_debugfs_create_dir(
+			regulator->supply_name, rdev->debugfs);
 		if (IS_ERR(regulator->debugfs)) {
 			rdev_dbg(rdev, "Failed to create debugfs directory\n");
 			regulator->debugfs = NULL;
@@ -5569,7 +5627,7 @@ static void rdev_init_debugfs(struct regulator_dev *rdev)
 		rname = name;
 	}
 
-	rdev->debugfs = debugfs_create_dir(rname, debugfs_root);
+	rdev->debugfs = regulator_debugfs_create_dir(rname, debugfs_root);
 	if (IS_ERR(rdev->debugfs))
 		rdev_dbg(rdev, "Failed to create debugfs directory\n");
 

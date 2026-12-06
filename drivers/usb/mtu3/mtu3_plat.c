@@ -652,12 +652,9 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 	struct ssusb_mtk *ssusb = dev_get_drvdata(dev);
 	int ret = 0;
 
-	/* Vendor clk-mgr keeps the peripheral active across runtime PM. */
+	/* Vendor clk-mgr manages peripheral clocks/power in device mode. */
 	if (ssusb->clk_mgr && !ssusb->is_host)
 		return 0;
-	ret = ssusb_set_power_state(ssusb, MTU3_STATE_SUSPEND);
-	if (ret)
-		return ret;
 
 	dev_dbg(dev, "%s\n", __func__);
 
@@ -665,7 +662,7 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 	case USB_DR_MODE_PERIPHERAL:
 		ret = ssusb_gadget_suspend(ssusb, msg);
 		if (ret)
-			goto err;
+			return ret;
 
 		break;
 	case USB_DR_MODE_HOST:
@@ -675,7 +672,7 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 		if (!ssusb->is_host) {
 			ret = ssusb_gadget_suspend(ssusb, msg);
 			if (ret)
-				goto err;
+				return ret;
 		}
 		ssusb_host_suspend(ssusb);
 		break;
@@ -688,16 +685,17 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 		goto sleep_err;
 
 	ssusb_phy_power_off(ssusb);
+	ret = ssusb_set_power_state(ssusb, MTU3_STATE_SUSPEND);
+	if (ret)
+		goto pwr_err;
 	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
 	ssusb_wakeup_set(ssusb, true);
 	return 0;
 
+pwr_err:
+	ssusb_phy_power_on(ssusb);
 sleep_err:
-	ssusb_set_power_state(ssusb, MTU3_STATE_RESUME);
 	resume_ip_and_ports(ssusb, msg);
-	return ret;
-err:
-	ssusb_set_power_state(ssusb, MTU3_STATE_RESUME);
 	return ret;
 }
 
@@ -716,16 +714,19 @@ static int mtu3_resume_common(struct device *dev, pm_message_t msg)
 	if (ret)
 		goto clks_err;
 
+	ret = ssusb_set_power_state(ssusb, MTU3_STATE_RESUME);
+	if (ret)
+		goto pwr_err;
+
 	ret = ssusb_phy_power_on(ssusb);
 	if (ret)
 		goto phy_err;
 
-	ret = resume_ip_and_ports(ssusb, msg);
-	if (ret)
-		return ret;
-	return ssusb_set_power_state(ssusb, MTU3_STATE_RESUME);
+	return resume_ip_and_ports(ssusb, msg);
 
 phy_err:
+	ssusb_set_power_state(ssusb, MTU3_STATE_SUSPEND);
+pwr_err:
 	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
 clks_err:
 	return ret;
