@@ -2398,9 +2398,10 @@ static SOC_VALUE_ENUM_SINGLE_DECL(hpr_in_mux_map_enum, SND_SOC_NOPM, 0,
 static const struct snd_kcontrol_new hpr_in_mux_control =
 	SOC_DAPM_ENUM("HPR Select", hpr_in_mux_map_enum);
 
-/* RCV MUX */
-static const char *const rcv_in_mux_map[] = {"Open", "LO DAC", "HS DAC",
-					     "Test Mode_LO"};
+/* Stock Rothko audio_device.xml selects Voice Playback by name. */
+static const char *const rcv_in_mux_map[] = {
+	"Open", "Mute", "Voice Playback", "Test Mode",
+};
 
 static int rcv_in_mux_map_value[] = {
 	RCV_MUX_OPEN, RCV_MUX_LO_DAC, RCV_MUX_HS_DAC, RCV_MUX_TEST_MODE,
@@ -14311,9 +14312,7 @@ static const struct snd_soc_dapm_route mt6681_dapm_routes[] = {
 	{"DAC_HS", NULL, "DAC In Mux"},
 
 	/* Receiver Path */
-	{"RCV Mux", "HS DAC", "DAC_HS"},
-	{"RCV Mux", "LO DAC", "DAC_LO"},
-	{"RCV Mux", "Test Mode_LO", "DAC_LO"},
+	{"RCV Mux", "Voice Playback", "DACL"},
 	{"Receiver", NULL, "RCV Mux"},
 #if IS_ENABLED(CONFIG_MTK_VOW_SUPPORT)
 	{"VOW TX", NULL, "KEY"},

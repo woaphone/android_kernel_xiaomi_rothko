@@ -1946,7 +1946,8 @@ static int subcomp_init(struct platform_device *pdev, struct mml_sys *sys,
 	u32 comp_type = 0;
 	int ret;
 
-	ret = mml_subcomp_init(pdev, subcomponent, comp);
+	ret = mml_subcomp_init_shared(pdev, subcomponent, comp,
+			       subcomponent ? &sys->comps[0] : NULL);
 	if (ret)
 		return ret;
 

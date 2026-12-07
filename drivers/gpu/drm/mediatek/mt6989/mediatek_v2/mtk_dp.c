@@ -3519,8 +3519,13 @@ static int mtk_dp_dt_parse_pdata(struct mtk_dp *mtk_dp,
 	mtk_dp->regs = of_iomap(dev->of_node, 0);
 	pm_runtime_enable(dev);
 
-	ret = of_property_read_u32_array(dev->of_node, "dptx,phy_params",
-		phy_params_dts, ARRAY_SIZE(phy_params_dts));
+	/* The Rothko production DT uses a hyphen; retain the donor spelling. */
+	if (of_property_present(dev->of_node, "dptx,phy-params"))
+		ret = of_property_read_u32_array(dev->of_node, "dptx,phy-params",
+			phy_params_dts, ARRAY_SIZE(phy_params_dts));
+	else
+		ret = of_property_read_u32_array(dev->of_node, "dptx,phy_params",
+			phy_params_dts, ARRAY_SIZE(phy_params_dts));
 	if (ret) {
 		DPTXMSG("get phy_params fail, use default val, ret %d\n", ret);
 		mtk_dp_phy_param_init(mtk_dp,

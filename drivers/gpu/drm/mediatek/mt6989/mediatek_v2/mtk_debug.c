@@ -1570,11 +1570,12 @@ static int mtk_ddic_dsi_send_batch(struct mtk_ddic_dsi_msg *msgs,
 	}
 	cb_data->cmdq_handle = cmdq_handle;
 	ret = cmdq_pkt_flush_threaded(cmdq_handle, mtk_ddic_send_cb, cb_data);
-	if (ret) {
+	if (ret < 0) {
 		kfree(cb_data);
 		goto out_destroy;
 	}
-	/* The completion callback owns the submitted packet from here. */
+	/* A non-negative mailbox token transfers ownership to the callback. */
+	ret = 0;
 	goto out_unlock;
 
 out_destroy:

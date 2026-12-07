@@ -170,15 +170,17 @@ static int set_reg(struct adaptor_ctx *ctx, void *data, int val)
 
 	adaptor_logd(ctx, "E! idx(%llu),val(%d)\n", idx, val);
 
-	ret = regulator_set_voltage(reg, val, val);
-	if (ret) {
-		dev_dbg(ctx->dev,
-			"[%s] regulator_set_voltage(%s),val(%d),ret(%llu)(fail)\n",
-			__func__, reg_names[idx], val, ret);
+	if (val != ADAPTOR_RAIL_ENABLE_ONLY) {
+		ret = regulator_set_voltage(reg, val, val);
+		if (ret) {
+			dev_dbg(ctx->dev,
+				"[%s] regulator_set_voltage(%s),val(%d),ret(%llu)(fail)\n",
+				__func__, reg_names[idx], val, ret);
+		}
+		adaptor_logd(ctx,
+			"regulator_set_voltage(%s),val(%d),ret(%llu)(correct)\n",
+			reg_names[idx], val, ret);
 	}
-	adaptor_logd(ctx,
-		"regulator_set_voltage(%s),val(%d),ret(%llu)(correct)\n",
-		reg_names[idx], val, ret);
 
 	ret = regulator_enable(reg);
 	if (ret) {
@@ -381,7 +383,10 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 		}
 
 		ADAPTOR_PROFILE_BEGIN(&tv);
-		op->set(ctx, op->data, ent->val);
+		/* A pinctrl-backed rail still receives its original ON value. */
+		op->set(ctx, op->data,
+			ent->val == ADAPTOR_RAIL_ENABLE_ONLY &&
+			op->set != set_reg ? 1 : ent->val);
 		ADAPTOR_PROFILE_END(&tv);
 
 		{

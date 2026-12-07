@@ -2134,6 +2134,17 @@ static int elf_validity_cache_index_mod(struct load_info *info)
 	}
 
 	if (shdr->sh_size != sizeof(struct module)) {
+#ifdef CONFIG_MTK_ROTHKO_SOCINFO
+		const char *vermagic = info->index.info ?
+			get_modinfo(info, "vermagic") : NULL;
+
+		if (vermagic && strncmp(vermagic, "6.1.", 4) == 0 &&
+		    strstr(vermagic, "-android14-")) {
+			pr_info_ratelimited("module %s: stock 6.1 module skipped for built-in 6.18 kernel (%s)\n",
+				    info->name ?: "(unknown)", vermagic);
+			return -EEXIST;
+		}
+#endif
 		pr_err("module %s: .gnu.linkonce.this_module section size must match the kernel's built struct module size at run time\n",
 		       info->name ?: "(missing .modinfo section or name field)");
 		return -ENOEXEC;

@@ -28,6 +28,7 @@
 #include <linux/pci.h>
 #include <linux/pci-ats.h>
 #include <linux/platform_device.h>
+#include <asm/virt.h>
 
 #include "arm-smmu-v3.h"
 #include "../../../dma-iommu.h"
@@ -4007,12 +4008,17 @@ static int arm_smmu_device_dt_probe(struct platform_device *pdev,
 
 	parse_driver_options(smmu);
 
-	if (of_device_is_compatible(dev->of_node, "mediatek,mt6989-gpu-smmu")) {
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6989-gpu-smmu") &&
+	    is_kernel_in_hyp_mode()) {
 		dev->dma_coherent = false;
-		dev_info(smmu->dev, "[%s] force non-coherent queues for gpu-smmu\n", __func__);
+		dev_info(smmu->dev, "[%s] EL2 direct GPU SMMU: non-coherent queues\n", __func__);
 	} else if (of_dma_is_coherent(dev->of_node)) {
 		smmu->features |= ARM_SMMU_FEAT_COHERENCY;
 	}
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6989-gpu-smmu") &&
+	    !is_kernel_in_hyp_mode())
+		dev_info(smmu->dev, "[%s] EL1 GPU SMMU: firmware DMA coherency=%d\n",
+			 __func__, of_dma_is_coherent(dev->of_node));
 
 	dev_info(smmu->dev, "[%s] coherent:%d(%d), options:0x%x, features:0x%x\n",
 		 __func__, of_dma_is_coherent(dev->of_node),
