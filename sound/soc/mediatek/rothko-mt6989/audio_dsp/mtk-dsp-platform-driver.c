@@ -719,41 +719,43 @@ static snd_pcm_uframes_t mtk_dsphw_pcm_pointer
 static void mtk_dsp_dl_handler(struct mtk_base_dsp *dsp,
 			       struct ipi_msg_t *ipi_msg, int id)
 {
-	if (dsp->dsp_mem[id].substream == NULL) {
-		pr_info("%s = substream == NULL\n", __func__);
-		goto DSP_IRQ_HANDLER_ERR;
-	}
+	spinlock_t *ringbuf_lock = &dsp->dsp_mem[id].ringbuf_lock;
+	struct snd_pcm_substream *substream;
+	unsigned long flags = 0;
 
-	if (!snd_pcm_running(dsp->dsp_mem[id].substream)) {
-		pr_info("%s = state[%d]\n", __func__,
-			 dsp->dsp_mem[id].substream->runtime->status->state);
-		goto DSP_IRQ_HANDLER_ERR;
+	spin_lock_irqsave(ringbuf_lock, flags);
+	substream = dsp->dsp_mem[id].substream;
+	if (!substream || !substream->runtime || !snd_pcm_running(substream)) {
+		spin_unlock_irqrestore(ringbuf_lock, flags);
+		pr_info_ratelimited("%s: substream not running (id=%d)\n",
+				    __func__, id);
+		return;
 	}
+	spin_unlock_irqrestore(ringbuf_lock, flags);
 
-	/* notify subsream */
-	snd_pcm_period_elapsed(dsp->dsp_mem[id].substream);
-DSP_IRQ_HANDLER_ERR:
-	return;
+	/* notify substream outside ringbuf_lock to avoid pointer() deadlock */
+	snd_pcm_period_elapsed(substream);
 }
 
 static bool mtk_dsp_check_exception(struct mtk_base_dsp *dsp,
 				    struct ipi_msg_t *ipi_msg, int id)
 {
 	const char *task_name = get_str_by_dsp_dai_id(id);
+	spinlock_t *ringbuf_lock;
+	struct snd_pcm_substream *substream;
+	unsigned long flags = 0;
+	bool handled = false;
 
 	if (id < 0 || id >= AUDIO_TASK_DAI_NUM)
 		return false;
 
-	if (!dsp->dsp_mem[id].substream) {
-		pr_info_ratelimited("%s() %s substream NULL\n",
+	ringbuf_lock = &dsp->dsp_mem[id].ringbuf_lock;
+	spin_lock_irqsave(ringbuf_lock, flags);
+	substream = dsp->dsp_mem[id].substream;
+	if (!substream || !substream->runtime || !snd_pcm_running(substream)) {
+		spin_unlock_irqrestore(ringbuf_lock, flags);
+		pr_info_ratelimited("%s() %s substream not running\n",
 				    __func__, task_name);
-		return false;
-	}
-
-	if (!snd_pcm_running(dsp->dsp_mem[id].substream)) {
-		pr_info_ratelimited("%s() %s state[%d]\n",
-			__func__, task_name,
-			dsp->dsp_mem[id].substream->runtime->status->state);
 		return false;
 	}
 
@@ -763,18 +765,19 @@ static bool mtk_dsp_check_exception(struct mtk_base_dsp *dsp,
 
 	/* adsp reset message */
 	if (ipi_msg && ipi_msg->param2 == ADSP_DL_CONSUME_RESET) {
-		pr_info("%s() %s adsp reset\n", __func__, task_name);
 		RingBuf_Reset(&dsp->dsp_mem[id].ring_buf);
 		dsp->dsp_mem[id].underflowed = true;
-		snd_pcm_period_elapsed(dsp->dsp_mem[id].substream);
-		return true;
-	}
-
-	/* adsp underflow message */
-	if (ipi_msg && ipi_msg->param2 == ADSP_DL_CONSUME_UNDERFLOW) {
-		pr_info("%s() %s adsp underflow\n", __func__, task_name);
+		handled = true;
+	} else if (ipi_msg && ipi_msg->param2 == ADSP_DL_CONSUME_UNDERFLOW) {
 		dsp->dsp_mem[id].underflowed = true;
-		snd_pcm_period_elapsed(dsp->dsp_mem[id].substream);
+		handled = true;
+	}
+	spin_unlock_irqrestore(ringbuf_lock, flags);
+
+	if (handled) {
+		pr_info("%s() %s adsp %s\n", __func__, task_name,
+			ipi_msg->param2 == ADSP_DL_CONSUME_RESET ? "reset" : "underflow");
+		snd_pcm_period_elapsed(substream);
 		return true;
 	}
 
@@ -789,18 +792,14 @@ static void mtk_dsp_dl_consume_handler(struct mtk_base_dsp *dsp,
 	spinlock_t *ringbuf_lock = &dsp->dsp_mem[id].ringbuf_lock;
 	struct snd_pcm_substream *substream;
 	unsigned long flags = 0;
-	struct RingBuf *ring_buf;
+	struct RingBuf *ring_buf = &dsp_mem->ring_buf;
 
-	if (!dsp->dsp_mem[id].substream) {
-		return;
-	}
-
-	if (!snd_pcm_running(dsp->dsp_mem[id].substream)) {
-		return;
-	}
-
+	spin_lock_irqsave(ringbuf_lock, flags);
 	substream = dsp->dsp_mem[id].substream;
-	ring_buf = &dsp_mem->ring_buf;
+	if (!substream || !substream->runtime || !snd_pcm_running(substream)) {
+		spin_unlock_irqrestore(ringbuf_lock, flags);
+		return;
+	}
 
 	// handle for no restart pcm, copy audio_hw_buffer from msg payload, others from share mem
 	if ((substream->runtime->stop_threshold > substream->runtime->start_threshold) &&
@@ -813,7 +812,6 @@ static void mtk_dsp_dl_consume_handler(struct mtk_base_dsp *dsp,
 		       sizeof(struct audio_hw_buffer));
 	}
 
-	spin_lock_irqsave(ringbuf_lock, flags);
 	dsp->dsp_mem[id].adsp_buf.aud_buffer.buf_bridge.pRead =
 		dsp->dsp_mem[id].adsp_work_buf.aud_buffer.buf_bridge.pRead;
 #ifdef DEBUG_VERBOSE_IRQ
@@ -836,7 +834,7 @@ static void mtk_dsp_dl_consume_handler(struct mtk_base_dsp *dsp,
 #endif
 	/* notify subsream */
 	irq_log_store();
-	snd_pcm_period_elapsed(dsp->dsp_mem[id].substream);
+	snd_pcm_period_elapsed(substream);
 	irq_log_store();
 }
 
@@ -844,38 +842,33 @@ static void mtk_dsp_ul_handler(struct mtk_base_dsp *dsp,
 			       struct ipi_msg_t *ipi_msg, int id)
 {
 	struct mtk_base_dsp_mem *dsp_mem = &dsp->dsp_mem[id];
+	struct snd_pcm_substream *substream;
 	void *ipi_audio_buf;
 	unsigned long flags;
 	spinlock_t *ringbuf_lock = &dsp->dsp_mem[id].ringbuf_lock;
 
-	if (!dsp->dsp_mem[id].substream) {
-		pr_info("%s substream NULL\n", __func__);
+	spin_lock_irqsave(ringbuf_lock, flags);
+	substream = dsp->dsp_mem[id].substream;
+	if (!substream || !substream->runtime || !snd_pcm_running(substream)) {
+		spin_unlock_irqrestore(ringbuf_lock, flags);
+		pr_info_ratelimited("%s: substream not running (id=%d)\n",
+				    __func__, id);
 		return;
 	}
 
-
-	if (!snd_pcm_running(dsp->dsp_mem[id].substream)) {
-		pr_info("%s = state[%d]\n", __func__,
-			 dsp->dsp_mem[id].substream->runtime->status->state);
-		goto DSP_IRQ_HANDLER_ERR;
-	}
-
-	if (dsp->dsp_mem[id].substream->runtime->status->state
-	    != SNDRV_PCM_STATE_RUNNING) {
-		pr_info("%s = state[%d]\n", __func__,
-			 dsp->dsp_mem[id].substream->runtime->status->state);
-		goto DSP_IRQ_HANDLER_ERR;
+	if (substream->runtime->status->state != SNDRV_PCM_STATE_RUNNING) {
+		spin_unlock_irqrestore(ringbuf_lock, flags);
+		return;
 	}
 
 	if (ipi_msg && ipi_msg->param2 == ADSP_UL_READ_RESET) {
-		spin_lock_irqsave(ringbuf_lock, flags);
 		RingBuf_Reset(&dsp->dsp_mem[id].ring_buf);
 		/* set buf size full to trigger pcm_read */
 		dsp->dsp_mem[id].ring_buf.datacount = dsp->dsp_mem[id].ring_buf.bufLen;
 		spin_unlock_irqrestore(ringbuf_lock, flags);
 		pr_info("%s reset UL\n", __func__);
-		snd_pcm_period_elapsed(dsp->dsp_mem[id].substream);
-		goto DSP_IRQ_HANDLER_ERR;
+		snd_pcm_period_elapsed(substream);
+		return;
 	}
 
 	/* upadte for write index*/
@@ -893,7 +886,6 @@ static void mtk_dsp_ul_handler(struct mtk_base_dsp *dsp,
 			   &dsp_mem->adsp_buf.aud_buffer.buf_bridge);
 #endif
 
-	spin_lock_irqsave(ringbuf_lock, flags);
 	sync_ringbuf_writeidx(&dsp_mem->ring_buf,
 			      &dsp_mem->adsp_buf.aud_buffer.buf_bridge);
 	spin_unlock_irqrestore(ringbuf_lock, flags);
@@ -903,9 +895,7 @@ static void mtk_dsp_ul_handler(struct mtk_base_dsp *dsp,
 #endif
 
 	/* notify subsream */
-	snd_pcm_period_elapsed(dsp->dsp_mem[id].substream);
-DSP_IRQ_HANDLER_ERR:
-	return;
+	snd_pcm_period_elapsed(substream);
 }
 
 
@@ -1010,8 +1000,14 @@ RETRY:
 	/* set the wait_for_avail to 2 sec*/
 	substream->wait_time = msecs_to_jiffies(2 * 1000);
 
-	dsp->dsp_mem[id].substream = substream;
-	dsp->dsp_mem[id].underflowed = 0;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&dsp->dsp_mem[id].ringbuf_lock, flags);
+		dsp->dsp_mem[id].substream = substream;
+		dsp->dsp_mem[id].underflowed = 0;
+		spin_unlock_irqrestore(&dsp->dsp_mem[id].ringbuf_lock, flags);
+	}
 
 	return 0;
 }
@@ -1036,9 +1032,15 @@ static int mtk_dsp_pcm_close(struct snd_soc_component *component,
 	if (ret)
 		pr_info("%s ret[%d]\n", __func__, ret);
 
-	mtk_dsp_deregister_feature(dsp_feature_id);
+	{
+		unsigned long flags;
 
-	dsp->dsp_mem[id].substream = NULL;
+		spin_lock_irqsave(&dsp->dsp_mem[id].ringbuf_lock, flags);
+		dsp->dsp_mem[id].substream = NULL;
+		spin_unlock_irqrestore(&dsp->dsp_mem[id].ringbuf_lock, flags);
+	}
+
+	mtk_dsp_deregister_feature(dsp_feature_id);
 
 	return ret;
 }
@@ -1081,6 +1083,7 @@ static int mtk_dsp_pcm_hw_params(struct snd_soc_component *component,
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	int id = cpu_dai->id;
 	struct mtk_base_dsp_mem *dsp_mem = &dsp->dsp_mem[id];
+	bool dram_requested = false;
 	int ret = 0;
 
 	pr_info("%s(), %s task_id: %d\n", __func__, cpu_dai->name, id);
@@ -1090,31 +1093,36 @@ static int mtk_dsp_pcm_hw_params(struct snd_soc_component *component,
 	reset_audiobuffer_hw(&dsp_mem->adsp_work_buf);
 	RingBuf_Reset(&dsp_mem->ring_buf);
 
-	dsp->request_dram_resource(dsp->dev);
-
 	/* gen pool related */
 	dsp_mem->gen_pool_buffer = mtk_get_adsp_dram_gen_pool(AUDIO_DSP_AFE_SHARE_MEM_ID);
-	if (!dsp_mem->gen_pool_buffer)
+	if (!dsp_mem->gen_pool_buffer) {
+		ret = -ENOMEM;
 		goto error;
+	}
 
-	/* if already allocate , free it.*/
+	/* if already allocated (ALSA re-hw_params without hw_free), release old buffers first */
 	if (substream->dma_buffer.area) {
 		mtk_adsp_genpool_free_sharemem_ring(dsp_mem, id);
 		release_snd_dmabuffer(&substream->dma_buffer);
+		if (dsp_mem->dsp_copy_buf)
+			mtk_dsp_manage_copybuf(false, dsp_mem, 0);
+	} else {
+		dsp->request_dram_resource(dsp->dev);
+		dram_requested = true;
 	}
 
-	/* allocate ring buffer wioth share memory */
+	/* allocate ring buffer with share memory */
 	ret = mtk_adsp_genpool_allocate_sharemem_ring(dsp_mem, params_buffer_bytes(params), id);
 	if (ret < 0) {
 		pr_warn("%s err\n", __func__);
-		return ret;
+		goto err_dram;
 	}
 
 	/* allocate copy buffer */
 	ret = mtk_dsp_manage_copybuf(true, &dsp->dsp_mem[id], params_buffer_bytes(params));
 	if (ret) {
 		pr_info("%s ret = %d\n", __func__, ret);
-		return -1;
+		goto err_ring;
 	}
 
 #ifdef DEBUG_VERBOSE
@@ -1125,17 +1133,17 @@ static int mtk_dsp_pcm_hw_params(struct snd_soc_component *component,
 #endif
 	ret = dsp_dram_to_snd_dmabuffer(&dsp_mem->dsp_ring_share_buf, &substream->dma_buffer);
 	if (ret < 0)
-		goto error;
+		goto err_copybuf;
 	ret = set_audiobuffer_hw(&dsp_mem->adsp_buf, BUFFER_TYPE_SHARE_MEM);
 	if (ret < 0)
-		goto error;
+		goto err_dmabuf;
 	ret = set_audiobuffer_memorytype(&dsp_mem->adsp_buf, MEMORY_AUDIO_DRAM);
 	if (ret < 0)
-		goto error;
+		goto err_dmabuf;
 	ret = set_audiobuffer_attribute(&dsp_mem->adsp_buf, substream, params,
 					afe_get_pcmdir(substream->stream, dsp_mem->adsp_buf));
 	if (ret < 0)
-		goto error;
+		goto err_dmabuf;
 
 	memcpy(&dsp_mem->adsp_work_buf, &dsp_mem->adsp_buf, sizeof(struct audio_hw_buffer));
 
@@ -1149,9 +1157,19 @@ static int mtk_dsp_pcm_hw_params(struct snd_soc_component *component,
 			 0,
 			 (char *)&dsp_mem->msg_atod_share_buf.phy_addr);
 	return ret;
+
+err_dmabuf:
+	release_snd_dmabuffer(&substream->dma_buffer);
+err_copybuf:
+	mtk_dsp_manage_copybuf(false, dsp_mem, 0);
+err_ring:
+	mtk_adsp_genpool_free_sharemem_ring(dsp_mem, id);
+err_dram:
+	if (dram_requested)
+		dsp->release_dram_resource(dsp->dev);
 error:
-	pr_err("%s err\n", __func__);
-	return -1;
+	pr_err("%s err (%d)\n", __func__, ret);
+	return ret < 0 ? ret : -1;
 }
 
 static int mtk_dsp_pcm_hw_free(struct snd_soc_component *component,
@@ -1163,6 +1181,7 @@ static int mtk_dsp_pcm_hw_free(struct snd_soc_component *component,
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	int id = cpu_dai->id;
 	struct mtk_base_dsp_mem *dsp_mem = &dsp->dsp_mem[id];
+	bool had_dma = (substream->dma_buffer.area != NULL);
 
 	/* send to task with free status */
 	ret = mtk_scp_ipi_send(get_dspscene_by_dspdaiid(id), AUDIO_IPI_MSG_ONLY,
@@ -1181,7 +1200,8 @@ static int mtk_dsp_pcm_hw_free(struct snd_soc_component *component,
 	/* release dsp memory */
 	reset_audiobuffer_hw(&dsp_mem->adsp_buf);
 
-	dsp->release_dram_resource(dsp->dev);
+	if (had_dma)
+		dsp->release_dram_resource(dsp->dev);
 
 	return 0;
 }
@@ -1397,6 +1417,7 @@ static int mtk_dsp_pcm_copy_ul(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	int id = cpu_dai->id;
 	struct RingBuf *ringbuf = &(dsp_mem->ring_buf);
+	void *dsp_copy_buf = dsp_mem->dsp_copy_buf;
 	unsigned long flags = 0;
 	spinlock_t *ringbuf_lock = &dsp_mem->ringbuf_lock;
 
@@ -1405,28 +1426,31 @@ static int mtk_dsp_pcm_copy_ul(struct snd_pcm_substream *substream,
 	dump_rbuf_bridge_s(__func__,
 			   &dsp_mem->adsp_buf.aud_buffer.buf_bridge);
 #endif
+	if (!dsp_copy_buf)
+		return -ENOMEM;
+	if (copy_size <= 0 || copy_size > ringbuf->bufLen)
+		return -EINVAL;
+
 	Ringbuf_Check(&dsp_mem->ring_buf);
 	Ringbuf_Bridge_Check(
 			&dsp_mem->adsp_buf.aud_buffer.buf_bridge);
 
 	spin_lock_irqsave(ringbuf_lock, flags);
 	availsize = RingBuf_getDataCount(ringbuf);
-	spin_unlock_irqrestore(ringbuf_lock, flags);
-
 	if (availsize < copy_size) {
+		spin_unlock_irqrestore(ringbuf_lock, flags);
 		pr_info("%s fail copy_size = %d availsize = %d\n", __func__,
-			copy_size, RingBuf_getFreeSpace(ringbuf));
+			copy_size, availsize);
 		return -1;
 	}
-
-	/* get audio_buffer from ring buffer */
-	ret = ringbuf_copyto_user_linear(buf, &dsp_mem->ring_buf, copy_size);
-	if (ret)
-		return ret;
-	spin_lock_irqsave(ringbuf_lock, flags);
+	RingBuf_copyToLinear(dsp_copy_buf, ringbuf, copy_size);
 	sync_bridge_ringbuf_readidx(&dsp_mem->adsp_buf.aud_buffer.buf_bridge,
 				    &dsp_mem->ring_buf);
 	spin_unlock_irqrestore(ringbuf_lock, flags);
+
+	/* copy to user space outside ringbuf_lock */
+	if (copy_to_iter(dsp_copy_buf, copy_size, buf) != copy_size)
+		return -EFAULT;
 	dsp_mem->adsp_buf.counter++;
 
 	ipi_audio_buf = (void *)dsp_mem->msg_atod_share_buf.va_addr;

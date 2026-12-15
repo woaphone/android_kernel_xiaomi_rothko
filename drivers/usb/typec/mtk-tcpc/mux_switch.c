@@ -81,16 +81,16 @@ EXPORT_SYMBOL_GPL(mtk_typec_mux_register);
 
 void mtk_typec_mux_unregister(struct typec_mux_dev *mux)
 {
-	struct mtk_typec_mux *typec_mux;
+	struct mtk_typec_mux *typec_mux, *tmp;
 
 	mutex_lock(&mux_lock);
-	list_for_each_entry(typec_mux, &mux_list, list) {
-		if (typec_mux->mux == mux)
+	list_for_each_entry_safe(typec_mux, tmp, &mux_list, list) {
+		if (typec_mux->mux == mux) {
+			list_del(&typec_mux->list);
+			kfree(typec_mux);
 			break;
+		}
 	}
-
-	list_del(&typec_mux->list);
-	kfree(typec_mux);
 	mutex_unlock(&mux_lock);
 
 	typec_mux_unregister(mux);
@@ -160,15 +160,16 @@ EXPORT_SYMBOL_GPL(mtk_typec_switch_register);
 
 void mtk_typec_switch_unregister(struct typec_switch_dev *sw)
 {
-	struct mtk_typec_switch *typec_sw;
+	struct mtk_typec_switch *typec_sw, *tmp;
 
 	mutex_lock(&switch_lock);
-	list_for_each_entry(typec_sw, &switch_list, list) {
-		if (typec_sw->sw == sw)
+	list_for_each_entry_safe(typec_sw, tmp, &switch_list, list) {
+		if (typec_sw->sw == sw) {
+			list_del(&typec_sw->list);
+			kfree(typec_sw);
 			break;
+		}
 	}
-	list_del(&typec_sw->list);
-	kfree(typec_sw);
 	mutex_unlock(&switch_lock);
 
 	typec_switch_unregister(sw);

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0
+config ROTHKO_MILLET
+	bool "Xiaomi Millet / Greeze frozen-app notification subsystem"
+	depends on ANDROID_BINDER_IPC && ANDROID_VENDOR_HOOKS
+	depends on NETFILTER && INET && CGROUP_FREEZER
+	help
+	  Xiaomi Millet kernel subsystem for Rothko (Linux 6.18), providing
+	  ABI-compatible Netlink (protocol 23) notifications to userspace
+	  millet_monitor / Greeze for frozen-process binder transactions,
+	  binder status queries, signals, incoming TCP packets, handshake,
+	  and cgroup v1 freezer attach permission enforcement.

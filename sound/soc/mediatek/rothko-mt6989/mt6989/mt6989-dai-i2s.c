@@ -14,9 +14,6 @@
 #include "mt6989-afe-gpio.h"
 #include "mt6989-interconnection.h"
 
-#ifndef OPLUS_ARCH_EXTENDS
-#define OPLUS_ARCH_EXTENDS
-#endif
 
 #define FM_SRC_CAIL
 enum {

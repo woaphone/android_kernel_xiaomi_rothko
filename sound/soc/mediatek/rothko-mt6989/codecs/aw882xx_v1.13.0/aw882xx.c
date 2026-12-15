@@ -79,6 +79,7 @@ static unsigned int g_algo_tx_en = true;
 static unsigned int g_algo_copp_en = true;
 
 static DEFINE_MUTEX(g_aw882xx_lock);
+static int g_aw882xx_reset_gpio = -1;
 struct aw_container *g_awinic_cfg = NULL;
 
 static const char *const aw882xx_switch[] = {"Disable", "Enable"};
@@ -2659,8 +2660,17 @@ static void aw882xx_codec_remove(aw_snd_soc_codec_t *aw_codec)
 		aw_componet_codec_ops.codec_get_drvdata(aw_codec);
 	aw_dev_info(aw882xx->dev, "enter");
 	aw882xx_dev_deinit(aw882xx->aw_pa);
-	destroy_workqueue(aw882xx->work_queue);
-	aw882xx->work_queue = NULL;
+	if (aw882xx->work_queue) {
+		cancel_delayed_work_sync(&aw882xx->start_work);
+		cancel_delayed_work_sync(&aw882xx->interrupt_work);
+		cancel_delayed_work_sync(&aw882xx->dc_work);
+		cancel_delayed_work_sync(&aw882xx->fw_work);
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
+		cancel_delayed_work_sync(&aw882xx->check_work);
+#endif
+		destroy_workqueue(aw882xx->work_queue);
+		aw882xx->work_queue = NULL;
+	}
 }
 #else
 static int aw882xx_codec_remove(aw_snd_soc_codec_t *aw_codec)
@@ -2670,8 +2680,17 @@ static int aw882xx_codec_remove(aw_snd_soc_codec_t *aw_codec)
 
 	aw_dev_info(aw882xx->dev, "enter");
 	aw882xx_dev_deinit(aw882xx->aw_pa);
-	destroy_workqueue(aw882xx->work_queue);
-	aw882xx->work_queue = NULL;
+	if (aw882xx->work_queue) {
+		cancel_delayed_work_sync(&aw882xx->start_work);
+		cancel_delayed_work_sync(&aw882xx->interrupt_work);
+		cancel_delayed_work_sync(&aw882xx->dc_work);
+		cancel_delayed_work_sync(&aw882xx->fw_work);
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
+		cancel_delayed_work_sync(&aw882xx->check_work);
+#endif
+		destroy_workqueue(aw882xx->work_queue);
+		aw882xx->work_queue = NULL;
+	}
 	return 0;
 }
 #endif
@@ -2872,10 +2891,15 @@ static int aw882xx_gpio_request(struct aw882xx *aw882xx)
 
 	if (gpio_is_valid(aw882xx->reset_gpio)) {
 		struct gpio_desc *reset;
+		enum gpiod_flags dflags = GPIOD_OUT_LOW | GPIOD_FLAGS_BIT_NONEXCLUSIVE;
+
+		mutex_lock(&g_aw882xx_lock);
+		if (g_aw882xx_reset_gpio == aw882xx->reset_gpio)
+			dflags = GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE;
+		mutex_unlock(&g_aw882xx_lock);
 
 		/* rothko's two amplifiers share the same reset line. */
-		reset = devm_gpiod_get(aw882xx->dev, "reset",
-			GPIOD_OUT_LOW | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
+		reset = devm_gpiod_get(aw882xx->dev, "reset", dflags);
 		if (IS_ERR(reset)) {
 			aw_dev_err(aw882xx->dev, "rst request failed");
 			return PTR_ERR(reset);
@@ -4038,7 +4062,7 @@ static ssize_t aw882xx_write_cali_re_to_driver(struct file * file,
 	struct aw_device *local_dev = NULL;
 	char re_buf[8*(AW_DEV_CH_MAX + 1)] = { 0 };
 
-	len = min_t(size_t, count, PAGE_SIZE - 1);
+	len = min_t(size_t, count, sizeof(re_buf) - 1);
 
 	if (copy_from_user(&re_buf, buffer, len))
 		return -EFAULT;
@@ -4096,10 +4120,11 @@ static ssize_t aw882xx_read_cali_f0_to_bin(struct file *file,
 	if (ret <= 0) {
 		aw_dev_err(local_dev->dev, "get re failed");
 	} else {
-		for (i = 0; i < ret; i++) {
-			len += snprintf((char *)&buf+len, PAGE_SIZE-len, "%d,", cali_f0[i]);
+		for (i = 0; i < ret && len < sizeof(buf); i++) {
+			len += scnprintf(buf + len, sizeof(buf) - len, "%d,", cali_f0[i]);
 		}
-		len += snprintf((char *)&buf+len-1, PAGE_SIZE-len, "\n"); /* -1 delete the last "," */
+		if (len > 0)
+			buf[len - 1] = '\n';
 	}
 
 	ret = simple_read_from_buffer(user_buf, count, ppos, &buf, len);
@@ -4116,7 +4141,7 @@ static ssize_t aw882xx_write_cali_f0_to_driver(struct file * file,
 	struct aw_device *local_dev = NULL;
 	char f0_buf[8*(AW_DEV_CH_MAX + 1)] = { 0 };
 
-	len = min_t(size_t, count, PAGE_SIZE - 1);
+	len = min_t(size_t, count, sizeof(f0_buf) - 1);
 
 	if (copy_from_user(&f0_buf, buffer, len))
 		return -EFAULT;
@@ -4239,8 +4264,18 @@ static int aw882xx_i2c_probe(struct i2c_client *i2c,
 	if (ret)
 		return ret;
 
-	/* hardware reset */
-	aw882xx_hw_reset(aw882xx);
+	/* hardware reset (only once for shared reset GPIO) */
+	mutex_lock(&g_aw882xx_lock);
+	if (!gpio_is_valid(aw882xx->reset_gpio) ||
+	    g_aw882xx_reset_gpio != aw882xx->reset_gpio) {
+		aw882xx_hw_reset(aw882xx);
+		if (gpio_is_valid(aw882xx->reset_gpio))
+			g_aw882xx_reset_gpio = aw882xx->reset_gpio;
+	} else {
+		aw_dev_info(&i2c->dev, "skip duplicate shared hw reset on gpio %d",
+			    aw882xx->reset_gpio);
+	}
+	mutex_unlock(&g_aw882xx_lock);
 
 	/* aw882xx chip id */
 	ret = aw882xx_read_chipid(aw882xx);
@@ -4311,40 +4346,24 @@ static int aw882xx_i2c_remove(struct i2c_client *i2c)
 #endif
 {
 	struct aw882xx *aw882xx = i2c_get_clientdata(i2c);
-	struct gpio_desc *desc = NULL;
 
 	aw_dev_info(aw882xx->dev, "enter");
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
-	/*rm irq*/
-	if (gpio_to_irq(aw882xx->irq_gpio)){
-		desc = gpio_to_desc(aw882xx->irq_gpio);
-		devm_gpiod_put(&i2c->dev, desc);
-	}
+	/* Free IRQ first so ISR cannot re-queue work during teardown; GPIOs are devm-managed. */
+	if (gpio_is_valid(aw882xx->irq_gpio) && gpio_to_irq(aw882xx->irq_gpio) > 0)
+		devm_free_irq(&i2c->dev, gpio_to_irq(aw882xx->irq_gpio), aw882xx);
 
-	/*free gpio*/
-	if (gpio_is_valid(aw882xx->irq_gpio)){
-		desc = gpio_to_desc(aw882xx->irq_gpio);
-		devm_gpiod_put(&i2c->dev, desc);
-	}
-
-	if (gpio_is_valid(aw882xx->reset_gpio)){
-			desc = gpio_to_desc(aw882xx->reset_gpio);
-			devm_gpiod_put(&i2c->dev, desc);
-	}
-#else
-	/*rm irq*/
-	if (gpio_to_irq(aw882xx->irq_gpio))
-		devm_free_irq(&i2c->dev,
-			gpio_to_irq(aw882xx->irq_gpio),
-			aw882xx);
-
-	/*free gpio*/
-	if (gpio_is_valid(aw882xx->irq_gpio))
-		devm_gpio_free(&i2c->dev, aw882xx->irq_gpio);
-	if (gpio_is_valid(aw882xx->reset_gpio))
-			devm_gpio_free(&i2c->dev, aw882xx->reset_gpio);
+	if (aw882xx->work_queue) {
+		cancel_delayed_work_sync(&aw882xx->start_work);
+		cancel_delayed_work_sync(&aw882xx->interrupt_work);
+		cancel_delayed_work_sync(&aw882xx->dc_work);
+		cancel_delayed_work_sync(&aw882xx->fw_work);
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
+		cancel_delayed_work_sync(&aw882xx->check_work);
 #endif
+		destroy_workqueue(aw882xx->work_queue);
+		aw882xx->work_queue = NULL;
+	}
 
 	/*rm attr node*/
 	sysfs_remove_group(&i2c->dev.kobj, &aw882xx_attribute_group);
@@ -4359,6 +4378,7 @@ static int aw882xx_i2c_remove(struct i2c_client *i2c)
 	mutex_lock(&g_aw882xx_lock);
 	g_aw882xx_dev_cnt--;
 	if (g_aw882xx_dev_cnt == 0) {
+		g_aw882xx_reset_gpio = -1;
 		if (g_awinic_cfg) {
 			vfree(g_awinic_cfg);
 			g_awinic_cfg = NULL;

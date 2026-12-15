@@ -210,7 +210,9 @@ static void rx_queue_flush(void)
 {
 	struct bt_ring_buffer_mgmt *p_ring = &g_rx_buffer;
 
+	spin_lock(&p_ring->lock);
 	p_ring->read_idx = p_ring->write_idx = 0;
+	spin_unlock(&p_ring->lock);
 }
 
 void rx_queue_initialize(void)

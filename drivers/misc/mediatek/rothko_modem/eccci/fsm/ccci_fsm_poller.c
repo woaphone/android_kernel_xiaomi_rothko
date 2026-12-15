@@ -3,6 +3,8 @@
  * Copyright (C) 2016 MediaTek Inc.
  */
 
+#include <linux/sched.h>
+
 #include "ccci_fsm_internal.h"
 #include "modem_sys.h"
 
@@ -131,7 +133,12 @@ static int fsm_poll_main(void *data)
 			}
 		}
 next:
-		msleep(POLLING_INTERVAL_TIME);
+		/*
+		 * The polling gap is an idle wait, not a blocked operation. TASK_IDLE
+		 * keeps the hung-task detector from reporting this thread while it
+		 * waits for the next poll.
+		 */
+		schedule_timeout_idle(msecs_to_jiffies(POLLING_INTERVAL_TIME));
 	}
 	return 0;
 }

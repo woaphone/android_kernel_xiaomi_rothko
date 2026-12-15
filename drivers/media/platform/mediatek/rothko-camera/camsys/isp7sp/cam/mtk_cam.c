@@ -2847,7 +2847,7 @@ int ctx_stream_on_seninf_sensor(struct mtk_cam_job *job,
 	int i;
 
 	if (!seninf)
-		return -1;
+		return -ENODEV;
 
 	MTK_CAM_TRACE_BEGIN(BASIC, "%s ctx=%d", __func__, ctx->stream_id);
 
@@ -2863,7 +2863,8 @@ int ctx_stream_on_seninf_sensor(struct mtk_cam_job *job,
 			ret = mtk_cam_hsf_config(ctx, raw_idx);
 			if (ret != 0) {
 				dev_info(cam->dev, "Error:mtk_cam_hsf_config fail\n");
-				return -EPERM;
+				MTK_CAM_TRACE_END(BASIC);
+				return ret;
 			}
 			mtk_cam_seninf_set_secure(seninf, 1,
 				ctx->hsf->share_buf->chunk_hsfhandle);
@@ -2923,11 +2924,9 @@ int ctx_stream_on_seninf_sensor(struct mtk_cam_job *job,
 	}
 
 	ret = v4l2_subdev_call(ctx->seninf, video, s_stream, 1);
-	if (ret) {
+	if (ret)
 		dev_info(cam->dev, "ctx %d failed to stream_on %s %d\n",
 			 ctx->stream_id, seninf->name, ret);
-		return -EPERM;
-	}
 
 	MTK_CAM_TRACE_END(BASIC);
 	return ret;
@@ -2935,7 +2934,7 @@ int ctx_stream_on_seninf_sensor(struct mtk_cam_job *job,
 
 int ctx_stream_off_seninf_sensor(struct mtk_cam_ctx *ctx)
 {
-	int ret = 0, i;
+	int ret;
 
 	if (ctx->enable_hsf_raw) {
 		ret = mtk_cam_hsf_uninit(ctx);
@@ -2945,18 +2944,28 @@ int ctx_stream_off_seninf_sensor(struct mtk_cam_ctx *ctx)
 		}
 	}
 
+	return ctx_stop_seninf(ctx);
+}
+
+int ctx_stop_seninf(struct mtk_cam_ctx *ctx)
+{
+	int ret, pad;
+
 	if (!ctx->seninf)
-		return ret;
+		return 0;
 
 	/* disable cam mux */
-	for (i = PAD_SRC_RAW0; i < PAD_MAXCNT; i++)
-		mtk_cam_seninf_set_camtg(ctx->seninf, i, 0xFF);
+	for (pad = PAD_SRC_RAW0; pad < PAD_MAXCNT; pad++)
+		mtk_cam_seninf_set_camtg(ctx->seninf, pad, 0xFF);
+
+	if (!v4l2_subdev_is_streaming(ctx->seninf))
+		return 0;
 
 	ret = v4l2_subdev_call(ctx->seninf, video, s_stream, 0);
 	if (ret) {
 		dev_info(ctx->cam->dev, "ctx %d failed to stream_off %s %d\n",
 			 ctx->stream_id, ctx->seninf->name, ret);
-		return -EPERM;
+		return ret;
 	}
 
 	return ret;
@@ -3009,6 +3018,10 @@ void mtk_cam_ctx_engine_off(struct mtk_cam_ctx *ctx)
 	struct mtk_camsv_device *sv_dev;
 	struct mtk_mraw_device *mraw_dev;
 	int i;
+
+	if (ctx->engines_stopped)
+		return;
+	ctx->engines_stopped = true;
 
 	dev_info(ctx->cam->dev, "%s: ctx-%d pipe 0x%x engine 0x%x\n",
 		 __func__, ctx->stream_id,
@@ -4452,9 +4465,9 @@ static int mtk_cam_probe(struct platform_device *pdev)
 #endif /* OPLUS_FEATURE_CAMERA_COMMON */
 
 SKIP_ADLRD_IRQ:
-	cam_dev->sv_common_irq = platform_get_irq(pdev, 2);
+	cam_dev->sv_common_irq = platform_get_irq_optional(pdev, 2);
 	if (cam_dev->sv_common_irq < 0) {
-		dev_err(dev, "%s: failed to get sv common irq\n", __func__);
+		dev_dbg(dev, "%s: sv common irq not present\n", __func__);
 		goto SKIP_SV_COMMON_IRQ;
 	}
 

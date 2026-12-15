@@ -92,6 +92,7 @@ void rkx_destroy_net_uid(void)
 		kfree_rcu(entry, rcu);
 	}
 	mutex_unlock(&rkx_net_uid_mutex);
+	rcu_barrier();
 }
 
 void rkx_init_net_uid(void)

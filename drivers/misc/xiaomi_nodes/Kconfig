@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menuconfig ROTHKO_XIAOMI_NODES
+	bool "Rothko Xiaomi userspace compatibility nodes"
+	help
+	  Enable safe Linux 6.18 compatibility character devices and sysfs
+	  parameters expected by Xiaomi HyperOS userspace services on Redmi
+	  K70 Ultra (rothko), including /dev/metis, /dev/metis_link,
+	  /sys/module/metis/parameters/*, and /dev/iorap_dev.
+
+if ROTHKO_XIAOMI_NODES
+
+config ROTHKO_METIS
+	tristate "Xiaomi Metis (/dev/metis, /dev/metis_link) compatibility driver"
+	default y
+	help
+	  Provides /dev/metis, /dev/metis_link, and /sys/module/metis/parameters/*
+	  for Xiaomi TurboSched / NativeTurboSchedManagerJni without invasive
+	  scheduler vendor hooks.
+
+config ROTHKO_IORAP
+	tristate "Xiaomi Launch Boost (/dev/iorap_dev) compatibility driver"
+	default y
+	help
+	  Provides /dev/iorap_dev matching the ioctl ABI expected by Xiaomi
+	  launch-boost iorapd (LbReadaheadV2 / LbReadaheadV3).
+
+config ROTHKO_XIAOMI_PROC_NODES
+	tristate "Xiaomi HyperOS write-only /proc compatibility nodes"
+	depends on PROC_FS
+	default y
+	help
+	  Provides /proc/mi_mem_engine/scene_tid and
+	  /proc/touch_boost/force_stop_boost as write-sink nodes for HyperOS
+	  system_server and libPowerHal.  There is no in-kernel consumer for
+	  these nodes on rothko 6.18; accepting and discarding the writes stops
+	  repeated ENOENT stack traces without changing scheduler or boost
+	  behaviour.
+
+endif # ROTHKO_XIAOMI_NODES

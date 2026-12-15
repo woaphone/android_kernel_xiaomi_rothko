@@ -28,18 +28,24 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/completion.h>
 #include <linux/export.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
+#include <linux/mtk_tui.h>
 #include <linux/mutex.h>
+#include <linux/platform_data/spi-mt65xx.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm_wakeup.h>
+#include <linux/power_supply.h>
+#include <linux/workqueue.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
+#include <linux/spi/spi.h>
 #include <linux/unaligned.h>
 
 #include "goodix_berlin.h"
@@ -74,10 +80,13 @@
 #define GOODIX_BERLIN_CMD_SIZE			16
 #define GOODIX_BERLIN_CMD_ACK_OK		0x80
 #define GOODIX_BERLIN_CMD_PALM			0x70
+#define GOODIX_BERLIN_CMD_GLOVE			0x72
+#define GOODIX_BERLIN_CMD_SLEEP			0x84
 #define GOODIX_BERLIN_CMD_HTC_SCAN		0x90
 #define GOODIX_BERLIN_CMD_REPORT_MODE		0x91
+#define GOODIX_BERLIN_CMD_REPORT_RATE		0x9d
 #define GOODIX_BERLIN_CMD_GESTURE		0xa6
-#define GOODIX_BERLIN_CMD_REPORT_RATE		0xc1
+#define GOODIX_BERLIN_CMD_CHARGER		0xaf
 #define GOODIX_BERLIN_REPORT_DIRECT		0x81
 
 #define GOODIX_XIAOMI_CMD_SET_MODE		0
@@ -239,6 +248,12 @@ struct goodix_berlin_core {
 	struct regulator *avdd;
 	struct regulator *vddio;
 	struct gpio_desc *reset_gpio;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pin_active;
+	struct pinctrl_state *pin_suspend;
+	struct pinctrl_state *pin_spi_mode;
+	struct pinctrl_state *pin_cs_spi_mode;
+	struct pinctrl_state *pin_cs_gpio_mode;
 	struct touchscreen_properties props;
 	struct goodix_berlin_fw_version fw_version;
 	struct input_dev *input_dev;
@@ -248,6 +263,7 @@ struct goodix_berlin_core {
 	bool system_suspended;
 	bool powered_off;
 	bool panel_blank;
+	bool panel_sleeping;
 	s32 nonui_mode;
 	bool gesture_armed;
 	u8 gesture_mask_armed;
@@ -267,6 +283,36 @@ struct goodix_berlin_core {
 	struct goodix_berlin_game game;
 	u8 game_data[2];
 	u8 palm;
+	bool active_mode;
+	s32 debug_level;
+	s32 power_status;
+	s32 edge_filter_values[128];
+	u16 edge_filter_len;
+	bool edge_filter_set;
+	s32 htc_idle;
+	s32 htc_fod_downup;
+	s32 htc_active_scan_rate;
+	bool htc_active_scan_rate_set;
+	bool glove_enabled;
+	bool glove_set;
+	bool pending_glove_apply;
+	bool charger_mode;
+	bool pending_charger_apply;
+	struct work_struct charger_work;
+	struct notifier_block psy_nb;
+	bool psy_nb_registered;
+	bool pending_game_apply;
+	bool pending_rate_apply;
+	bool pending_palm_apply;
+
+	/* Trusted-UI exclusive ownership: mirrors vendor goodix_tui_flag @0x52d4
+	 * and the waitqueue head at core+0x820 woken by complete_all(). */
+	struct completion tui_done;
+	bool tui_active;
+	bool tui_irq_disabled;
+	bool tui_clk_enabled;
+	u8 tui_saved_rate;
+	bool tui_saved_rate_set;
 
 	/* Runtime parameters extracted from IC_INFO buffer  */
 	u32 cmd_addr;
@@ -343,9 +389,44 @@ static int goodix_berlin_dev_confirm(struct goodix_berlin_core *cd)
 	return -EINVAL;
 }
 
+static int goodix_berlin_select_active_pinctrl(struct goodix_berlin_core *cd)
+{
+	int error;
+
+	if (!cd->pinctrl)
+		return 0;
+	if (cd->pin_active) {
+		error = pinctrl_select_state(cd->pinctrl, cd->pin_active);
+		if (error)
+			return error;
+	}
+	if (cd->pin_spi_mode) {
+		error = pinctrl_select_state(cd->pinctrl, cd->pin_spi_mode);
+		if (error)
+			return error;
+	}
+	if (cd->pin_cs_spi_mode)
+		return pinctrl_select_state(cd->pinctrl, cd->pin_cs_spi_mode);
+	return 0;
+}
+
+static void goodix_berlin_select_suspend_pinctrl(struct goodix_berlin_core *cd)
+{
+	if (!cd->pinctrl)
+		return;
+	if (cd->pin_cs_gpio_mode)
+		pinctrl_select_state(cd->pinctrl, cd->pin_cs_gpio_mode);
+	if (cd->pin_suspend)
+		pinctrl_select_state(cd->pinctrl, cd->pin_suspend);
+}
+
 static int goodix_berlin_power_on(struct goodix_berlin_core *cd)
 {
 	int error;
+
+	error = goodix_berlin_select_active_pinctrl(cd);
+	if (error)
+		return error;
 
 	error = regulator_enable(cd->vddio);
 	if (error) {
@@ -393,6 +474,7 @@ err_vddio_disable:
 
 static void goodix_berlin_power_off(struct goodix_berlin_core *cd)
 {
+	goodix_berlin_select_suspend_pinctrl(cd);
 	gpiod_set_value_cansleep(cd->reset_gpio, 1);
 	regulator_disable(cd->avdd);
 	regulator_disable(cd->vddio);
@@ -535,15 +617,26 @@ static int goodix_berlin_get_remaining_contacts(struct goodix_berlin_core *cd,
 	return 0;
 }
 
-static int goodix_berlin_send_command(struct goodix_berlin_core *cd,
-				     u8 command, u8 len, u8 arg, u8 arg2)
+static int goodix_berlin_send_cmd_buf(struct goodix_berlin_core *cd,
+				      u8 command, u8 len,
+				      const u8 *payload, size_t payload_len)
 {
-	u8 cmd[GOODIX_BERLIN_CMD_SIZE] = { 0, 0, len, command, arg, arg2 };
+	u8 cmd[GOODIX_BERLIN_CMD_SIZE] = { 0 };
 	u8 reply[GOODIX_BERLIN_CMD_SIZE];
+	u16 sum = 0;
 	int error, attempt, poll;
+	size_t i;
 
-	/* Length, opcode and argument are covered by the 16-bit byte sum. */
-	put_unaligned_le16(len + command + arg + arg2, cmd + len);
+	if (len < 4 || len + 2 > sizeof(cmd) || 4 + payload_len > len)
+		return -EINVAL;
+
+	cmd[2] = len;
+	cmd[3] = command;
+	if (payload && payload_len)
+		memcpy(cmd + 4, payload, payload_len);
+	for (i = 2; i < len; i++)
+		sum += cmd[i];
+	put_unaligned_le16(sum, cmd + len);
 
 	for (attempt = 0; attempt < 6; attempt++) {
 		error = regmap_raw_write(cd->regmap, cd->cmd_addr, cmd, sizeof(cmd));
@@ -551,8 +644,7 @@ static int goodix_berlin_send_command(struct goodix_berlin_core *cd,
 			return error;
 
 		for (poll = 0; poll < 6; poll++) {
-			error = regmap_raw_read(cd->regmap, cd->cmd_addr,
-						reply, sizeof(reply));
+			error = regmap_raw_read(cd->regmap, cd->cmd_addr, reply, sizeof(reply));
 			if (error)
 				return error;
 
@@ -561,10 +653,10 @@ static int goodix_berlin_send_command(struct goodix_berlin_core *cd,
 				usleep_range(4000, 4100);
 				return 0;
 			case 0:
-			case 2: /* Busy */
+			case 2:
 				usleep_range(1000, 1100);
 				continue;
-			case 3: /* Command buffer overflow */
+			case 3:
 				usleep_range(10000, 11000);
 				break;
 			}
@@ -573,18 +665,52 @@ static int goodix_berlin_send_command(struct goodix_berlin_core *cd,
 		}
 	}
 
-	dev_err(cd->dev, "report command %#x not acknowledged: %#x\n",
-		command, reply[1]);
+	dev_err(cd->dev, "report command %#x not acknowledged: %#x\n", command, reply[1]);
 	return -ETIMEDOUT;
+}
+
+static int goodix_berlin_send_command(struct goodix_berlin_core *cd,
+				     u8 command, u8 len, u8 arg, u8 arg2)
+{
+	u8 payload[2] = { arg, arg2 };
+	size_t plen = len > 4 ? min_t(size_t, len - 4, sizeof(payload)) : 0;
+
+	return goodix_berlin_send_cmd_buf(cd, command, len, payload, plen);
 }
 
 static int goodix_berlin_send_report_command(struct goodix_berlin_core *cd,
 					     u8 command, u8 arg)
 {
-	u8 len = (command == GOODIX_BERLIN_CMD_PALM ||
-		  command == GOODIX_BERLIN_CMD_REPORT_RATE) ? 6 : 5;
+	u8 len = (command == GOODIX_BERLIN_CMD_PALM) ? 6 : 5;
 
 	return goodix_berlin_send_command(cd, command, len, arg, 0);
+}
+
+static int goodix_berlin_send_charger(struct goodix_berlin_core *cd, bool enable)
+{
+	u8 arg = enable ? 1 : 0;
+
+	return goodix_berlin_send_cmd_buf(cd, GOODIX_BERLIN_CMD_CHARGER, 5, &arg, 1);
+}
+
+static int goodix_berlin_send_glove(struct goodix_berlin_core *cd, bool enable)
+{
+	u8 payload[5] = { enable ? 1 : 0, 0, 0, 0, 0 };
+
+	return goodix_berlin_send_cmd_buf(cd, GOODIX_BERLIN_CMD_GLOVE, 9, payload, sizeof(payload));
+}
+
+static u8 goodix_berlin_map_scan_rate(s32 value)
+{
+	if (value >= 0 && value <= 4)
+		return (u8)value;
+	switch (value) {
+	case 60:	return 3;
+	case 120:	return 2;
+	case 180:	return 1;
+	case 240:	return 4;
+	default:	return 0;
+	}
 }
 
 static int goodix_berlin_send_game(struct goodix_berlin_core *cd,
@@ -621,15 +747,272 @@ static int goodix_berlin_restore_reporting(struct goodix_berlin_core *cd)
 							 cd->report_rate);
 		if (error)
 			dev_warn(cd->dev, "failed to restore report rate: %d\n", error);
+		else
+			cd->pending_rate_apply = false;
 	}
 
 	if (cd->game_configured) {
 		error = goodix_berlin_send_game(cd, cd->game.enabled, cd->game_data);
 		if (error)
 			dev_warn(cd->dev, "failed to restore game settings: %d\n", error);
+		else
+			cd->pending_game_apply = false;
 	}
 
+	if (cd->glove_set) {
+		error = goodix_berlin_send_glove(cd, cd->glove_enabled);
+		if (error)
+			dev_warn(cd->dev, "failed to restore glove mode: %d\n", error);
+		else
+			cd->pending_glove_apply = false;
+	}
+
+	error = goodix_berlin_send_charger(cd, cd->charger_mode);
+	if (error)
+		dev_warn(cd->dev, "failed to restore charger mode: %d\n", error);
+	else
+		cd->pending_charger_apply = false;
+
 	return 0;
+}
+
+/*
+ * Trusted-UI (TUI) exclusive touch ownership.
+ *
+ * Vendor reference: goodix_core_rothko.ko (Android16 / Android15 forensics).
+ *   goodix_tpd_enter_tui @ 0x33ec0:
+ *     0x33f14 goodix_htc_enable(0)                - HTC scan/report gate off
+ *     0x33f18 goodix_htc_set_active_scan_rate(60)  - 60 Hz scan rate
+ *     0x33f40 goodix_ts_report_finger(..., 0)      - clear slots / release fingers
+ *     0x33f6c brl_irq_enbale(spi, 0)               - IRQ gate off
+ *     0x33f78 mt_spi_enable_master_clk(spi)        - secure SPI clock on
+ *     0x33f84 goodix_tui_flag = 1                  - publish ownership flag
+ *   goodix_tpd_exit_tui @ 0x34154:
+ *     0x341ac mt_spi_disable_master_clk(spi)       - secure SPI clock off
+ *     0x341d4 / 0x341fc brl_irq_enbale(spi, 0/1)   - IRQ gate re-sync
+ *     0x34200 goodix_htc_enable(1)                 - HTC/report gate on
+ *     0x34208 goodix_htc_set_active_scan_rate(135) - 135 Hz restored
+ *     0x3422c complete_all(core+0x820)             - wake waiters
+ *     0x34234 goodix_tui_flag = 0                  - ownership released
+ *
+ * The two indirect "blr x8" callbacks (struct offset +48, called with
+ * (spi, 0) on enter and (spi, 0) then (spi, 1) on exit) are INFERRED to be
+ * brl_irq_enbale(): the CFI type hash checked just before each call is
+ * 0x8b2f27b8 (bytes b8 27 2f 8b stored at brl_irq_enbale-4, address 0x54f0),
+ * and that function calls disable_irq_nosync() for arg 0 and enable_irq()
+ * for arg 1. The vendor's two exit calls are its refcounted wrapper being
+ * driven to 0 then back to 1; our net action is one enable_irq(). This is a
+ * high-confidence inference, NOT an objdump-resolved symbol name. Hardware
+ * check: during a TUI session confirm /sys/.../irq_info reports the touch
+ * IRQ masked, and that it is live again immediately after TUI exit.
+ *
+ * This GKI core has no vendor HTC helper: it drives HTC/report mode and the
+ * rate through goodix_berlin_send_report_command(). The Xiaomi rate command
+ * is a 0/1 selector (0 = normal ~60 Hz, 1 = high ~135 Hz), so the vendor's
+ * 60/135 Hz values map to 0/1 and the previously configured rate is saved
+ * and restored. The exact Hz mapping needs real-hardware confirmation.
+ */
+static DEFINE_MUTEX(goodix_berlin_tui_lock);
+static struct goodix_berlin_core *goodix_berlin_tui_core;
+
+static struct goodix_berlin_core *goodix_berlin_tui_get(void)
+{
+	struct goodix_berlin_core *cd;
+
+	mutex_lock(&goodix_berlin_tui_lock);
+	cd = goodix_berlin_tui_core;
+	mutex_unlock(&goodix_berlin_tui_lock);
+	return cd;
+}
+
+static void goodix_berlin_tui_put(void *data)
+{
+	struct goodix_berlin_core *cd = data;
+	bool was_provider;
+
+	mutex_lock(&goodix_berlin_tui_lock);
+	was_provider = goodix_berlin_tui_core == cd;
+	if (was_provider)
+		goodix_berlin_tui_core = NULL;
+	mutex_unlock(&goodix_berlin_tui_lock);
+
+	/* Broker contract: unregister before our private data goes away. Only
+	 * do so if we were the registered provider, so we do not clear another
+	 * provider that replaced us in the broker's single-slot table. */
+	if (was_provider)
+		mtk_tpd_register_tui_request(NULL, NULL);
+}
+
+static struct spi_device *goodix_berlin_tui_spi(struct goodix_berlin_core *cd)
+{
+	if (!IS_ENABLED(CONFIG_SPI_MT65XX) || !cd->dev ||
+	    cd->dev->bus != &spi_bus_type)
+		return NULL;
+	return to_spi_device(cd->dev);
+}
+
+/* Vendor goodix_ts_report_finger(cd, buf, 0): drop every reported finger. */
+static void goodix_berlin_tui_release_slots(struct goodix_berlin_core *cd)
+{
+	int i;
+
+	if (!cd->input_dev)
+		return;
+	for (i = 0; i < GOODIX_BERLIN_MAX_TOUCH; i++) {
+		input_mt_slot(cd->input_dev, i);
+		input_mt_report_slot_state(cd->input_dev, MT_TOOL_FINGER, false);
+	}
+	input_mt_sync_frame(cd->input_dev);
+	input_sync(cd->input_dev);
+	if (cd->touch_data_addr)
+		regmap_write(cd->regmap, cd->touch_data_addr, 0);
+	WRITE_ONCE(cd->palm, 0);
+}
+
+/*
+ * Common restore path for TUI exit and for rolling back a partially failed
+ * enter. Called with cd->cmd_lock held. Returns the first command error but
+ * always completes the recovery sequence (clock, IRQ, flag, waiters).
+ */
+static int goodix_berlin_tui_restore_hw(struct goodix_berlin_core *cd,
+					bool wake_waiters)
+{
+	struct spi_device *spi = goodix_berlin_tui_spi(cd);
+	int error = 0, ret;
+
+	/* Vendor 0x341ac: release the secure SPI master clock first. */
+	if (spi && cd->tui_clk_enabled) {
+		mt_spi_disable_master_clk(spi);
+		cd->tui_clk_enabled = false;
+	}
+
+	/*
+	 * Vendor 0x341d4/0x341fc: the refcounted IRQ wrapper is driven to 0
+	 * then back to 1; the net effect is making the line live again after
+	 * the enter-time gate. Re-enable unconditionally: the threaded handler
+	 * already drops events while system_suspended/powered_off, so this is
+	 * safe even if the TUI session straddles a system suspend.
+	 */
+	if (cd->tui_irq_disabled) {
+		enable_irq(cd->irq);
+		cd->tui_irq_disabled = false;
+	}
+
+	/* Vendor 0x34200/0x34208: HTC + reporting/rate restore. */
+	if (cd->cmd_addr) {
+		ret = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_HTC_SCAN, 0);
+		if (ret && !error)
+			error = ret;
+		ret = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_REPORT_MODE,
+					GOODIX_BERLIN_REPORT_DIRECT);
+		if (ret && !error)
+			error = ret;
+		/* Do not perturb the firmware default on a failed enter. */
+		if (cd->tui_active || cd->tui_saved_rate_set) {
+			ret = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_REPORT_RATE,
+					cd->tui_saved_rate_set ?
+					cd->tui_saved_rate : 0);
+			if (ret && !error)
+				error = ret;
+		}
+	}
+	cd->report_rate = cd->tui_saved_rate;
+	cd->report_rate_set = cd->tui_saved_rate_set;
+
+	/* Vendor 0x3422c complete_all(); 0x34234 goodix_tui_flag = 0. */
+	if (wake_waiters)
+		complete_all(&cd->tui_done);
+	WRITE_ONCE(cd->tui_active, false);
+	return error;
+}
+
+static int goodix_berlin_tui_enter(void)
+{
+	struct goodix_berlin_core *cd = goodix_berlin_tui_get();
+	struct spi_device *spi;
+	int error = -ENODEV;
+
+	if (!cd)
+		return -ENODEV;
+
+	mutex_lock(&cd->cmd_lock);
+	if (cd->tui_active || cd->system_suspended || cd->powered_off ||
+	    cd->panel_sleeping || !cd->cmd_addr) {
+		error = -EBUSY;
+		goto unlock;
+	}
+
+	/* A fresh wait generation; exit (or a failed enter) completes it. */
+	reinit_completion(&cd->tui_done);
+	cd->tui_saved_rate = cd->report_rate;
+	cd->tui_saved_rate_set = cd->report_rate_set;
+
+	/* Vendor 0x33f14: goodix_htc_enable(0). Nothing changed on failure. */
+	error = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_HTC_SCAN, 0);
+	if (error) {
+		complete_all(&cd->tui_done);
+		goto unlock;
+	}
+	error = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_REPORT_MODE,
+					GOODIX_BERLIN_REPORT_DIRECT);
+	if (error)
+		goto restore;
+
+	/* Vendor 0x33f18: active scan rate 60 -> 0x9D index 3. */
+	error = goodix_berlin_send_report_command(cd,
+					GOODIX_BERLIN_CMD_REPORT_RATE,
+					goodix_berlin_map_scan_rate(60));
+	if (error)
+		goto restore;
+
+	/* Vendor 0x33f40: clear touches, release fingers to Android. */
+	goodix_berlin_tui_release_slots(cd);
+
+	/* Vendor 0x33f6c: brl_irq_enbale(spi, 0) -> mask the touch IRQ. */
+	disable_irq_nosync(cd->irq);
+	cd->tui_irq_disabled = true;
+
+	/* Vendor 0x33f78: mt_spi_enable_master_clk(spi). */
+	spi = goodix_berlin_tui_spi(cd);
+	if (spi) {
+		mt_spi_enable_master_clk(spi);
+		cd->tui_clk_enabled = true;
+	}
+
+	/* Vendor 0x33f84: goodix_tui_flag = 1 (publish last). */
+	WRITE_ONCE(cd->tui_active, true);
+	error = 0;
+	goto unlock;
+
+restore:
+	/* Roll back every step above, including waiter wakeup. */
+	goodix_berlin_tui_restore_hw(cd, true);
+unlock:
+	mutex_unlock(&cd->cmd_lock);
+	return error;
+}
+
+static int goodix_berlin_tui_exit(void)
+{
+	struct goodix_berlin_core *cd = goodix_berlin_tui_get();
+	int error;
+
+	if (!cd)
+		return -ENODEV;
+
+	mutex_lock(&cd->cmd_lock);
+	if (!cd->tui_active) {
+		mutex_unlock(&cd->cmd_lock);
+		return 0;
+	}
+	error = goodix_berlin_tui_restore_hw(cd, true);
+	mutex_unlock(&cd->cmd_lock);
+	return error;
 }
 
 static bool goodix_berlin_report_state(struct goodix_berlin_core *cd, int n)
@@ -716,14 +1099,138 @@ static int goodix_berlin_read_palm(void *data, u8 *palm)
 	return 0;
 }
 
+static bool goodix_berlin_is_inactive(const struct goodix_berlin_core *cd)
+{
+	return cd->system_suspended || cd->powered_off || cd->gesture_armed ||
+	       cd->panel_sleeping || cd->tui_active;
+}
+
+static void goodix_berlin_apply_pending_modes(struct goodix_berlin_core *cd)
+{
+	int error;
+
+	if (goodix_berlin_is_inactive(cd) || !cd->cmd_addr)
+		return;
+
+	if (cd->pending_rate_apply && cd->report_rate_set) {
+		error = goodix_berlin_send_report_command(cd,
+							 GOODIX_BERLIN_CMD_REPORT_RATE,
+							 cd->report_rate);
+		if (error)
+			dev_warn(cd->dev, "failed to apply deferred report rate: %d\n", error);
+		else
+			cd->pending_rate_apply = false;
+	}
+	if (cd->pending_game_apply && cd->game_configured) {
+		error = goodix_berlin_send_game(cd, cd->game.enabled, cd->game_data);
+		if (error)
+			dev_warn(cd->dev, "failed to apply deferred game settings: %d\n", error);
+		else
+			cd->pending_game_apply = false;
+	}
+	if (cd->pending_palm_apply) {
+		error = goodix_berlin_send_report_command(cd, GOODIX_BERLIN_CMD_PALM,
+							 cd->palm_enabled);
+		if (error)
+			dev_warn(cd->dev, "failed to apply deferred palm mode: %d\n", error);
+		else
+			cd->pending_palm_apply = false;
+	}
+	if (cd->pending_glove_apply && cd->glove_set) {
+		error = goodix_berlin_send_glove(cd, cd->glove_enabled);
+		if (error)
+			dev_warn(cd->dev, "failed to apply deferred glove mode: %d\n", error);
+		else
+			cd->pending_glove_apply = false;
+	}
+	if (cd->pending_charger_apply) {
+		error = goodix_berlin_send_charger(cd, cd->charger_mode);
+		if (error)
+			dev_warn(cd->dev, "failed to apply deferred charger mode: %d\n", error);
+		else
+			cd->pending_charger_apply = false;
+	}
+}
+
+static int goodix_berlin_charger_online(bool *online)
+{
+	static const char * const names[] = { "usb", "primary_chg" };
+	union power_supply_propval prop;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct power_supply *psy = power_supply_get_by_name(names[i]);
+
+		if (!psy)
+			continue;
+		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &prop)) {
+			*online = prop.intval != 0;
+			power_supply_put(psy);
+			return 0;
+		}
+		power_supply_put(psy);
+	}
+	return -ENODEV;
+}
+
+static void goodix_berlin_charger_work(struct work_struct *work)
+{
+	struct goodix_berlin_core *cd = container_of(work, struct goodix_berlin_core, charger_work);
+	bool online;
+	int error;
+
+	if (goodix_berlin_charger_online(&online))
+		return;
+
+	mutex_lock(&cd->cmd_lock);
+	cd->charger_mode = online;
+	if (goodix_berlin_is_inactive(cd) || !cd->cmd_addr) {
+		cd->pending_charger_apply = true;
+	} else {
+		error = goodix_berlin_send_charger(cd, online);
+		if (error) {
+			dev_warn(cd->dev, "set charger mode %d failed: %d\n", online, error);
+			cd->pending_charger_apply = true;
+		} else {
+			cd->pending_charger_apply = false;
+		}
+	}
+	mutex_unlock(&cd->cmd_lock);
+}
+
+static int goodix_berlin_psy_notifier(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct goodix_berlin_core *cd = container_of(nb, struct goodix_berlin_core, psy_nb);
+
+	if (event != PSY_EVENT_PROP_CHANGED)
+		return NOTIFY_DONE;
+	schedule_work(&cd->charger_work);
+	return NOTIFY_DONE;
+}
+
+static void goodix_berlin_unreg_psy(void *data)
+{
+	struct goodix_berlin_core *cd = data;
+
+	if (cd->psy_nb_registered) {
+		power_supply_unreg_notifier(&cd->psy_nb);
+		cd->psy_nb_registered = false;
+	}
+	cancel_work_sync(&cd->charger_work);
+}
+
 static int goodix_berlin_write_palm(void *data, bool enable)
 {
 	struct goodix_berlin_core *cd = data;
 	int error;
 
 	mutex_lock(&cd->cmd_lock);
-	if (cd->system_suspended || cd->powered_off || cd->gesture_armed) {
-		error = -EBUSY;
+	if (goodix_berlin_is_inactive(cd)) {
+		cd->palm_enabled = enable;
+		if (!enable)
+			WRITE_ONCE(cd->palm, 0);
+		cd->pending_palm_apply = true;
+		error = 0;
 	} else {
 		error = goodix_berlin_send_report_command(cd, GOODIX_BERLIN_CMD_PALM,
 							 enable);
@@ -731,6 +1238,7 @@ static int goodix_berlin_write_palm(void *data, bool enable)
 			cd->palm_enabled = enable;
 			if (!enable)
 				WRITE_ONCE(cd->palm, 0);
+			cd->pending_palm_apply = false;
 		}
 	}
 	mutex_unlock(&cd->cmd_lock);
@@ -791,6 +1299,17 @@ static int goodix_berlin_set_game(struct goodix_berlin_core *cd, u16 mode, s32 v
 	data[0] = effective.up | (effective.tolerance << 3) |
 		  orientation[effective.orientation];
 	data[1] = effective.tap | (effective.aim << 3) | (effective.edge << 6);
+
+	if (goodix_berlin_is_inactive(cd)) {
+		cd->game = next;
+		cd->game_data[0] = data[0];
+		cd->game_data[1] = data[1];
+		cd->game_configured = true;
+		cd->pending_expert = 0;
+		cd->pending_game_apply = true;
+		return 0;
+	}
+
 	ret = goodix_berlin_send_game(cd, next.enabled, data);
 	if (ret)
 		return ret;
@@ -800,7 +1319,115 @@ static int goodix_berlin_set_game(struct goodix_berlin_core *cd, u16 mode, s32 v
 	cd->game_data[1] = data[1];
 	cd->game_configured = true;
 	cd->pending_expert = 0;
+	cd->pending_game_apply = false;
 	return 0;
+}
+
+static int goodix_berlin_set_report_rate_locked(struct goodix_berlin_core *cd, u8 rate)
+{
+	int error;
+
+	if (goodix_berlin_is_inactive(cd)) {
+		cd->report_rate = rate;
+		cd->report_rate_set = true;
+		cd->pending_rate_apply = true;
+		return 0;
+	}
+
+	error = goodix_berlin_send_report_command(cd, GOODIX_BERLIN_CMD_REPORT_RATE, rate);
+	if (!error) {
+		cd->report_rate = rate;
+		cd->report_rate_set = true;
+		cd->pending_rate_apply = false;
+	}
+	return error;
+}
+
+static int goodix_berlin_xiaomi_get_mode(struct goodix_berlin_core *cd,
+					 struct xiaomi_touch_request *request)
+{
+	const struct goodix_berlin_game *game;
+	int error = 0;
+
+	mutex_lock(&cd->cmd_lock);
+	game = cd->game_configured ? &cd->game : &goodix_rothko_game_default;
+	switch (request->mode) {
+	case XIAOMI_TOUCH_MODE_GAME_MODE:
+		request->values[0] = game->enabled;
+		break;
+	case XIAOMI_TOUCH_MODE_ACTIVE_MODE:
+		request->values[0] = cd->active_mode;
+		break;
+	case XIAOMI_TOUCH_MODE_UP_THRESHOLD:
+		request->values[0] = game->up;
+		break;
+	case XIAOMI_TOUCH_MODE_TOLERANCE:
+		request->values[0] = game->tolerance;
+		break;
+	case XIAOMI_TOUCH_MODE_AIM_SENSITIVITY:
+		request->values[0] = game->aim;
+		break;
+	case XIAOMI_TOUCH_MODE_TAP_STABILITY:
+		request->values[0] = game->tap;
+		break;
+	case XIAOMI_TOUCH_MODE_EXPERT_MODE:
+		request->values[0] = cd->pending_expert ?: 1;
+		break;
+	case XIAOMI_TOUCH_MODE_EDGE_FILTER:
+		request->values[0] = game->edge;
+		break;
+	case XIAOMI_TOUCH_MODE_PANEL_ORIENTATION:
+		request->values[0] = game->orientation;
+		break;
+	case GOODIX_XIAOMI_MODE_FOD_ENABLE:
+		request->values[0] = cd->fod_enabled;
+		break;
+	case GOODIX_XIAOMI_MODE_AOD_ENABLE:
+		request->values[0] = cd->aod_enabled;
+		break;
+	case GOODIX_XIAOMI_MODE_DOUBLETAP:
+		request->values[0] = cd->double_tap_enabled;
+		break;
+	case XIAOMI_TOUCH_MODE_GRIP_MODE:
+		request->values[0] = cd->edge_filter_set ? cd->edge_filter_values[0] : 0;
+		break;
+	case GOODIX_XIAOMI_MODE_FOD_ICON:
+		request->values[0] = cd->fod_icon_enabled;
+		break;
+	case GOODIX_XIAOMI_MODE_NONUI:
+		request->values[0] = cd->nonui_mode;
+		break;
+	case XIAOMI_TOUCH_MODE_DEBUG_LEVEL:
+		request->values[0] = cd->debug_level;
+		break;
+	case XIAOMI_TOUCH_MODE_POWER_STATUS:
+		request->values[0] = cd->power_status;
+		break;
+	case GOODIX_XIAOMI_MODE_REPORT_RATE:
+		request->values[0] = cd->report_rate_set ? cd->report_rate : 0;
+		break;
+	case XIAOMI_TOUCH_HTC_IDLE:
+		request->values[0] = cd->htc_idle;
+		break;
+	case XIAOMI_TOUCH_HTC_FOD_DOWNUP:
+		request->values[0] = cd->htc_fod_downup;
+		break;
+	case XIAOMI_TOUCH_HTC_ACTIVE_SCAN_RATE:
+		request->values[0] = cd->htc_active_scan_rate_set ?
+				     cd->htc_active_scan_rate :
+				     (cd->report_rate ? 135 : 60);
+		break;
+	case XIAOMI_TOUCH_HTC_GLOVE:
+		request->values[0] = cd->glove_enabled;
+		break;
+	default:
+		error = -EOPNOTSUPP;
+		break;
+	}
+	if (!error)
+		request->length = 1;
+	mutex_unlock(&cd->cmd_lock);
+	return error;
 }
 
 static int goodix_berlin_xiaomi_request(void *data,
@@ -809,52 +1436,54 @@ static int goodix_berlin_xiaomi_request(void *data,
 	struct goodix_berlin_core *cd = data;
 	s32 value = request->values[0];
 	u8 rate;
-	int error;
+	int error = 0;
 
-	if (request->command == GOODIX_XIAOMI_CMD_GET_MODE) {
+	if (request->command == XIAOMI_TOUCH_CMD_GET_CUR_VALUE ||
+	    request->command == XIAOMI_TOUCH_CMD_GET_THP_IC_CUR_VALUE)
+		return goodix_berlin_xiaomi_get_mode(cd, request);
+
+	if (request->command == XIAOMI_TOUCH_CMD_SET_LONG_VALUE) {
+		if (request->mode != XIAOMI_TOUCH_MODE_GRIP_MODE)
+			return -EOPNOTSUPP;
+		if (request->length == 0 ||
+		    request->length > ARRAY_SIZE(cd->edge_filter_values))
+			return -EINVAL;
 		mutex_lock(&cd->cmd_lock);
-		switch (request->mode) {
-		case GOODIX_XIAOMI_MODE_FOD_ENABLE:
-			request->values[0] = cd->fod_enabled;
-			error = 0;
-			break;
-		case GOODIX_XIAOMI_MODE_AOD_ENABLE:
-			request->values[0] = cd->aod_enabled;
-			error = 0;
-			break;
-		case GOODIX_XIAOMI_MODE_DOUBLETAP:
-			request->values[0] = cd->double_tap_enabled;
-			error = 0;
-			break;
-		case GOODIX_XIAOMI_MODE_FOD_ICON:
-			request->values[0] = cd->fod_icon_enabled;
-			error = 0;
-			break;
-		case GOODIX_XIAOMI_MODE_NONUI:
-			request->values[0] = cd->nonui_mode;
-			error = 0;
-			break;
-		default:
-			error = -EOPNOTSUPP;
-			break;
-		}
-		if (!error)
-			request->length = 1;
+		memcpy(cd->edge_filter_values, request->values,
+		       request->length * sizeof(request->values[0]));
+		cd->edge_filter_len = request->length;
+		cd->edge_filter_set = true;
 		mutex_unlock(&cd->cmd_lock);
-		return error;
+		return 0;
 	}
 
-	if (request->command != GOODIX_XIAOMI_CMD_SET_MODE)
+	if (request->command != XIAOMI_TOUCH_CMD_SET_CUR_VALUE &&
+	    request->command != XIAOMI_TOUCH_CMD_SET_THP_IC_CUR_VALUE)
 		return -EOPNOTSUPP;
-	if (request->mode != GOODIX_XIAOMI_MODE_REPORT_RATE && request->length != 1)
-		return -EINVAL;
-	if (value < 0)
+
+	if (request->mode == XIAOMI_TOUCH_MODE_GRIP_MODE) {
+		if (request->length == 0 ||
+		    request->length > ARRAY_SIZE(cd->edge_filter_values))
+			return -EINVAL;
+		mutex_lock(&cd->cmd_lock);
+		memcpy(cd->edge_filter_values, request->values,
+		       request->length * sizeof(request->values[0]));
+		cd->edge_filter_len = request->length;
+		cd->edge_filter_set = true;
+		mutex_unlock(&cd->cmd_lock);
+		return 0;
+	}
+
+	if (request->mode != GOODIX_XIAOMI_MODE_REPORT_RATE && request->length < 1)
 		return -EINVAL;
 
-	rate = !!value;
 	mutex_lock(&cd->cmd_lock);
-	if (request->mode == GOODIX_XIAOMI_MODE_FOD_ENABLE) {
-		if (value > 3) {
+	switch (request->mode) {
+	case XIAOMI_TOUCH_MODE_ACTIVE_MODE:
+		cd->active_mode = value != 0;
+		break;
+	case GOODIX_XIAOMI_MODE_FOD_ENABLE:
+		if (value < 0 || value > 3) {
 			error = -EINVAL;
 		} else {
 			/* Stock accepts mode 3 for real FOD packets after resume. */
@@ -863,30 +1492,97 @@ static int goodix_berlin_xiaomi_request(void *data,
 				goodix_berlin_set_fod_pressed(cd, false);
 			error = goodix_berlin_update_gesture(cd);
 		}
-	} else if (request->mode == GOODIX_XIAOMI_MODE_AOD_ENABLE) {
-		cd->aod_enabled = value != 0;
-		error = goodix_berlin_update_gesture(cd);
-	} else if (request->mode == GOODIX_XIAOMI_MODE_DOUBLETAP) {
-		cd->double_tap_enabled = value != 0;
-		error = goodix_berlin_update_gesture(cd);
-	} else if (request->mode == GOODIX_XIAOMI_MODE_FOD_ICON) {
-		cd->fod_icon_enabled = value != 0;
-		error = goodix_berlin_update_gesture(cd);
-	} else if (request->mode == GOODIX_XIAOMI_MODE_NONUI) {
-		cd->nonui_mode = value;
-		error = goodix_berlin_update_gesture(cd);
-	} else if (cd->system_suspended || cd->powered_off || cd->gesture_armed) {
-		error = -EBUSY;
-	} else if (request->mode != GOODIX_XIAOMI_MODE_REPORT_RATE) {
-		error = goodix_berlin_set_game(cd, request->mode, value);
-	} else {
-		error = goodix_berlin_send_report_command(cd,
-							 GOODIX_BERLIN_CMD_REPORT_RATE,
-							 rate);
-		if (!error) {
-			cd->report_rate = rate;
-			cd->report_rate_set = true;
+		break;
+	case GOODIX_XIAOMI_MODE_AOD_ENABLE:
+		if (value < 0) {
+			error = -EINVAL;
+		} else {
+			cd->aod_enabled = value != 0;
+			error = goodix_berlin_update_gesture(cd);
 		}
+		break;
+	case GOODIX_XIAOMI_MODE_DOUBLETAP:
+		if (value < 0) {
+			error = -EINVAL;
+		} else {
+			cd->double_tap_enabled = value != 0;
+			error = goodix_berlin_update_gesture(cd);
+		}
+		break;
+	case GOODIX_XIAOMI_MODE_FOD_ICON:
+		if (value < 0) {
+			error = -EINVAL;
+		} else {
+			cd->fod_icon_enabled = value != 0;
+			error = goodix_berlin_update_gesture(cd);
+		}
+		break;
+	case GOODIX_XIAOMI_MODE_NONUI:
+		if (value < 0) {
+			error = -EINVAL;
+		} else {
+			cd->nonui_mode = value;
+			error = goodix_berlin_update_gesture(cd);
+		}
+		break;
+	case XIAOMI_TOUCH_MODE_DEBUG_LEVEL:
+		cd->debug_level = value;
+		break;
+	case XIAOMI_TOUCH_MODE_POWER_STATUS:
+		cd->power_status = value;
+		break;
+	case GOODIX_XIAOMI_MODE_REPORT_RATE:
+		if (value < 0) {
+			error = -EINVAL;
+		} else {
+			rate = goodix_berlin_map_scan_rate(value);
+			error = goodix_berlin_set_report_rate_locked(cd, rate);
+		}
+		break;
+	case XIAOMI_TOUCH_HTC_IDLE:
+		cd->htc_idle = value;
+		break;
+	case XIAOMI_TOUCH_HTC_FOD_DOWNUP:
+		cd->htc_fod_downup = value;
+		if (cd->input_dev) {
+			if (value) {
+				cd->fod_pressed = true;
+				input_report_key(cd->input_dev, GOODIX_XIAOMI_FOD_KEY, 1);
+				input_sync(cd->input_dev);
+			} else {
+				cd->fod_pressed = false;
+				input_report_key(cd->input_dev, GOODIX_XIAOMI_FOD_KEY, 0);
+				input_report_abs(cd->input_dev, ABS_MT_WIDTH_MAJOR, 0);
+				input_report_abs(cd->input_dev, ABS_MT_WIDTH_MINOR, 0);
+				input_sync(cd->input_dev);
+			}
+			if (IS_REACHABLE(CONFIG_XIAOMI_TOUCH_COMMON_ROTHKO))
+				xiaomi_touch_report_fod(cd->dev, !!value);
+		}
+		break;
+	case XIAOMI_TOUCH_HTC_ACTIVE_SCAN_RATE:
+		if (value < 0) {
+			error = -EINVAL;
+		} else {
+			cd->htc_active_scan_rate = value;
+			cd->htc_active_scan_rate_set = true;
+			rate = goodix_berlin_map_scan_rate(value);
+			error = goodix_berlin_set_report_rate_locked(cd, rate);
+		}
+		break;
+	case XIAOMI_TOUCH_HTC_GLOVE:
+		cd->glove_enabled = value != 0;
+		cd->glove_set = true;
+		if (goodix_berlin_is_inactive(cd) || !cd->cmd_addr) {
+			cd->pending_glove_apply = true;
+		} else {
+			error = goodix_berlin_send_glove(cd, cd->glove_enabled);
+			cd->pending_glove_apply = !!error;
+		}
+		break;
+	default:
+		error = goodix_berlin_set_game(cd, request->mode, value);
+		break;
 	}
 	mutex_unlock(&cd->cmd_lock);
 	return error;
@@ -915,11 +1611,15 @@ static void goodix_berlin_restore_palm(struct goodix_berlin_core *cd)
 {
 	int error;
 
-	if (!cd->palm_enabled)
+	if (!cd->palm_enabled) {
+		cd->pending_palm_apply = false;
 		return;
+	}
 	error = goodix_berlin_send_report_command(cd, GOODIX_BERLIN_CMD_PALM, 1);
 	if (error)
 		dev_warn(cd->dev, "failed to restore palm reporting: %d\n", error);
+	else
+		cd->pending_palm_apply = false;
 }
 
 static bool goodix_berlin_touch_handler(struct goodix_berlin_core *cd)
@@ -1030,8 +1730,19 @@ static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd)
 	u8 mask = goodix_berlin_wants_gesture_mask(cd);
 	int error;
 
-	if (cd->system_suspended || cd->powered_off)
+	if (cd->system_suspended || cd->powered_off || cd->tui_active)
 		return 0;
+	if (cd->panel_sleeping && (mask || !cd->panel_blank)) {
+		error = goodix_berlin_select_active_pinctrl(cd);
+		if (!error)
+			error = goodix_berlin_request_handle_reset(cd);
+		if (error) {
+			goodix_berlin_select_suspend_pinctrl(cd);
+			return error;
+		}
+		cd->panel_sleeping = false;
+		enable_irq(cd->irq);
+	}
 	if (!!mask == cd->gesture_armed && mask == cd->gesture_mask_armed)
 		return 0;
 
@@ -1079,11 +1790,43 @@ static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd)
 static int goodix_berlin_panel_blank(void *data, bool blank)
 {
 	struct goodix_berlin_core *cd = data;
-	int error;
+	int error = 0;
 
 	mutex_lock(&cd->cmd_lock);
 	cd->panel_blank = blank;
-	error = goodix_berlin_update_gesture(cd);
+	if (blank) {
+		u8 mask = goodix_berlin_wants_gesture_mask(cd);
+
+		if (mask) {
+			error = goodix_berlin_update_gesture(cd);
+		} else if (!cd->panel_sleeping && !cd->tui_active &&
+			   !cd->system_suspended && !cd->powered_off) {
+			if (cd->gesture_armed) {
+				error = goodix_berlin_update_gesture(cd);
+				if (error || cd->gesture_armed)
+					goto out_unlock;
+			}
+			if (cd->cmd_addr) {
+				error = goodix_berlin_send_cmd_buf(cd, GOODIX_BERLIN_CMD_SLEEP, 4, NULL, 0);
+				if (error)
+					dev_warn(cd->dev, "failed to enter sleep 0x84: %d\n", error);
+			}
+			disable_irq_nosync(cd->irq);
+			cd->panel_sleeping = true;
+			input_mt_sync_frame(cd->input_dev);
+			if (cd->fod_pressed)
+				goodix_berlin_set_fod_pressed(cd, false);
+			else
+				input_sync(cd->input_dev);
+			WRITE_ONCE(cd->palm, 0);
+			goodix_berlin_select_suspend_pinctrl(cd);
+		}
+	} else {
+		error = goodix_berlin_update_gesture(cd);
+		if (!error)
+			goodix_berlin_apply_pending_modes(cd);
+	}
+out_unlock:
 	mutex_unlock(&cd->cmd_lock);
 	return error;
 }
@@ -1188,7 +1931,7 @@ static irqreturn_t goodix_berlin_irq(int irq, void *data)
 	int error;
 
 	mutex_lock(&cd->cmd_lock);
-	if (cd->powered_off)
+	if (cd->powered_off || cd->panel_sleeping || READ_ONCE(cd->tui_active))
 		goto out;
 	if (cd->system_suspended) {
 		/* System PM can deliver a wake IRQ before SPI is available. */
@@ -1362,9 +2105,10 @@ static int goodix_berlin_suspend(struct device *dev)
 
 	mutex_lock(&cd->cmd_lock);
 	cd->system_suspended = true;
-	if (!cd->gesture_armed && !cd->powered_off) {
+	if (!cd->tui_active && !cd->gesture_armed && !cd->powered_off) {
 		/* The threaded handler takes cmd_lock and checks powered_off. */
-		disable_irq_nosync(cd->irq);
+		if (!cd->panel_sleeping)
+			disable_irq_nosync(cd->irq);
 		WRITE_ONCE(cd->palm, 0);
 		goodix_berlin_set_fod_pressed(cd, false);
 		goodix_berlin_power_off(cd);
@@ -1382,6 +2126,10 @@ static int goodix_berlin_resume(struct device *dev)
 
 	mutex_lock(&cd->cmd_lock);
 	cd->system_suspended = false;
+	/* While TUI owns the device its enter/exit manage SPI, IRQ and
+	 * reporting; do not race them with a power cycle here. */
+	if (cd->tui_active)
+		goto out_unlock;
 	if (cd->powered_off) {
 		error = goodix_berlin_power_on(cd);
 		if (error)
@@ -1394,7 +2142,17 @@ static int goodix_berlin_resume(struct device *dev)
 		}
 		goodix_berlin_restore_palm(cd);
 		cd->powered_off = false;
-		enable_irq(cd->irq);
+		if (cd->panel_sleeping && cd->panel_blank &&
+		    !goodix_berlin_wants_gesture_mask(cd)) {
+			if (cd->cmd_addr)
+				error = goodix_berlin_send_cmd_buf(cd, GOODIX_BERLIN_CMD_SLEEP, 4, NULL, 0);
+			goodix_berlin_select_suspend_pinctrl(cd);
+			if (error)
+				goto out_unlock;
+		} else {
+			cd->panel_sleeping = false;
+			enable_irq(cd->irq);
+		}
 	}
 	if (cd->gesture_irq_pending) {
 		cd->gesture_irq_pending = false;
@@ -1402,6 +2160,8 @@ static int goodix_berlin_resume(struct device *dev)
 			goodix_berlin_gesture_irq(cd);
 	}
 	error = goodix_berlin_update_gesture(cd);
+	if (!error && !cd->panel_blank)
+		goodix_berlin_apply_pending_modes(cd);
 out_unlock:
 	mutex_unlock(&cd->cmd_lock);
 	return error;
@@ -1507,20 +2267,38 @@ int goodix_berlin_probe(struct device *dev, int irq, const struct input_id *id,
 	cd->ic_data = ic_data;
 	cd->resolution_factor = 1;
 	mutex_init(&cd->cmd_lock);
+	init_completion(&cd->tui_done);
 
 	if (device_is_compatible(dev, "xiaomi,touch-spi")) {
-		struct pinctrl *pinctrl;
-		struct pinctrl_state *spi_state;
-
-		pinctrl = devm_pinctrl_get_select(dev, "pmx_ts_active");
-		if (IS_ERR(pinctrl))
-			return PTR_ERR(pinctrl);
-		spi_state = pinctrl_lookup_state(pinctrl, "pmx_gt_spi_mode");
-		if (IS_ERR(spi_state))
-			return PTR_ERR(spi_state);
-		error = pinctrl_select_state(pinctrl, spi_state);
+		cd->pinctrl = devm_pinctrl_get(dev);
+		if (IS_ERR(cd->pinctrl))
+			return PTR_ERR(cd->pinctrl);
+		cd->pin_active = pinctrl_lookup_state(cd->pinctrl, "pmx_ts_active");
+		if (IS_ERR(cd->pin_active))
+			return PTR_ERR(cd->pin_active);
+		cd->pin_spi_mode = pinctrl_lookup_state(cd->pinctrl, "pmx_gt_spi_mode");
+		if (IS_ERR(cd->pin_spi_mode))
+			return PTR_ERR(cd->pin_spi_mode);
+		cd->pin_suspend = pinctrl_lookup_state(cd->pinctrl, "pmx_ts_suspend");
+		if (IS_ERR(cd->pin_suspend))
+			cd->pin_suspend = NULL;
+		cd->pin_cs_spi_mode = pinctrl_lookup_state(cd->pinctrl, "pmx_gt_cs_spi_mode");
+		if (IS_ERR(cd->pin_cs_spi_mode))
+			cd->pin_cs_spi_mode = NULL;
+		cd->pin_cs_gpio_mode = pinctrl_lookup_state(cd->pinctrl, "pmx_gt_cs_gpio_mode");
+		if (IS_ERR(cd->pin_cs_gpio_mode))
+			cd->pin_cs_gpio_mode = NULL;
+		error = pinctrl_select_state(cd->pinctrl, cd->pin_active);
 		if (error)
 			return error;
+		error = pinctrl_select_state(cd->pinctrl, cd->pin_spi_mode);
+		if (error)
+			return error;
+		if (cd->pin_cs_spi_mode) {
+			error = pinctrl_select_state(cd->pinctrl, cd->pin_cs_spi_mode);
+			if (error)
+				return error;
+		}
 		error = device_property_read_u32(dev, "goodix,super-resolution-factor",
 						 &cd->resolution_factor);
 		if (error)
@@ -1605,6 +2383,39 @@ int goodix_berlin_probe(struct device *dev, int irq, const struct input_id *id,
 		if (error)
 			dev_warn(dev, "failed to register Xiaomi touch features: %d\n",
 				 error);
+		INIT_WORK(&cd->charger_work, goodix_berlin_charger_work);
+		cd->psy_nb.notifier_call = goodix_berlin_psy_notifier;
+		error = power_supply_reg_notifier(&cd->psy_nb);
+		if (error) {
+			dev_warn(dev, "charger notifier registration failed: %d\n", error);
+		} else {
+			cd->psy_nb_registered = true;
+			error = devm_add_action_or_reset(dev, goodix_berlin_unreg_psy, cd);
+			if (error)
+				return error;
+			schedule_work(&cd->charger_work);
+		}
+	}
+
+	/* TUI ownership is only meaningful on the Xiaomi SPI touch node. */
+	if (IS_ENABLED(CONFIG_SPI_MT65XX) &&
+	    device_is_compatible(dev, "xiaomi,touch-spi")) {
+		mutex_lock(&goodix_berlin_tui_lock);
+		goodix_berlin_tui_core = cd;
+		mutex_unlock(&goodix_berlin_tui_lock);
+		error = mtk_tpd_register_tui_request(goodix_berlin_tui_enter,
+						     goodix_berlin_tui_exit);
+		if (error) {
+			mutex_lock(&goodix_berlin_tui_lock);
+			if (goodix_berlin_tui_core == cd)
+				goodix_berlin_tui_core = NULL;
+			mutex_unlock(&goodix_berlin_tui_lock);
+			dev_warn(dev, "failed to register TUI request: %d\n", error);
+		} else {
+			error = devm_add_action_or_reset(dev, goodix_berlin_tui_put, cd);
+			if (error)
+				return error;
+		}
 	}
 
 	dev_dbg(dev, "Goodix Berlin %s Touchscreen Controller",

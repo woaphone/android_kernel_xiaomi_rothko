@@ -21,6 +21,7 @@
 #include "mtk_drm_drv.h"
 #include "mtk_disp_ccorr.h"
 #include "mtk_disp_color.h"
+#include "rothko_fod.h"
 #include "mtk_log.h"
 #include "mtk_dump.h"
 #include "mtk_drm_helper.h"
@@ -450,6 +451,7 @@ void disp_pq_notify_backlight_changed(struct mtk_ddp_comp *comp, int bl_1024)
 	primary_data->old_pq_backlight = primary_data->pq_backlight;
 	primary_data->pq_backlight = bl_1024;
 	spin_unlock_irqrestore(&primary_data->pq_bl_change_lock, flags);
+	rothko_fod_pq_backlight(&mtk_crtc->base, bl_1024);
 
 	if (atomic_read(&primary_data->ccorr_is_init_valid) != 1)
 		return;

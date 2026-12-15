@@ -170,6 +170,7 @@ struct mtk_cam_ctx {
 	atomic_t streaming;
 	unsigned int used_pipe;
 	int used_engine;
+	bool engines_stopped;
 
 	bool not_first_job;
 	bool configured;
@@ -220,6 +221,7 @@ struct mtk_cam_v4l2_pipelines {
 
 int ctx_stream_on_seninf_sensor(struct mtk_cam_job *job,
 			int seninf_pad, int raw_tg_idx);
+int ctx_stop_seninf(struct mtk_cam_ctx *ctx);
 int ctx_stream_off_seninf_sensor(struct mtk_cam_ctx *ctx);
 
 struct mtk_cam_engines {

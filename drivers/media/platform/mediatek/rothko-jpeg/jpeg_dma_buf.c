@@ -22,6 +22,7 @@ int jpg_dmabuf_get_iova(struct dma_buf *dbuf, u64 *iova,
 	if (IS_ERR(*sgt)) {
 		JPEG_LOG(0, "map failed, detach and return");
 		dma_buf_detach(dbuf, *attach);
+		*attach = NULL;
 		*sgt = NULL;
 		return -1;
 	}

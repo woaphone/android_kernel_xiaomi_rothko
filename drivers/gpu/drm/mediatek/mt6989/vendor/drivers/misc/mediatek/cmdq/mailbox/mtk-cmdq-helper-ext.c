@@ -3444,10 +3444,14 @@ s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 		struct cmdq_cb_data data = {.data = item_q, .err = 0};
 
 		cmdq_pkt_flush_q_cb(data);
+	} else {
+		kfree(item_q);
 	}
 #else
 	INIT_WORK(&item_q->work, cmdq_pkt_flush_q_cb_work);
 	err = cmdq_pkt_flush_async(pkt, cmdq_pkt_flush_q_cb, item_q);
+	if (err < 0)
+		kfree(item_q);
 #endif
 
 	diff = sched_clock() - start;

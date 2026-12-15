@@ -30,11 +30,11 @@
 #include <soc/oplus/system/oplus_project.h>
 #endif /* OPLUS_FEATURE_WIFI_POWER */
 
-//#ifdef OPLUS_BUG_COMPATIBILITY
+#ifdef OPLUS_BUG_COMPATIBILITY
 //PSW.CN.WiFi.BASIC.HARDWARE.2014076, 2021/08/18
 //Add new region cfg implementation
 #include "oplus_rlm_domain.h"
-//#endif /* OPLUS_BUG_COMPATIBILITY */
+#endif /* OPLUS_BUG_COMPATIBILITY */
 
 /*******************************************************************************
  *                              C O N S T A N T S
@@ -1383,7 +1383,7 @@ struct SUBBAND_CHANNEL g_rRlmSubBand[] = {
 };
 #endif
 
-//#ifdef OPLUS_BUG_COMPATIBILITY
+#ifdef OPLUS_BUG_COMPATIBILITY
 //PSW.CN.WiFi.BASIC.HARDWARE.2014076, 2021/08/18
 //Add new region cfg implementation
 struct DOMAIN_INFO_ENTRY *oplusGetActiveDomainInfo(struct ADAPTER *prAdapter)
@@ -1520,7 +1520,7 @@ int oplusSendPassiveDomainInfo(struct ADAPTER *prAdapter)
     cnmMemFree(prAdapter, prCmd);
     return 1;
 }
-//#endif
+#endif /* OPLUS_BUG_COMPATIBILITY */
 
 /* group for countries that marked channel 36~64 as indoor channel */
 static const uint16_t g_u2IndoorType0[] = {
@@ -1912,16 +1912,14 @@ struct DOMAIN_INFO_ENTRY *rlmDomainGetDomainInfo(struct ADAPTER *prAdapter)
 		return prAdapter->prDomainInfo;
 
 		
-    //#ifdef OPLUS_BUG_COMPATIBILITY
+#ifdef OPLUS_BUG_COMPATIBILITY
     //PSW.CN.WiFi.BASIC.HARDWARE.2014076, 2021/08/18
     //Add new region cfg implementation
-    //#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0))
     prDomainInfo = oplusGetActiveDomainInfo(prAdapter);
     if(prDomainInfo) {
         return prDomainInfo;
     }
-    //#endif
-    //#endif
+#endif /* OPLUS_BUG_COMPATIBILITY */
 		
 	DBGLOG(RLM, TRACE, "eRegChannelListMap=%d, u2CountryCode=0x%04x\n",
 			   prRegInfo->eRegChannelListMap,
@@ -2571,16 +2569,14 @@ void rlmDomainSendPassiveScanInfoCmd(struct ADAPTER *prAdapter)
 	DBGLOG(RLM, TRACE, "u2CountryCode=0x%04x\n",
 	       prAdapter->rWifiVar.u2CountryCode);
 
-    //#ifdef OPLUS_BUG_COMPATIBILITY
+#ifdef OPLUS_BUG_COMPATIBILITY
     //PSW.CN.WiFi.BASIC.HARDWARE.2014076, 2021/08/18
     //Add new region cfg implementation
-    //#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0))
     if(oplusSendPassiveDomainInfo(prAdapter)){
         cnmMemFree(prAdapter, prCmd);
         return;
     }
-    //#endif
-    //#endif /* OPLUS_BUG_COMPATIBILITY */
+#endif /* OPLUS_BUG_COMPATIBILITY */
 
 	u2TargetCountryCode = prAdapter->rWifiVar.u2CountryCode;
 
@@ -4781,7 +4777,7 @@ rlmDomainBuildCmdByDefaultTable(struct ADAPTER *prAdapter,
 		prAdapter->rWifiVar.ucCountryPwrLimitCtrl &
 		BIT(COUNTRY_POWER_DISABLE_DEFAULT);
 
-	DBGLOG(RLM, WARN,
+	DBGLOG(RLM, INFO,
 		"ucCountryPwrLimitCtrl setting[%x]",
 		prAdapter->rWifiVar.ucCountryPwrLimitCtrl);
 
@@ -5853,7 +5849,7 @@ void rlmDomainBuildCmdByConfigTable(struct ADAPTER *prAdapter,
 		prAdapter->rWifiVar.ucCountryPwrLimitCtrl &
 		BIT(COUNTRY_POWER_DISABLE_CONFIG);
 
-	DBGLOG(RLM, WARN,
+	DBGLOG(RLM, INFO,
 		"ucCountryPwrLimitCtrl setting[%x]",
 		prAdapter->rWifiVar.ucCountryPwrLimitCtrl);
 
@@ -8940,10 +8936,11 @@ struct TX_PWR_CTRL_ELEMENT *txPwrCtrlStringToStruct(char *pcContent,
 	char *pcContCur = NULL, *pcContCur2 = NULL, *pcContEnd = NULL;
 	char *pcContTmp = NULL, *pcContNext = NULL, *pcContOld = NULL;
 	char *pcContTag = NULL;
-	uint32_t u4MemSize = sizeof(struct TX_PWR_CTRL_ELEMENT);
+	size_t u4MemSize;
 	uint32_t copySize = 0;
-	uint8_t i, j, op, ucSettingCount = 0;
-	uint8_t value, value2, count = 0;
+	uint32_t ucSettingCount = 0, count = 0;
+	uint8_t i, j, op;
+	uint8_t value, value2;
 	uint8_t ucAppliedWay, ucOperation = 0;
 	uint32_t u4RollBackStep = 0;
 	char carySeperator[2] = { 0, 0 };
@@ -9173,22 +9170,25 @@ struct TX_PWR_CTRL_ELEMENT *txPwrCtrlStringToStruct(char *pcContent,
 
 skipLabel:
 	/* decide how many channel setting */
+	if (!pcContCur || *pcContCur != '[') {
+		DBGLOG(RLM, ERROR, "missing power ctrl channel setting\n");
+		return NULL;
+	}
 	pcContOld = pcContCur;
-	while (pcContCur <= pcContEnd) {
+	while (pcContCur < pcContEnd) {
 		if ((*pcContCur) == '[')
 			ucSettingCount++;
 		pcContCur++;
 	}
 
-	if (ucSettingCount == 0) {
-		DBGLOG(RLM, ERROR,
-		       "power ctrl channel setting is empty\n");
+	if (ucSettingCount > U8_MAX) {
+		DBGLOG(RLM, ERROR, "too many power ctrl settings: %u\n",
+		       ucSettingCount);
 		return NULL;
 	}
 
 	/* allocate memory for control element */
-	u4MemSize += (ucSettingCount == 1) ? 0 : (ucSettingCount - 1) *
-			sizeof(struct TX_PWR_CTRL_CHANNEL_SETTING);
+	u4MemSize = struct_size(prCurElement, rChlSettingList, ucSettingCount);
 	prCurElement = (struct TX_PWR_CTRL_ELEMENT *)kalMemAlloc(
 					u4MemSize, VIR_MEM_TYPE);
 	if (!prCurElement) {
@@ -9753,6 +9753,10 @@ skipLabel:
 
 skipLabel2:
 		if (i + 1  < ucSettingCount) {
+			if (pcContNext[1] != '[') {
+				DBGLOG(RLM, ERROR, "missing next power ctrl setting\n");
+				goto clearLabel;
+			}
 			/* Skip ']' and '[' */
 			pcContCur = pcContNext + 2;
 		} else {
@@ -9890,10 +9894,6 @@ void _txPwrCtrlDeleteElement(struct ADAPTER *prAdapter,
 {
 	struct LINK_ENTRY *prCur, *prNext;
 	struct TX_PWR_CTRL_ELEMENT *prCurElement = NULL;
-	uint32_t u4MemSize = sizeof(struct TX_PWR_CTRL_ELEMENT);
-	uint32_t u4MemSize2;
-	uint32_t u4SettingSize = sizeof(struct TX_PWR_CTRL_CHANNEL_SETTING);
-	uint8_t ucSettingCount;
 	u_int8_t fgFind;
 
 	LINK_FOR_EACH_SAFE(prCur, prNext, prTxPwrCtrlList) {
@@ -9908,16 +9908,9 @@ void _txPwrCtrlDeleteElement(struct ADAPTER *prAdapter,
 				fgFind = TRUE;
 			if (fgFind) {
 				linkDel(prCur);
-				if (prCurElement != NULL) {
-					ucSettingCount =
-						prCurElement->settingCount;
-						u4MemSize2 = u4MemSize +
-						((ucSettingCount == 1) ? 0 :
-						(ucSettingCount - 1) *
-						u4SettingSize);
-					kalMemFree(prCurElement, VIR_MEM_TYPE,
-						u4MemSize2);
-				}
+				kalMemFree(prCurElement, VIR_MEM_TYPE,
+					struct_size(prCurElement, rChlSettingList,
+						    prCurElement->settingCount));
 			}
 		}
 	}
@@ -10129,10 +10122,6 @@ void txPwrCtrlUninit(struct ADAPTER *prAdapter)
 		&prAdapter->rTxPwr_DefaultList,
 		&prAdapter->rTxPwr_DynamicList
 	};
-	uint32_t u4MemSize = sizeof(struct TX_PWR_CTRL_ELEMENT);
-	uint32_t u4MemSize2;
-	uint32_t u4SettingSize = sizeof(struct TX_PWR_CTRL_CHANNEL_SETTING);
-	uint8_t ucSettingCount;
 	int32_t i;
 
 	for (i = 0; i < ARRAY_SIZE(aryprlist); i++) {
@@ -10141,12 +10130,9 @@ void txPwrCtrlUninit(struct ADAPTER *prAdapter)
 					struct TX_PWR_CTRL_ELEMENT, node);
 			linkDel(prCur);
 			if (prCurElement) {
-				ucSettingCount = prCurElement->settingCount;
-					u4MemSize2 = u4MemSize +
-					((ucSettingCount <= 1) ? 0 :
-					(ucSettingCount - 1) * u4SettingSize);
-				kalMemFree(prCurElement,
-					VIR_MEM_TYPE, u4MemSize2);
+				kalMemFree(prCurElement, VIR_MEM_TYPE,
+					struct_size(prCurElement, rChlSettingList,
+						    prCurElement->settingCount));
 			}
 		}
 	}

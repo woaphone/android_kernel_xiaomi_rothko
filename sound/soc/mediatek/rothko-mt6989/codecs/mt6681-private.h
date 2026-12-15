@@ -7,9 +7,6 @@
 #define MT6681_NLE_GAIN_STAGE 8
 #include <linux/i2c.h>
 
-#ifndef OPLUS_ARCH_EXTENDS
-#define OPLUS_ARCH_EXTENDS
-#endif
 
 enum {
 	MT6681_MTKAIF_PROTOCOL_1 = 0,

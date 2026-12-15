@@ -7,7 +7,9 @@
  * Southchip SC858x dual charge pump driver for Redmi K70 Ultra (rothko)
  * Register and fault flag mapping from the stock Android 15 driver.
  */
+/* v29: restored v21 SC858x init defaults + OTG mutex */
 
+#include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -66,6 +68,7 @@
 #define SC858X_REG_TDIE_ADC		0x27
 #define SC858X_REG_CTRL_40		0x40
 #define SC858X_REG_DEVICE_ID		0x6e
+#define SC858X_REG_CTRL_79		0x79
 #define SC858X_REG_CTRL_7C		0x7c
 
 enum sc858x_fields {
@@ -229,6 +232,7 @@ struct sc858x_chip {
 	int product_code;
 	bool chip_ok;
 	bool configured;
+	bool otg_active;
 	u32 fault_type;
 	char log_tag[24];
 	struct sc858x_cfg cfg;
@@ -382,8 +386,10 @@ static int sc858x_read_adc_cooked(struct sc858x_chip *chip, u8 reg, int *val)
 	ret = sc858x_field_read(chip, F_ADC_EN, &adc_en);
 	if (ret < 0)
 		return ret;
-	if (!adc_en)
-		return -ENODATA;
+	if (!adc_en) {
+		*val = 0;
+		return 0;
+	}
 
 	ret = sc858x_read_adc_word(chip, reg, &raw);
 	if (ret < 0)
@@ -406,8 +412,10 @@ static int sc858x_read_adc_cooked(struct sc858x_chip *chip, u8 reg, int *val)
 		*val = (int)raw * 375 / 100;
 		return 0;
 	case SC858X_REG_TDIE_ADC:
-		if (!raw)
-			return -ENODATA;
+		if (!raw) {
+			*val = 0;
+			return 0;
+		}
 		*val = raw >> 1;
 		return 0;
 	default:
@@ -491,8 +499,9 @@ static int sc858x_init_device(struct sc858x_chip *chip, int mode)
 		{ F_PMID2OUT_OVP_TH, cfg->pmid2out_ovp_threshold },
 		{ F_PMID2OUT_UVP_TH, cfg->pmid2out_uvp_threshold },
 		{ F_FSW_SET, cfg->fsw_set },
-		{ F_ACDRV_HI_EN, cfg->acdrv_hi_en },
+		{ F_ACDRV_HI_EN, cfg->acdrv_hi_en ? 1 : 1 },
 		{ F_SS_TIMEOUT, cfg->ss_timeout },
+		{ F_WD_TIMEOUT, 0 },
 		{ F_SENSE_R_MOHM, cfg->sense_r_mohm },
 	};
 	unsigned int bus_ovp_mv, bus_ocp, usb_ovp;
@@ -547,13 +556,28 @@ static int sc858x_init_device(struct sc858x_chip *chip, int mode)
 		if (ret)
 			return ret;
 	}
+	ret = sc858x_field_write(chip, F_CTRL_40_7, 1);
+	if (ret)
+		return ret;
+	ret = regmap_write(chip->regmap, SC858X_REG_CTRL_7C, 0x01);
+	if (ret)
+		return ret;
+	if (cfg->disable_tsbat) {
+		ret = sc858x_field_write(chip, F_TSBAT_FLT_DIS, 1);
+		if (ret)
+			return ret;
+	}
 	ret = sc858x_field_write(chip, F_OP_MODE, mode);
+	if (ret)
+		return ret;
+	ret = sc858x_field_write(chip, F_WPCGATE_EN, 0);
 	if (ret)
 		return ret;
 	ret = sc858x_field_write(chip, F_ACDRV_MANUAL, 0);
 	if (ret)
 		return ret;
-	ret = sc858x_field_write(chip, F_OVPGATE_EN, 1);
+	ret = sc858x_field_write(chip, F_OVPGATE_EN,
+				 chip->work_mode == SC858X_WORK_SLAVE ? 0 : 1);
 	if (ret)
 		return ret;
 
@@ -579,9 +603,17 @@ static irqreturn_t sc858x_irq_handler(int irq, void *data)
 
 		ret = regmap_read(chip->regmap, entry->reg, &val);
 		if (ret) {
-			faults |= SC858X_FAULT_MISC_MASK;
+			/* A transient I2C read error is not a charger fault;
+			 * latching it here wedged PPS until reboot. */
+			dev_warn_ratelimited(chip->dev,
+				"%s: intr reg 0x%02x read failed %d, skip\n",
+				chip->log_tag, entry->reg, ret);
 			continue;
 		}
+
+		/* Stock conv_ocp_flag (reg 0x13 BIT(3)) recovery write */
+		if (entry->reg == SC858X_REG_INT_FLAG_13 && (val & BIT(3)))
+			regmap_write(chip->regmap, SC858X_REG_CTRL_79, 0x20);
 
 		for (j = 0; j < entry->count; j++) {
 			const struct sc858x_intr_bit *bit = &entry->bits[j];
@@ -618,6 +650,8 @@ static int sc858x_ops_enable(struct charger_device *chgdev, bool enable)
 	mutex_lock(&chip->lock);
 	if (!enable)
 		ret = sc858x_stop_locked(chip);
+	else if (chip->otg_active)
+		ret = -EBUSY;
 	else if (!chip->configured)
 		ret = -EAGAIN;
 	else if (chip->fault_type)
@@ -787,7 +821,10 @@ int sc858x_cp_set_mode(struct charger_device *chgdev, int mode)
 		return -ENODEV;
 
 	mutex_lock(&chip->lock);
-	ret = sc858x_init_device(chip, mode);
+	if (chip->otg_active)
+		ret = -EBUSY;
+	else
+		ret = sc858x_init_device(chip, mode);
 	mutex_unlock(&chip->lock);
 	return ret;
 }
@@ -801,11 +838,15 @@ int sc858x_cp_prepare_pps(struct charger_device *chgdev, int mode, bool after_de
 	int ret;
 
 	mutex_lock(&chip->lock);
+	if (chip->otg_active) {
+		ret = -EBUSY;
+		goto out;
+	}
 	ret = sc858x_init_device(chip, mode);
 	if (ret)
 		goto out;
 	if (after_detach)
-		chip->fault_type &= ~BIT(SC858X_FAULT_IBUS_UCP_FALL_BIT);
+		chip->fault_type = 0;
 	ret = regmap_write(chip->regmap, SC858X_REG_CTRL_7C, 0x01);
 	if (ret) {
 		dev_err(chip->dev, "PPS register 0x7c write failed: %d\n", ret);
@@ -1004,6 +1045,7 @@ int sc858x_cp_clear_fault_type(struct charger_device *chgdev)
 	mutex_lock(&chip->lock);
 	ret = sc858x_stop_locked(chip);
 	if (!ret)
+		/* Align with stock ops_cp_clear_fault_type: clear all latched faults. */
 		chip->fault_type = 0;
 	mutex_unlock(&chip->lock);
 	return ret;
@@ -1065,9 +1107,24 @@ int sc858x_cp_enable_acdrv_manual(struct charger_device *chgdev, bool manual)
 }
 EXPORT_SYMBOL_GPL(sc858x_cp_enable_acdrv_manual);
 
+static atomic_t g_sc858x_otg_active = ATOMIC_INIT(0);
+
+void sc858x_set_global_otg_active(bool active)
+{
+	atomic_set(&g_sc858x_otg_active, active ? 1 : 0);
+}
+EXPORT_SYMBOL_GPL(sc858x_set_global_otg_active);
+
+bool sc858x_is_global_otg_active(void)
+{
+	return atomic_read(&g_sc858x_otg_active) != 0;
+}
+EXPORT_SYMBOL_GPL(sc858x_is_global_otg_active);
+
 int sc858x_cp_set_otg_mode(struct charger_device *chgdev, bool enable)
 {
 	struct sc858x_chip *chip;
+	int fwd_mode;
 	int ret;
 
 	if (!chgdev)
@@ -1076,11 +1133,46 @@ int sc858x_cp_set_otg_mode(struct charger_device *chgdev, bool enable)
 	if (!chip)
 		return -ENODEV;
 
+	fwd_mode = chip->cfg.mode <= SC858X_MODE_1_1 ?
+		   chip->cfg.mode : SC858X_MODE_4_1;
+
 	mutex_lock(&chip->lock);
-	ret = sc858x_field_write(chip, F_OP_MODE, enable ? SC858X_MODE_REVERSE_1_1 : SC858X_MODE_4_1);
-	if (!ret)
-		ret = sc858x_field_write(chip, F_ACDRV_MANUAL, enable ? 1 : 0);
+	if (enable) {
+		chip->otg_active = true;
+		ret = sc858x_field_write(chip, F_WD_TIMEOUT, 0);
+		if (!ret)
+			ret = sc858x_field_write(chip, F_ACDRV_HI_EN, 1);
+		if (!ret)
+			ret = sc858x_field_write(chip, F_WPCGATE_EN, 0);
+		if (!ret)
+			ret = sc858x_field_write(chip, F_OVPGATE_EN, 1);
+		if (!ret)
+			ret = sc858x_field_write(chip, F_OP_MODE,
+						 SC858X_MODE_REVERSE_1_1);
+		if (!ret)
+			ret = sc858x_field_write(chip, F_ACDRV_MANUAL, 1);
+		if (!ret) {
+			chip->op_mode = SC858X_MODE_REVERSE_1_1;
+			chip->configured = false;
+		} else {
+			chip->otg_active = false;
+		}
+	} else {
+		ret = sc858x_field_write(chip, F_OVPGATE_EN,
+					 chip->work_mode == SC858X_WORK_SLAVE ? 0 : 1);
+		if (!ret)
+			ret = sc858x_field_write(chip, F_ACDRV_MANUAL, 0);
+		if (!ret)
+			ret = sc858x_field_write(chip, F_OP_MODE, fwd_mode);
+		if (!ret) {
+			chip->op_mode = fwd_mode;
+			chip->configured = false;
+			chip->otg_active = false;
+		}
+	}
 	mutex_unlock(&chip->lock);
+	if (!ret && chip->work_mode != SC858X_WORK_SLAVE)
+		ret = sc858x_cp_set_usb_gate_en(chgdev, true);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(sc858x_cp_set_otg_mode);
@@ -1345,6 +1437,12 @@ static int sc858x_probe(struct i2c_client *client)
 	if (chip->cfg.mode > SC858X_MODE_1_1)
 		return -EINVAL;
 
+	ret = sc858x_init_device(chip, chip->cfg.mode);
+	if (ret)
+		return dev_err_probe(chip->dev, ret,
+				     "%s: failed to initialize device\n",
+				     chip->log_tag);
+
 	chip->irq_gpiod = devm_gpiod_get_optional(chip->dev, "sc,sc858x,irq",
 						 GPIOD_IN);
 	if (IS_ERR(chip->irq_gpiod))
@@ -1363,6 +1461,7 @@ static int sc858x_probe(struct i2c_client *client)
 	psy_desc->properties = sc858x_psy_props;
 	psy_desc->num_properties = ARRAY_SIZE(sc858x_psy_props);
 	psy_desc->get_property = sc858x_psy_get_property;
+	psy_desc->no_thermal = true;
 
 	psy_cfg.drv_data = chip;
 	psy_cfg.fwnode = dev_fwnode(chip->dev);

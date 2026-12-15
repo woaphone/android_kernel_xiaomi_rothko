@@ -1,8 +1,20 @@
 #ifndef RKX_H
 #define RKX_H
 
+#include <linux/cred.h>
+#include <linux/rcupdate.h>
 #include <linux/types.h>
 #include <linux/uidgid.h>
+
+static inline uid_t rkx_task_uid(struct task_struct *tsk)
+{
+	uid_t uid;
+
+	rcu_read_lock();
+	uid = from_kuid_munged(&init_user_ns, task_uid(tsk));
+	rcu_read_unlock();
+	return uid;
+}
 
 struct task_struct;
 struct binder_transaction;

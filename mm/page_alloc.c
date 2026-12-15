@@ -5106,6 +5106,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	int retry_loop_count = 0;
 	u64 stime = 0;
 	bool should_alloc_retry = false;
+	bool pfmemalloc_drained = false;
 	unsigned long direct_reclaim_retries = 0;
 
 	/*
@@ -5302,8 +5303,25 @@ retry:
 		goto nopage;
 
 	/* Avoid recursion of direct reclaim */
-	if (current->flags & PF_MEMALLOC)
+	if (current->flags & PF_MEMALLOC) {
+		/*
+		 * Blocking PF_MEMALLOC callers (e.g. zram swapout zs_malloc
+		 * and swap_cluster_alloc_table in kswapd/direct reclaim) bypass
+		 * __alloc_pages_direct_reclaim(), so drain remote PCPs and
+		 * unreserve highatomic pageblocks once before failing with
+		 * -ENOMEM (which causes Write-error on swap-device).
+		 */
+		if (reserve_flags && !pfmemalloc_drained) {
+			pfmemalloc_drained = true;
+			unreserve_highatomic_pageblock(ac, false);
+			drain_all_pages(NULL);
+			page = get_page_from_freelist(gfp_mask, order,
+						      alloc_flags, ac);
+			if (page)
+				goto got_pg;
+		}
 		goto nopage;
+	}
 
 	trace_android_vh_alloc_pages_reclaim_bypass(gfp_mask, order,
 		alloc_flags, ac->migratetype, &page);

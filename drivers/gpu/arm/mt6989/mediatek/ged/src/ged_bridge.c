@@ -25,6 +25,7 @@ int ged_bridge_log_buf_get(
 	struct GED_BRIDGE_IN_LOGBUFGET *psLogBufGetIN,
 	struct GED_BRIDGE_OUT_LOGBUFGET *psLogBufGetOUT)
 {
+	psLogBufGetIN->acName[sizeof(psLogBufGetIN->acName) - 1] = '\0';
 	psLogBufGetOUT->hLogBuf = ged_log_buf_get(psLogBufGetIN->acName);
 	psLogBufGetOUT->eError =
 		psLogBufGetOUT->hLogBuf ? GED_OK : GED_ERROR_FAIL;

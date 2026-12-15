@@ -445,6 +445,7 @@ struct tee_mmu {
 	struct dma_buf_attachment	*attach;
 	struct sg_table			*sgt;
 };
+#define DPE_MMU_ARRAY_SIZE (MAX_REQUEST_SIZE_PER_ENGINE * MAX_FRAMES_PER_REQUEST)
 //DVS
 struct tee_mmu	*SrcImg_Y_L_mmu;
 struct tee_mmu	*SrcImg_Y_R_mmu;
@@ -493,6 +494,12 @@ unsigned int DVP_only_en;
 unsigned int DVP_Num;
 unsigned int DVGF_only_en;
 unsigned int DVGF_Num;
+static unsigned int DVS_wr_idx;
+static unsigned int DVS_rd_idx;
+static unsigned int DVP_wr_idx;
+static unsigned int DVP_rd_idx;
+static unsigned int DVGF_wr_idx;
+static unsigned int DVGF_rd_idx;
 //unsigned int Get_DVS_IRQ;
 //unsigned int Get_DVP_IRQ;
 //unsigned int Get_DVGF_IRQ;
@@ -1547,76 +1554,336 @@ for (i = start; i <= end; i += 0x10) {                                     \
 				       0xc));                              \
 }                                                                          \
 }
+static void mmu_release(struct tee_mmu *mmu, int fd_cnt)
+{
+	if (mmu && mmu->dma_buf) {
+		dma_buf_unmap_attachment_unlocked(mmu->attach, mmu->sgt, DMA_BIDIRECTIONAL);
+		dma_buf_detach(mmu->dma_buf, mmu->attach);
+		dma_buf_put(mmu->dma_buf);
+		mmu->dma_buf = NULL;
+		mmu->attach = NULL;
+		mmu->sgt = NULL;
+	}
+}
+
 static bool dpe_get_dma_buffer(struct tee_mmu *mmu, int fd)
 {
 	struct dma_buf *buf;
 	int Get_SMMU = 0;
 
-	 //LOG_INF("get_dma_buffer_fd= %d\n", fd);
-	if (fd <= 0)
+	if (!mmu || fd <= 0)
 		return false;
+
+	mmu->dma_buf = NULL;
+	mmu->attach = NULL;
+	mmu->sgt = NULL;
+
 	buf = dma_buf_get(fd);
-	  //LOG_INF("dpe_get_dma_buffer buf= %d\n", buf);
 	if (IS_ERR(buf))
 		return false;
-	 //LOG_INF("buf_addr = %x\n", buf);
 	mmu->dma_buf = buf;
 
 	Get_SMMU = smmu_v3_enabled();
-	// LOG_INF("Get_SMMU = %x\n", Get_SMMU);
 	if (Get_SMMU == 1) {
-		if (smmudev != NULL) {
+		if (smmudev != NULL)
 			mmu->attach = dma_buf_attach(mmu->dma_buf, smmudev);
-		}
 	} else {
-		if (gdev != NULL) {
+		if (gdev != NULL)
 			mmu->attach = dma_buf_attach(mmu->dma_buf, gdev);
-		}
 	}
-	//LOG_INF("mmu->attach = %x\n", mmu->attach);
 
-	if (IS_ERR(mmu->attach))
+	if (!mmu->attach || IS_ERR(mmu->attach))
 		goto err_attach;
 
 	mmu->sgt = dma_buf_map_attachment_unlocked(mmu->attach,
-	DMA_BIDIRECTIONAL);
-
-	 //LOG_INF("mmu->sgt = %x\n", mmu->sgt);
-
-	if (IS_ERR(mmu->sgt))
+						   DMA_BIDIRECTIONAL);
+	if (!mmu->sgt || IS_ERR(mmu->sgt))
 		goto err_map;
 
 	return true;
 err_map:
-		dma_buf_detach(mmu->dma_buf, mmu->attach);
-		LOG_INF("err_map!\n");
+	dma_buf_detach(mmu->dma_buf, mmu->attach);
+	LOG_INF("err_map!\n");
 err_attach:
 	LOG_INF("err_attach!\n");
 	dma_buf_put(mmu->dma_buf);
+	mmu->dma_buf = NULL;
+	mmu->attach = NULL;
+	mmu->sgt = NULL;
 	return false;
 }
+
+static int dpe_release_dvs_slot(unsigned int idx)
+{
+	int cnt = 0;
+
+	if (SrcImg_Y_L_mmu && SrcImg_Y_L_mmu[idx].dma_buf) {
+		mmu_release(&SrcImg_Y_L_mmu[idx], 0);
+		if (get_dvs_iova[0] > 0)
+			get_dvs_iova[0]--;
+		cnt++;
+	}
+	if (SrcImg_Y_R_mmu && SrcImg_Y_R_mmu[idx].dma_buf) {
+		mmu_release(&SrcImg_Y_R_mmu[idx], 1);
+		if (get_dvs_iova[1] > 0)
+			get_dvs_iova[1]--;
+		cnt++;
+	}
+	if (OutBuf_OCC_mmu && OutBuf_OCC_mmu[idx].dma_buf) {
+		mmu_release(&OutBuf_OCC_mmu[idx], 2);
+		if (get_dvs_iova[2] > 0)
+			get_dvs_iova[2]--;
+		cnt++;
+	}
+	if (OutBuf_OCC_Ext_mmu && OutBuf_OCC_Ext_mmu[idx].dma_buf) {
+		mmu_release(&OutBuf_OCC_Ext_mmu[idx], 3);
+		if (get_dvs_iova[3] > 0)
+			get_dvs_iova[3]--;
+		cnt++;
+	}
+	if (OutBuf_OCC_Hist_mmu && OutBuf_OCC_Hist_mmu[idx].dma_buf) {
+		mmu_release(&OutBuf_OCC_Hist_mmu[idx], 4);
+		if (get_dvs_iova[4] > 0)
+			get_dvs_iova[4]--;
+		cnt++;
+	}
+	if (SrcImg_Y_L_Pre_mmu && SrcImg_Y_L_Pre_mmu[idx].dma_buf) {
+		mmu_release(&SrcImg_Y_L_Pre_mmu[idx], 5);
+		if (get_dvs_iova[5] > 0)
+			get_dvs_iova[5]--;
+		cnt++;
+	}
+	if (SrcImg_Y_R_Pre_mmu && SrcImg_Y_R_Pre_mmu[idx].dma_buf) {
+		mmu_release(&SrcImg_Y_R_Pre_mmu[idx], 6);
+		if (get_dvs_iova[6] > 0)
+			get_dvs_iova[6]--;
+		cnt++;
+	}
+	if (InBuf_P4_L_mmu && InBuf_P4_L_mmu[idx].dma_buf) {
+		mmu_release(&InBuf_P4_L_mmu[idx], 7);
+		if (get_dvs_iova[7] > 0)
+			get_dvs_iova[7]--;
+		cnt++;
+	}
+	if (InBuf_P4_R_mmu && InBuf_P4_R_mmu[idx].dma_buf) {
+		mmu_release(&InBuf_P4_R_mmu[idx], 8);
+		if (get_dvs_iova[8] > 0)
+			get_dvs_iova[8]--;
+		cnt++;
+	}
+	return cnt;
+}
+
+static void dpe_free_dvs_arrays(void)
+{
+	kfree(SrcImg_Y_L_mmu); SrcImg_Y_L_mmu = NULL;
+	kfree(SrcImg_Y_R_mmu); SrcImg_Y_R_mmu = NULL;
+	kfree(OutBuf_OCC_mmu); OutBuf_OCC_mmu = NULL;
+	kfree(OutBuf_OCC_Hist_mmu); OutBuf_OCC_Hist_mmu = NULL;
+	kfree(OutBuf_OCC_Ext_mmu); OutBuf_OCC_Ext_mmu = NULL;
+	kfree(SrcImg_Y_L_Pre_mmu); SrcImg_Y_L_Pre_mmu = NULL;
+	kfree(SrcImg_Y_R_Pre_mmu); SrcImg_Y_R_Pre_mmu = NULL;
+	kfree(InBuf_P4_L_mmu); InBuf_P4_L_mmu = NULL;
+	kfree(InBuf_P4_R_mmu); InBuf_P4_R_mmu = NULL;
+	DVS_Num = 0;
+	DVS_wr_idx = 0;
+	DVS_rd_idx = 0;
+}
+
+static int dpe_release_dvp_slot(unsigned int idx)
+{
+	int cnt = 0;
+
+	if (SrcImg_Y_mmu && SrcImg_Y_mmu[idx].dma_buf) {
+		mmu_release(&SrcImg_Y_mmu[idx], 0);
+		if (get_dvp_iova[0] > 0)
+			get_dvp_iova[0]--;
+		cnt++;
+	}
+	if (SrcImg_C_mmu && SrcImg_C_mmu[idx].dma_buf) {
+		mmu_release(&SrcImg_C_mmu[idx], 1);
+		if (get_dvp_iova[1] > 0)
+			get_dvp_iova[1]--;
+		cnt++;
+	}
+	if (InBuf_OCC_mmu && InBuf_OCC_mmu[idx].dma_buf) {
+		mmu_release(&InBuf_OCC_mmu[idx], 2);
+		if (get_dvp_iova[2] > 0)
+			get_dvp_iova[2]--;
+		cnt++;
+	}
+	if (OutBuf_CRM_mmu && OutBuf_CRM_mmu[idx].dma_buf) {
+		mmu_release(&OutBuf_CRM_mmu[idx], 3);
+		if (get_dvp_iova[3] > 0)
+			get_dvp_iova[3]--;
+		cnt++;
+	}
+	if (ASF_RM_mmu && ASF_RM_mmu[idx].dma_buf) {
+		mmu_release(&ASF_RM_mmu[idx], 10);
+		if (get_dvp_iova[10] > 0)
+			get_dvp_iova[10]--;
+		cnt++;
+	}
+	if (WMF_RD_mmu && WMF_RD_mmu[idx].dma_buf) {
+		mmu_release(&WMF_RD_mmu[idx], 4);
+		if (get_dvp_iova[4] > 0)
+			get_dvp_iova[4]--;
+		cnt++;
+	}
+	if (ASF_RD_mmu && ASF_RD_mmu[idx].dma_buf) {
+		mmu_release(&ASF_RD_mmu[idx], 4);
+		if (get_dvp_iova[4] > 0)
+			get_dvp_iova[4]--;
+		cnt++;
+	}
+	if (ASF_HF_mmu && ASF_HF_mmu[idx].dma_buf) {
+		mmu_release(&ASF_HF_mmu[idx], 5);
+		if (get_dvp_iova[5] > 0)
+			get_dvp_iova[5]--;
+		cnt++;
+	}
+	if (WMF_FILT_mmu && WMF_FILT_mmu[idx].dma_buf) {
+		mmu_release(&WMF_FILT_mmu[idx], 6);
+		if (get_dvp_iova[6] > 0)
+			get_dvp_iova[6]--;
+		cnt++;
+	}
+	if (InBuf_OCC_Ext_mmu && InBuf_OCC_Ext_mmu[idx].dma_buf) {
+		mmu_release(&InBuf_OCC_Ext_mmu[idx], 7);
+		if (get_dvp_iova[7] > 0)
+			get_dvp_iova[7]--;
+		cnt++;
+	}
+	if (ASF_RM_Ext_mmu && ASF_RM_Ext_mmu[idx].dma_buf) {
+		mmu_release(&ASF_RM_Ext_mmu[idx], 12);
+		if (get_dvp_iova[12] > 0)
+			get_dvp_iova[12]--;
+		cnt++;
+	}
+	if (ASF_RD_Ext_mmu && ASF_RD_Ext_mmu[idx].dma_buf) {
+		mmu_release(&ASF_RD_Ext_mmu[idx], 8);
+		if (get_dvp_iova[8] > 0)
+			get_dvp_iova[8]--;
+		cnt++;
+	}
+	if (ASF_HF_Ext_mmu && ASF_HF_Ext_mmu[idx].dma_buf) {
+		mmu_release(&ASF_HF_Ext_mmu[idx], 9);
+		if (get_dvp_iova[9] > 0)
+			get_dvp_iova[9]--;
+		cnt++;
+	}
+	return cnt;
+}
+
+static void dpe_free_dvp_arrays(void)
+{
+	kfree(SrcImg_Y_mmu); SrcImg_Y_mmu = NULL;
+	kfree(SrcImg_C_mmu); SrcImg_C_mmu = NULL;
+	kfree(InBuf_OCC_mmu); InBuf_OCC_mmu = NULL;
+	kfree(OutBuf_CRM_mmu); OutBuf_CRM_mmu = NULL;
+	kfree(ASF_RM_mmu); ASF_RM_mmu = NULL;
+	kfree(ASF_RD_mmu); ASF_RD_mmu = NULL;
+	kfree(ASF_HF_mmu); ASF_HF_mmu = NULL;
+	kfree(WMF_RD_mmu); WMF_RD_mmu = NULL;
+	kfree(WMF_FILT_mmu); WMF_FILT_mmu = NULL;
+	kfree(InBuf_OCC_Ext_mmu); InBuf_OCC_Ext_mmu = NULL;
+	kfree(ASF_RM_Ext_mmu); ASF_RM_Ext_mmu = NULL;
+	kfree(ASF_RD_Ext_mmu); ASF_RD_Ext_mmu = NULL;
+	kfree(ASF_HF_Ext_mmu); ASF_HF_Ext_mmu = NULL;
+	DVP_Num = 0;
+	DVP_wr_idx = 0;
+	DVP_rd_idx = 0;
+}
+
+static int dpe_release_dvgf_slot(unsigned int idx)
+{
+	int cnt = 0;
+
+	if (DVGF_SrcImg_Y_mmu && DVGF_SrcImg_Y_mmu[idx].dma_buf) {
+		mmu_release(&DVGF_SrcImg_Y_mmu[idx], 0);
+		if (get_dvgf_iova[0] > 0)
+			get_dvgf_iova[0]--;
+		cnt++;
+	}
+	if (DVGF_SrcImg_C_mmu && DVGF_SrcImg_C_mmu[idx].dma_buf) {
+		mmu_release(&DVGF_SrcImg_C_mmu[idx], 1);
+		if (get_dvgf_iova[1] > 0)
+			get_dvgf_iova[1]--;
+		cnt++;
+	}
+	if (SrcImg_Y_Pre_mmu && SrcImg_Y_Pre_mmu[idx].dma_buf) {
+		mmu_release(&SrcImg_Y_Pre_mmu[idx], 2);
+		if (get_dvgf_iova[2] > 0)
+			get_dvgf_iova[2]--;
+		cnt++;
+	}
+	if (SrcImg_C_Pre_mmu && SrcImg_C_Pre_mmu[idx].dma_buf) {
+		mmu_release(&SrcImg_C_Pre_mmu[idx], 3);
+		if (get_dvgf_iova[3] > 0)
+			get_dvgf_iova[3]--;
+		cnt++;
+	}
+	if (DVGF_OutBuf_OCC_Ext_mmu && DVGF_OutBuf_OCC_Ext_mmu[idx].dma_buf) {
+		mmu_release(&DVGF_OutBuf_OCC_Ext_mmu[idx], 4);
+		if (get_dvgf_iova[4] > 0)
+			get_dvgf_iova[4]--;
+		cnt++;
+	}
+	if (WT_Fnl_mmu && WT_Fnl_mmu[idx].dma_buf) {
+		mmu_release(&WT_Fnl_mmu[idx], 6);
+		if (get_dvgf_iova[6] > 0)
+			get_dvgf_iova[6]--;
+		cnt++;
+	}
+	if (RW_IIR_mmu && RW_IIR_mmu[idx].dma_buf) {
+		mmu_release(&RW_IIR_mmu[idx], 7);
+		if (get_dvgf_iova[7] > 0)
+			get_dvgf_iova[7]--;
+		cnt++;
+	}
+	if (DVGF_WMF_FILT_mmu && DVGF_WMF_FILT_mmu[idx].dma_buf) {
+		mmu_release(&DVGF_WMF_FILT_mmu[idx], 8);
+		if (get_dvgf_iova[8] > 0)
+			get_dvgf_iova[8]--;
+		cnt++;
+	}
+	return cnt;
+}
+
+static void dpe_free_dvgf_arrays(void)
+{
+	kfree(SrcImg_Y_Pre_mmu); SrcImg_Y_Pre_mmu = NULL;
+	kfree(SrcImg_C_Pre_mmu); SrcImg_C_Pre_mmu = NULL;
+	kfree(WT_Fnl_mmu); WT_Fnl_mmu = NULL;
+	kfree(RW_IIR_mmu); RW_IIR_mmu = NULL;
+	kfree(DVGF_SrcImg_Y_mmu); DVGF_SrcImg_Y_mmu = NULL;
+	kfree(DVGF_SrcImg_C_mmu); DVGF_SrcImg_C_mmu = NULL;
+	kfree(DVGF_OutBuf_OCC_Ext_mmu); DVGF_OutBuf_OCC_Ext_mmu = NULL;
+	kfree(DVGF_WMF_FILT_mmu); DVGF_WMF_FILT_mmu = NULL;
+	DVGF_Num = 0;
+	DVGF_wr_idx = 0;
+	DVGF_rd_idx = 0;
+}
+
 /**************************************************************
  *
  **************************************************************/
 static signed int dpe_enque_cb(struct frame *frames, void *req)
 {
-	//unsigned int f, fcnt, t, ucnt;
-	//unsigned int pd_frame_num = 0;
 	unsigned int ucnt = 0;
 	unsigned int DVP_ASF_CONF_EN;
 	unsigned int DVP_16bitMode;
 	unsigned int WMF_RD_EN;
 	unsigned int WMF_FILT_Ofs;
 	unsigned int DPE_P4_EN;
-
+	unsigned int dvs_slot = 0, dvp_slot = 0, dvgf_slot = 0;
+	bool dvs_enqueued = false;
 #ifdef IOVA_TO_PA
 	uint64_t iova_temp = 0x200000000;
 	uint64_t pgpa;
 	struct iommu_domain *domain;
 #endif
 	unsigned int success = 0;
-
-	/*TODO: define engine request struct */
 	struct DPE_Request *_req;
 	struct DPE_Config_V2 *pDpeConfig;
 
@@ -1638,24 +1905,7 @@ static signed int dpe_enque_cb(struct frame *frames, void *req)
 	mutex_unlock(&gFDMutex);
 
 	if ((_req->m_pDpeConfig[ucnt].Dpe_engineSelect == MODE_DVS_ONLY) ||
-		(_req->m_pDpeConfig[ucnt].Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
-
-		mutex_lock(&gFDMutex);
-		DPE_P4_EN = (((_req->m_pDpeConfig[ucnt].Dpe_DVSSettings.TuningBuf_ME.DVS_ME_28) &
-						0x400) >> 10);
-		if ((DVS_only_en == 0) && (DVS_Num == 0)) {
-			SrcImg_Y_L_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			SrcImg_Y_R_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			OutBuf_OCC_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			OutBuf_OCC_Hist_mmu  = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			OutBuf_OCC_Ext_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			SrcImg_Y_L_Pre_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			SrcImg_Y_R_Pre_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			InBuf_P4_L_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			InBuf_P4_R_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-		}
-		mutex_unlock(&gFDMutex);
-
+	    (_req->m_pDpeConfig[ucnt].Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
 		LOG_INF("YL:%d,YR:%d,OCC:%d,OCC_E:%d,OCC_H:%d,YL_Pre:%d,YT_Pre:%d\n",
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_fd,
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_fd,
@@ -1665,281 +1915,171 @@ static signed int dpe_enque_cb(struct frame *frames, void *req)
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Pre_fd,
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Pre_fd);
 
-		if (!SrcImg_Y_L_mmu)
-			return -1;
-
 		mutex_lock(&gFDMutex);
-		//LOG_INF("dpe enque star DVS, P4 = %d\n", DPE_P4_EN);
+		DPE_P4_EN = (((_req->m_pDpeConfig[ucnt].Dpe_DVSSettings.TuningBuf_ME.DVS_ME_28) &
+			      0x400) >> 10);
+		if ((DVS_only_en == 0) && (DVS_Num == 0) && !SrcImg_Y_L_mmu) {
+			SrcImg_Y_L_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			SrcImg_Y_R_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			OutBuf_OCC_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			OutBuf_OCC_Hist_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			OutBuf_OCC_Ext_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			SrcImg_Y_L_Pre_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			SrcImg_Y_R_Pre_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			InBuf_P4_L_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			InBuf_P4_R_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+		}
+		if (!SrcImg_Y_L_mmu || !SrcImg_Y_R_mmu || !OutBuf_OCC_mmu ||
+		    !OutBuf_OCC_Hist_mmu || !OutBuf_OCC_Ext_mmu ||
+		    !SrcImg_Y_L_Pre_mmu || !SrcImg_Y_R_Pre_mmu ||
+		    !InBuf_P4_L_mmu || !InBuf_P4_R_mmu) {
+			if (DVS_only_en == 0)
+				dpe_free_dvs_arrays();
+			mutex_unlock(&gFDMutex);
+			return -ENOMEM;
+		}
+		if (DVS_only_en >= DPE_MMU_ARRAY_SIZE) {
+			mutex_unlock(&gFDMutex);
+			LOG_ERR("DVS_only_en(%u) >= %d\n", DVS_only_en, DPE_MMU_ARRAY_SIZE);
+			return -ENOSPC;
+		}
+		dvs_slot = DVS_wr_idx;
+		memset(&SrcImg_Y_L_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+		memset(&SrcImg_Y_R_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+		memset(&OutBuf_OCC_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+		memset(&OutBuf_OCC_Ext_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+		memset(&OutBuf_OCC_Hist_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+		memset(&SrcImg_Y_L_Pre_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+		memset(&SrcImg_Y_R_Pre_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+		memset(&InBuf_P4_L_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+		memset(&InBuf_P4_R_mmu[dvs_slot], 0, sizeof(struct tee_mmu));
+
+		success = dpe_get_dma_buffer(&SrcImg_Y_L_mmu[dvs_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_fd);
+		if (!success) {
+			LOG_INF("get Dpe_InBuf_SrcImg_Y_L_fd fail\n");
+			goto err_dvs_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L =
+			sg_dma_address(SrcImg_Y_L_mmu[dvs_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Ofs;
+		get_dvs_iova[0] += 1;
+#ifdef IOVA_TO_PA
+		iova_temp = _req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L | iova_temp;
+		pgpa = iommu_iova_to_phys(domain, iova_temp);
+		LOG_INF("Dpe_InBuf_SrcImg_Y_L pgpa = %llu\n", pgpa);
+		iova_temp = 0x200000000;
+#endif
+
+		success = dpe_get_dma_buffer(&SrcImg_Y_R_mmu[dvs_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_fd);
+		if (!success) {
+			LOG_INF("get Dpe_InBuf_SrcImg_Y_R fail\n");
+			goto err_dvs_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_R =
+			sg_dma_address(SrcImg_Y_R_mmu[dvs_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Ofs;
+		get_dvs_iova[1] += 1;
+
+		success = dpe_get_dma_buffer(&OutBuf_OCC_mmu[dvs_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_fd);
+		if (!success) {
+			LOG_INF("get Dpe_OutBuf_OCC fail\n");
+			goto err_dvs_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC =
+			sg_dma_address(OutBuf_OCC_mmu[dvs_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ofs;
+		get_dvs_iova[2] += 1;
+#ifdef IOVA_TO_PA
+		iova_temp = _req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC | iova_temp;
+		pgpa = iommu_iova_to_phys(domain, iova_temp);
+		LOG_INF("Dpe_InBuf_SrcImg_Y_L pgpa = %llx\n", pgpa);
+		iova_temp = 0x200000000;
+#endif
+
+		success = dpe_get_dma_buffer(&OutBuf_OCC_Ext_mmu[dvs_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_fd);
+		if (!success) {
+			LOG_INF("get Dpe_OutBuf_OCC_Ext fail\n");
+			goto err_dvs_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Ext =
+			sg_dma_address(OutBuf_OCC_Ext_mmu[dvs_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_Ofs;
+		get_dvs_iova[3] += 1;
+
+		success = dpe_get_dma_buffer(&OutBuf_OCC_Hist_mmu[dvs_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_Output_OCC_Hist_fd);
+		if (!success) {
+			LOG_INF("get Dpe_OutBuf_OCC_Hist fail\n");
+			goto err_dvs_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Hist =
+			sg_dma_address(OutBuf_OCC_Hist_mmu[dvs_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_Output_OCC_Hist_Ofs;
+		get_dvs_iova[4] += 1;
+
+		if (DPE_P4_EN == 1) {
+			success = dpe_get_dma_buffer(&SrcImg_Y_L_Pre_mmu[dvs_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Pre_fd);
+			if (!success) {
+				LOG_INF("get Dpe_InBuf_SrcImg_Y_L_Pre fail\n");
+				goto err_dvs_enque;
+			}
+			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L_Pre =
+				sg_dma_address(SrcImg_Y_L_Pre_mmu[dvs_slot].sgt->sgl) +
+				_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Pre_Ofs;
+			get_dvs_iova[5] += 1;
+
+			success = dpe_get_dma_buffer(&SrcImg_Y_R_Pre_mmu[dvs_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Pre_fd);
+			if (!success) {
+				LOG_INF("get Dpe_InBuf_SrcImg_Y_R_Pre fail\n");
+				goto err_dvs_enque;
+			}
+			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_R_Pre =
+				sg_dma_address(SrcImg_Y_R_Pre_mmu[dvs_slot].sgt->sgl) +
+				_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Pre_Ofs;
+			get_dvs_iova[6] += 1;
+
+			success = dpe_get_dma_buffer(&InBuf_P4_L_mmu[dvs_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_L_DV_fd);
+			if (!success) {
+				LOG_INF("get Dpe_InBuf_P4_L_DV fail\n");
+				goto err_dvs_enque;
+			}
+			_req->m_pDpeConfig[ucnt].Dpe_InBuf_P4_L_DV =
+				sg_dma_address(InBuf_P4_L_mmu[dvs_slot].sgt->sgl) +
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_L_DV_Ofs;
+			get_dvs_iova[7] += 1;
+
+			success = dpe_get_dma_buffer(&InBuf_P4_R_mmu[dvs_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_R_DV_fd);
+			if (!success) {
+				LOG_INF("get Dpe_InBuf_P4_R_DV fail\n");
+				goto err_dvs_enque;
+			}
+			_req->m_pDpeConfig[ucnt].Dpe_InBuf_P4_R_DV =
+				sg_dma_address(InBuf_P4_R_mmu[dvs_slot].sgt->sgl) +
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_R_DV_Ofs;
+			get_dvs_iova[8] += 1;
+		}
+
+		DVS_wr_idx = (DVS_wr_idx + 1) % DPE_MMU_ARRAY_SIZE;
 		DVS_only_en++;
 		DVS_Num++;
+		dvs_enqueued = true;
 		if (DPE_debug_log_en == 1)
-			LOG_INF("DVS_only_en = %d ,DVS_Num = %d\n", DVS_only_en, DVS_Num);
-
-
-		if (DPE_debug_log_en == 1) {
-			//LOG_INF("SrcImg_Y_L va = %x\n",
-			//_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L);
-			LOG_INF("SrcImg_Y_L fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Ofs);
-		}
-
-		success = dpe_get_dma_buffer(&SrcImg_Y_L_mmu[DVS_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L =
-			(sg_dma_address(SrcImg_Y_L_mmu[DVS_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Ofs));
-			get_dvs_iova[0] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_InBuf_SrcImg_Y_L iova = %llu, get_dvs_iova[0] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L, get_dvs_iova[0]);
-			}
-			#ifdef IOVA_TO_PA
-			iova_temp = _req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L | iova_temp;
-			pgpa = iommu_iova_to_phys(domain, iova_temp);
-			LOG_INF("Dpe_InBuf_SrcImg_Y_L pgpa = %llu\n", pgpa);
-			iova_temp = 0x200000000;
-			#endif
-		} else {
-      LOG_INF("get Dpe_InBuf_SrcImg_Y_L_fd fail\n");
-      mutex_unlock(&gFDMutex);
-      return ENQUE_FAIL;
-		}
-
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("SrcImg_Y_R va = %llu\n",
-			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_R);
-			LOG_INF("SrcImg_Y_R fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Ofs);
-		}
-
-
-		success = dpe_get_dma_buffer(&SrcImg_Y_R_mmu[DVS_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_R =
-			(sg_dma_address(SrcImg_Y_R_mmu[DVS_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Ofs));
-			get_dvs_iova[1] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_InBuf_SrcImg_Y_R iova = %llu, get_dvs_iova[1] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_R, get_dvs_iova[1]);
-			}
-		} else {
-			LOG_INF("get Dpe_InBuf_SrcImg_Y_R fail\n");
-      mutex_unlock(&gFDMutex);
-      return ENQUE_FAIL;
-		}
-
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("OCC fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ofs);
-		}
-
-		success = dpe_get_dma_buffer(&OutBuf_OCC_mmu[DVS_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_fd);
-
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC =
-			(sg_dma_address(OutBuf_OCC_mmu[DVS_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ofs));
-			get_dvs_iova[2] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_OCC = %llu, get_dvs_iova[4] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC, get_dvs_iova[2]);
-				LOG_INF("=========================================\n");
-			}
-			#ifdef IOVA_TO_PA
-			iova_temp = _req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC | iova_temp;
-			pgpa = iommu_iova_to_phys(domain, iova_temp);
-			LOG_INF("Dpe_InBuf_SrcImg_Y_L pgpa = %llx\n", pgpa);
-			iova_temp = 0x200000000;
-			#endif
-		} else {
-			LOG_INF("get Dpe_OutBuf_OCC fail\n");
-      mutex_unlock(&gFDMutex);
-			return ENQUE_FAIL;
-		}
-
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("OCC_Ext fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_Ofs);
-		}
-
-		success = dpe_get_dma_buffer(&OutBuf_OCC_Ext_mmu[DVS_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Ext =
-			(sg_dma_address(OutBuf_OCC_Ext_mmu[DVS_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_Ofs));
-			get_dvs_iova[3] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_OCC_Ext = %llu, get_dvs_iova[5] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Ext, get_dvs_iova[3]);
-				LOG_INF("=========================================\n");
-			}
-		} else {
-			LOG_INF("get Dpe_OutBuf_OCC_Ext fail\n");
-      mutex_unlock(&gFDMutex);
-      return ENQUE_FAIL;
-		}
-
-		//OCC_Hist
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("OCC_Hist fd= %x ,offset = %x\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_Output_OCC_Hist_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_Output_OCC_Hist_Ofs);
-		}
-		success = dpe_get_dma_buffer(&OutBuf_OCC_Hist_mmu[DVS_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_Output_OCC_Hist_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Hist =
-			(sg_dma_address(OutBuf_OCC_Hist_mmu[DVS_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_Output_OCC_Hist_Ofs));
-			get_dvs_iova[4] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_OCC_Hist = %llu, get_dvs_iova[6] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Hist, get_dvs_iova[4]);
-				LOG_INF("=========================================\n");
-			}
-		} else {
-			LOG_INF("get Dpe_OutBuf_OCC_Hist fail\n");
-			mutex_unlock(&gFDMutex);
-			return ENQUE_FAIL;
-		}
-
-		//!!!!!
-		//---For p4
-		//mutex_lock(&gFDMutex);
-		if (DPE_P4_EN == 1) {
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("SrcImg_Y_L_Pre fd= %x ,offset = %x\n",
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Pre_fd,
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Pre_Ofs);
-			}
-			success = dpe_get_dma_buffer(&SrcImg_Y_L_Pre_mmu[DVS_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Pre_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L_Pre =
-				sg_dma_address(SrcImg_Y_L_Pre_mmu[DVS_only_en-1].sgt->sgl) +
-				_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_L_Pre_Ofs;
-				get_dvs_iova[5] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_InBuf_SrcImg_Y_L_Pre = %llu iova[6]=%d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_L_Pre,
-					get_dvs_iova[5]);
-					LOG_INF("====================================\n");
-				}
-			} else {
-				LOG_INF("get Dpe_InBuf_SrcImg_Y_L_Pre fail\n");
-        mutex_unlock(&gFDMutex);
-        return ENQUE_FAIL;
-			}
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("SrcImg_Y_R_Pre fd= %x ,offset = %x\n",
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Pre_fd,
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Pre_Ofs);
-			}
-			success = dpe_get_dma_buffer(&SrcImg_Y_R_Pre_mmu[DVS_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Pre_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_R_Pre =
-				sg_dma_address(SrcImg_Y_R_Pre_mmu[DVS_only_en-1].sgt->sgl) +
-				_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_R_Pre_Ofs;
-				get_dvs_iova[6] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_InBuf_SrcImg_Y_R_Pre = %llu iova[7]= %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_R_Pre,
-					get_dvs_iova[6]);
-					LOG_INF("===========================\n");
-				}
-			}	else {
-				LOG_INF("get Dpe_InBuf_SrcImg_Y_R_Pre fail\n");
-        mutex_unlock(&gFDMutex);
-        return ENQUE_FAIL;
-			}
-
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("P4_L_DV fd= %x ,offset = %x\n",
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_L_DV_fd,
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_L_DV_Ofs);
-			}
-
-			success = dpe_get_dma_buffer(&InBuf_P4_L_mmu[DVS_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_L_DV_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_P4_L_DV =
-				(sg_dma_address(InBuf_P4_L_mmu[DVS_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_L_DV_Ofs));
-				get_dvs_iova[7] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_InBuf_P4_L_DV = %llu iova[8]= %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_InBuf_P4_L_DV,
-					get_dvs_iova[7]);
-					LOG_INF("===========================\n");
-				}
-			} else {
-				LOG_INF("get Dpe_InBuf_P4_L_DV fail\n");
-        mutex_unlock(&gFDMutex);
-        return ENQUE_FAIL;
-			}
-
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_InBuf_P4_R_DV fd= %x ,offset = %x\n",
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_R_DV_fd,
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_R_DV_Ofs);
-			}
-
-			success = dpe_get_dma_buffer(&InBuf_P4_R_mmu[DVS_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_R_DV_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_P4_R_DV =
-				(sg_dma_address(InBuf_P4_R_mmu[DVS_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_P4_R_DV_Ofs));
-				get_dvs_iova[8] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_InBuf_P4_R_DV = %llu iova[9] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_InBuf_P4_R_DV,
-					get_dvs_iova[8]);
-					LOG_INF("===================\n");
-				}
-			} else {
-				LOG_INF("get Dpe_InBuf_P4_R_DV fail\n");
-        mutex_unlock(&gFDMutex);
-        return ENQUE_FAIL;
-			}
-		}
+			LOG_INF("DVS_only_en = %d ,DVS_Num = %d, slot = %u\n",
+				DVS_only_en, DVS_Num, dvs_slot);
 		mutex_unlock(&gFDMutex);
-
-		if (DPE_debug_log_en == 1)
-			LOG_INF("dvs_buffer end\n");
-
 	}
+
 	///////DVP
 	if ((_req->m_pDpeConfig[ucnt].Dpe_engineSelect == MODE_DVP_ONLY) ||
-		(_req->m_pDpeConfig[ucnt].Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
-
-		mutex_lock(&gFDMutex);
-		if ((DVP_only_en == 0) && (DVP_Num == 0)) {
-			SrcImg_Y_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			SrcImg_C_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			InBuf_OCC_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			OutBuf_CRM_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			ASF_RM_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			ASF_RD_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			ASF_HF_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			WMF_RD_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			WMF_FILT_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			InBuf_OCC_Ext_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			ASF_RM_Ext_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			ASF_RD_Ext_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			ASF_HF_Ext_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-		}
-		mutex_unlock(&gFDMutex);
+	    (_req->m_pDpeConfig[ucnt].Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
 		LOG_INF("Y:%d,C:%d,OCC:%d,CRM:%d,OCC_E:%d,WT_RD:%d,ASF_HF:%d,FILT:%d\n",
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_fd,
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_fd,
@@ -1950,391 +2090,220 @@ static signed int dpe_enque_cb(struct frame *frames, void *req)
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_fd,
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_fd);
 
-		if (!SrcImg_Y_mmu)
-			return -1;
-
 		mutex_lock(&gFDMutex);
-		DVP_only_en++;
-		DVP_Num++;
-		//mutex_unlock(&gFDMutex);
-		if (DPE_debug_log_en == 1)
-			LOG_INF("DVP_only_en = %d ,DVP_Num = %d\n", DVP_only_en, DVP_Num);
-
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("SrcImg_Y fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Ofs);
+		if ((DVP_only_en == 0) && (DVP_Num == 0) && !SrcImg_Y_mmu) {
+			SrcImg_Y_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			SrcImg_C_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			InBuf_OCC_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			OutBuf_CRM_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			ASF_RM_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			ASF_RD_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			ASF_HF_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			WMF_RD_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			WMF_FILT_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			InBuf_OCC_Ext_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			ASF_RM_Ext_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			ASF_RD_Ext_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			ASF_HF_Ext_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
 		}
-		//mutex_lock(&gFDMutex);
-		success = dpe_get_dma_buffer(&SrcImg_Y_mmu[DVP_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y =
-			(sg_dma_address(SrcImg_Y_mmu[DVP_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Ofs));
-			get_dvp_iova[0] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_InBuf_SrcImg_Y = %llu iova[0] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y, get_dvp_iova[0]);
-				LOG_INF("==========================================\n");
+		if (!SrcImg_Y_mmu || !SrcImg_C_mmu || !InBuf_OCC_mmu ||
+		    !OutBuf_CRM_mmu || !ASF_RM_mmu || !ASF_RD_mmu ||
+		    !ASF_HF_mmu || !WMF_RD_mmu || !WMF_FILT_mmu ||
+		    !InBuf_OCC_Ext_mmu || !ASF_RM_Ext_mmu ||
+		    !ASF_RD_Ext_mmu || !ASF_HF_Ext_mmu) {
+			if (DVP_only_en == 0)
+				dpe_free_dvp_arrays();
+			if (dvs_enqueued) {
+				DVS_wr_idx = (DVS_wr_idx + DPE_MMU_ARRAY_SIZE - 1) % DPE_MMU_ARRAY_SIZE;
+				DVS_only_en--;
+				if (DVS_Num > 0)
+					DVS_Num--;
+				dpe_release_dvs_slot(dvs_slot);
+				if (DVS_only_en == 0)
+					dpe_free_dvs_arrays();
 			}
-		} else {
+			mutex_unlock(&gFDMutex);
+			return -ENOMEM;
+		}
+		if (DVP_only_en >= DPE_MMU_ARRAY_SIZE) {
+			if (dvs_enqueued) {
+				DVS_wr_idx = (DVS_wr_idx + DPE_MMU_ARRAY_SIZE - 1) % DPE_MMU_ARRAY_SIZE;
+				DVS_only_en--;
+				if (DVS_Num > 0)
+					DVS_Num--;
+				dpe_release_dvs_slot(dvs_slot);
+				if (DVS_only_en == 0)
+					dpe_free_dvs_arrays();
+			}
+			mutex_unlock(&gFDMutex);
+			LOG_ERR("DVP_only_en(%u) >= %d\n", DVP_only_en, DPE_MMU_ARRAY_SIZE);
+			return -ENOSPC;
+		}
+		dvp_slot = DVP_wr_idx;
+		memset(&SrcImg_Y_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&SrcImg_C_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&InBuf_OCC_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&OutBuf_CRM_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&ASF_RM_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&ASF_RD_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&ASF_HF_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&WMF_RD_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&WMF_FILT_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&InBuf_OCC_Ext_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&ASF_RM_Ext_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&ASF_RD_Ext_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+		memset(&ASF_HF_Ext_mmu[dvp_slot], 0, sizeof(struct tee_mmu));
+
+		success = dpe_get_dma_buffer(&SrcImg_Y_mmu[dvp_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_fd);
+		if (!success) {
 			LOG_INF("get Dpe_InBuf_SrcImg_Y fail\n");
-      mutex_unlock(&gFDMutex);
-      return ENQUE_FAIL;
+			goto err_dvp_enque;
 		}
-		//mutex_unlock(&gFDMutex);
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y =
+			sg_dma_address(SrcImg_Y_mmu[dvp_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Ofs;
+		get_dvp_iova[0] += 1;
 
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("Dpe_InBuf_SrcImg_C fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Ofs);
-		}
-
-		//mutex_lock(&gFDMutex);
-		success = dpe_get_dma_buffer(&SrcImg_C_mmu[DVP_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C =
-			(sg_dma_address(SrcImg_C_mmu[DVP_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Ofs));
-			get_dvp_iova[1] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("SrcImg_C = %llu iova[1] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C, get_dvp_iova[1]);
-				LOG_INF("=======================================\n");
-			}
-		} else {
+		success = dpe_get_dma_buffer(&SrcImg_C_mmu[dvp_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_fd);
+		if (!success) {
 			LOG_INF("get Dpe_InBuf_SrcImg_C fail\n");
-      mutex_unlock(&gFDMutex);
-      return ENQUE_FAIL;
+			goto err_dvp_enque;
 		}
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C =
+			sg_dma_address(SrcImg_C_mmu[dvp_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Ofs;
+		get_dvp_iova[1] += 1;
 
-		//mutex_unlock(&gFDMutex);
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("Dpe_InBuf_OCC fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ofs);
-		}
-
-
-		//mutex_lock(&gFDMutex);
-		success = dpe_get_dma_buffer(&InBuf_OCC_mmu[DVP_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_InBuf_OCC =
-			(sg_dma_address(InBuf_OCC_mmu[DVP_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ofs));
-			get_dvp_iova[2] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_InBuf_OCC = %llu iova[2] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_OCC, get_dvp_iova[2]);
-				LOG_INF("=======================================\n");
-			}
-		} else {
+		success = dpe_get_dma_buffer(&InBuf_OCC_mmu[dvp_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_fd);
+		if (!success) {
 			LOG_INF("get Dpe_InBuf_OCC fail\n");
-      mutex_unlock(&gFDMutex);
-      return ENQUE_FAIL;
+			goto err_dvp_enque;
 		}
-		//mutex_unlock(&gFDMutex);
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("Dpe_OutBuf_CRM fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_CRM_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_CRM_Ofs);
-		}
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_OCC =
+			sg_dma_address(InBuf_OCC_mmu[dvp_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ofs;
+		get_dvp_iova[2] += 1;
 
-		//mutex_lock(&gFDMutex);
-		success = dpe_get_dma_buffer(&OutBuf_CRM_mmu[DVP_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_CRM_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_CRM =
-			(sg_dma_address(OutBuf_CRM_mmu[DVP_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_CRM_Ofs));
-			get_dvp_iova[3] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_CRM = %llu iova[3] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_CRM, get_dvp_iova[3]);
-				LOG_INF("===========================================\n");
-			}
-		} else {
+		success = dpe_get_dma_buffer(&OutBuf_CRM_mmu[dvp_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_CRM_fd);
+		if (!success) {
 			LOG_INF("get Dpe_OutBuf_CRM fail\n");
-      mutex_unlock(&gFDMutex);
-      return ENQUE_FAIL;
+			goto err_dvp_enque;
 		}
-		//mutex_unlock(&gFDMutex);
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_CRM =
+			sg_dma_address(OutBuf_CRM_mmu[dvp_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_CRM_Ofs;
+		get_dvp_iova[3] += 1;
 
-		//spin_lock(&(DPEInfo.SpinLockFD));
-		/*	if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_ASF_RM fd = %d offset = %d\n",
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_fd,
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_Ofs);
-			}
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&ASF_RM_mmu[DVP_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RM =
-				(sg_dma_address(ASF_RM_mmu[DVP_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_Ofs));
-				get_dvp_iova[10] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_OutBuf_ASF_RM = %llu iova[10] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RM,
-					get_dvp_iova[10]);
-					LOG_INF("====================================\n");
-				}
-			} else {
-				LOG_INF("get Dpe_OutBuf_ASF_RM fail\n");
-				//mutex_unlock(&gFDMutex);
-				//return ENQUE_FAIL;
-			}*/
-			//mutex_unlock(&gFDMutex);
-
-		//WMF_RD
 		if (WMF_RD_EN == 1) {
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_WMF_RD fd = %d offset = %d\n",
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_RD_fd,
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_RD_Ofs);
+			success = dpe_get_dma_buffer(&WMF_RD_mmu[dvp_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_RD_fd);
+			if (!success) {
+				LOG_INF("get Dpe_OutBuf_WMF_RD fail\n");
+				goto err_dvp_enque;
 			}
-
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&WMF_RD_mmu[DVP_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_RD_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_RD =
-				(sg_dma_address(WMF_RD_mmu[DVP_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_RD_Ofs));
-				get_dvp_iova[4] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_OutBuf_WMF_RD = %llu iova[4] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_RD,
-					get_dvp_iova[4]);
-					LOG_INF("==============================================\n");
-				}
-			} else {
-				LOG_INF("get Dpe_OutBuf_ASF_RD fail\n");
-        mutex_unlock(&gFDMutex);
-        return ENQUE_FAIL;
-			}
-				//mutex_unlock(&gFDMutex);
+			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_RD =
+				sg_dma_address(WMF_RD_mmu[dvp_slot].sgt->sgl) +
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_RD_Ofs;
+			get_dvp_iova[4] += 1;
 		} else if (WMF_RD_EN == 0) {
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_ASF_RD fd = %d offset = %d\n",
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_fd,
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ofs);
-			}
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&ASF_RD_mmu[DVP_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RD =
-				(sg_dma_address(ASF_RD_mmu[DVP_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ofs));
-				get_dvp_iova[4] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_OutBuf_ASF_RD = %llu iova[4] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RD,
-					get_dvp_iova[4]);
-					LOG_INF("==============================================\n");
-				}
-			} else {
+			success = dpe_get_dma_buffer(&ASF_RD_mmu[dvp_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_fd);
+			if (!success) {
 				LOG_INF("get Dpe_OutBuf_ASF_RD fail\n");
-        mutex_unlock(&gFDMutex);
-        return ENQUE_FAIL;
+				goto err_dvp_enque;
 			}
-			//mutex_unlock(&gFDMutex);
+			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RD =
+				sg_dma_address(ASF_RD_mmu[dvp_slot].sgt->sgl) +
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ofs;
+			get_dvp_iova[4] += 1;
 		}
 
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("Dpe_OutBuf_ASF_HF fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ofs);
-		}
-		//spin_lock(&(DPEInfo.SpinLockFD));
-		//mutex_lock(&gFDMutex);
-		success = dpe_get_dma_buffer(&ASF_HF_mmu[DVP_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_fd);
-
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_HF =
-			(sg_dma_address(ASF_HF_mmu[DVP_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ofs));
-			get_dvp_iova[5] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_ASF_HF = %llu iova[5] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_HF,
-				get_dvp_iova[5]);
-				LOG_INF("=========================================\n");
-			}
-		} else {
+		success = dpe_get_dma_buffer(&ASF_HF_mmu[dvp_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_fd);
+		if (!success) {
 			LOG_INF("get Dpe_OutBuf_ASF_HF fail\n");
-      mutex_unlock(&gFDMutex);
-      return ENQUE_FAIL;
+			goto err_dvp_enque;
 		}
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_HF =
+			sg_dma_address(ASF_HF_mmu[dvp_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ofs;
+		get_dvp_iova[5] += 1;
+
 		if (DVP_16bitMode == 0) {
-			//mutex_unlock(&gFDMutex);
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_WMF_FILT fd = %d offset = %d\n",
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_fd,
-				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_Ofs);
-			}
-			WMF_FILT_Ofs =
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_Ofs;
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&WMF_FILT_mmu[DVP_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_FILT =
-				(sg_dma_address(WMF_FILT_mmu[DVP_only_en-1].sgt->sgl) +
-				WMF_FILT_Ofs);
-				get_dvp_iova[6] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_OutBuf_WMF_FILT = %llu iova[6] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_FILT,
-					get_dvp_iova[6]);
-					LOG_INF("==========================================\n");
-				}
-			} else {
+			WMF_FILT_Ofs = _req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_Ofs;
+			success = dpe_get_dma_buffer(&WMF_FILT_mmu[dvp_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_fd);
+			if (!success) {
 				LOG_INF("get Dpe_OutBuf_WMF_FILT fail\n");
-        mutex_unlock(&gFDMutex);
-        return ENQUE_FAIL;
+				goto err_dvp_enque;
 			}
-			//mutex_unlock(&gFDMutex);
+			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_FILT =
+				sg_dma_address(WMF_FILT_mmu[dvp_slot].sgt->sgl) + WMF_FILT_Ofs;
+			get_dvp_iova[6] += 1;
 		}
 
 		if (((DVP_16bitMode == 1) && (DVP_ASF_CONF_EN == 0)) ||
-			((DVP_16bitMode == 0) && (DVP_ASF_CONF_EN == 1))) {
-			//if (DPE_debug_log_en == 1) {
-			//	LOG_INF("Dpe_InBuf_OCC_Ext fd = %d offset = %d\n",
-			//	_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ext_fd,
-			//	_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ext_Ofs);
-			//}
-
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&InBuf_OCC_Ext_mmu[DVP_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ext_fd);
-			LOG_INF("InBuf_OCC_Ext 1 = %d\n", success);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_OCC_Ext =
-				(sg_dma_address(InBuf_OCC_Ext_mmu[DVP_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ext_Ofs));
-				LOG_INF("InBuf_OCC_Ext 2 = %d\n", success);
-				get_dvp_iova[7] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_InBuf_OCC_Ext = %llu iova[7] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_InBuf_OCC_Ext,
-					get_dvp_iova[7]);
-					LOG_INF("==========================================\n");
-				}
-			} else {
+		    ((DVP_16bitMode == 0) && (DVP_ASF_CONF_EN == 1))) {
+			success = dpe_get_dma_buffer(&InBuf_OCC_Ext_mmu[dvp_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ext_fd);
+			if (!success) {
 				LOG_INF("get Dpe_InBuf_OCC_Ext fail\n");
-				mutex_unlock(&gFDMutex);
-				return ENQUE_FAIL;
+				goto err_dvp_enque;
 			}
-			LOG_INF("Dpe_OutBuf_ASF_RM_Ext fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_Ext_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_Ext_Ofs);
+			_req->m_pDpeConfig[ucnt].Dpe_InBuf_OCC_Ext =
+				sg_dma_address(InBuf_OCC_Ext_mmu[dvp_slot].sgt->sgl) +
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_OCC_Ext_Ofs;
+			get_dvp_iova[7] += 1;
 
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&ASF_RM_Ext_mmu[DVP_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_Ext_fd);
-			LOG_INF("Dpe_OutBuf_ASF_RM_Ext 1 = %d\n", success);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RM_Ext =
-				(sg_dma_address(ASF_RM_Ext_mmu[DVP_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[
-				ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_Ext_Ofs));
-				LOG_INF("Dpe_OutBuf_ASF_RM_Ext 2 = %d\n", success);
-				get_dvp_iova[12] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_OutBuf_ASF_RM_Ext = %llu iova[8] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RM_Ext,
-					get_dvp_iova[12]);
-					LOG_INF("=======================================\n");
-				}
-			} else {
+			success = dpe_get_dma_buffer(&ASF_RM_Ext_mmu[dvp_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_Ext_fd);
+			if (!success) {
 				LOG_INF("get Dpe_OutBuf_ASF_RM_Ext fail\n");
-        mutex_unlock(&gFDMutex);
-        return ENQUE_FAIL;
+				goto err_dvp_enque;
 			}
-			//mutex_unlock(&gFDMutex);
+			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RM_Ext =
+				sg_dma_address(ASF_RM_Ext_mmu[dvp_slot].sgt->sgl) +
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RM_Ext_Ofs;
+			get_dvp_iova[12] += 1;
 
-			//mutex_unlock(&gFDMutex);
-			LOG_INF("Dpe_OutBuf_ASF_RD_Ext fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ext_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ext_Ofs);
-
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&ASF_RD_Ext_mmu[DVP_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ext_fd);
-			LOG_INF("Dpe_OutBuf_ASF_RD_Ext 1 = %d\n", success);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RD_Ext =
-				(sg_dma_address(ASF_RD_Ext_mmu[DVP_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[
-				ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ext_Ofs));
-				LOG_INF("Dpe_OutBuf_ASF_RD_Ext 2 = %d\n", success);
-				get_dvp_iova[8] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_OutBuf_ASF_RD_Ext = %llu iova[8] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RD_Ext,
-					get_dvp_iova[8]);
-					LOG_INF("=======================================\n");
-				}
-			} else {
+			success = dpe_get_dma_buffer(&ASF_RD_Ext_mmu[dvp_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ext_fd);
+			if (!success) {
 				LOG_INF("get Dpe_OutBuf_ASF_RD_Ext fail\n");
-				mutex_unlock(&gFDMutex);
-				return ENQUE_FAIL;
+				goto err_dvp_enque;
 			}
-			//mutex_unlock(&gFDMutex);
+			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_RD_Ext =
+				sg_dma_address(ASF_RD_Ext_mmu[dvp_slot].sgt->sgl) +
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_RD_Ext_Ofs;
+			get_dvp_iova[8] += 1;
 
-			LOG_INF("Dpe_OutBuf_ASF_HF_Ext fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ext_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ext_Ofs);
-
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&ASF_HF_Ext_mmu[DVP_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ext_fd);
-			LOG_INF("Dpe_OutBuf_ASF_HF_Ext_fd 1 = %d\n", success);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_HF_Ext =
-				(sg_dma_address(ASF_HF_Ext_mmu[DVP_only_en-1].sgt->sgl) +
-				(_req->m_pDpeConfig[
-				ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ext_Ofs));
-
-				LOG_INF("Dpe_OutBuf_ASF_HF_Ext = %llu\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_HF_Ext);
-				get_dvp_iova[9] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_OutBuf_ASF_HF_Ext = %llu iova[9] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_HF_Ext,
-					get_dvp_iova[9]);
-					LOG_INF("=============================================\n");
-				}
-			} else {
+			success = dpe_get_dma_buffer(&ASF_HF_Ext_mmu[dvp_slot],
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ext_fd);
+			if (!success) {
 				LOG_INF("get Dpe_OutBuf_ASF_HF_Ext fail\n");
-				mutex_unlock(&gFDMutex);
-				return ENQUE_FAIL;
+				goto err_dvp_enque;
 			}
-			//mutex_unlock(&gFDMutex);
+			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_ASF_HF_Ext =
+				sg_dma_address(ASF_HF_Ext_mmu[dvp_slot].sgt->sgl) +
+				_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_ASF_HF_Ext_Ofs;
+			get_dvp_iova[9] += 1;
 		}
+
+		DVP_wr_idx = (DVP_wr_idx + 1) % DPE_MMU_ARRAY_SIZE;
+		DVP_only_en++;
+		DVP_Num++;
+		if (DPE_debug_log_en == 1)
+			LOG_INF("DVP_only_en = %d ,DVP_Num = %d, slot = %u\n",
+				DVP_only_en, DVP_Num, dvp_slot);
 		mutex_unlock(&gFDMutex);
 	}
+
 	////////DVGF
 	if (_req->m_pDpeConfig[ucnt].Dpe_engineSelect == MODE_DVGF_ONLY) {
-
-		mutex_lock(&gFDMutex);
-		if ((DVGF_only_en == 0) && (DVGF_Num == 0)) {
-			DVGF_SrcImg_Y_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			DVGF_SrcImg_C_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			WT_Fnl_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			RW_IIR_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			DVGF_WMF_FILT_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			DVGF_OutBuf_OCC_Ext_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			SrcImg_Y_Pre_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-			SrcImg_C_Pre_mmu = kzalloc(sizeof(struct tee_mmu) * 4, GFP_KERNEL);
-		}
 		LOG_INF("Yfd:%d,Cfd:%d,Y_P:%d,C_P:%d,OCC_E:%d,WT_Fnl:%d,IIR:%d,FILT:%d\n",
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_fd,
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_fd,
@@ -2345,249 +2314,186 @@ static signed int dpe_enque_cb(struct frame *frames, void *req)
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_RW_IIR_fd,
 			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_fd);
 
-		if (!DVGF_SrcImg_Y_mmu)
-			return -1;
+		mutex_lock(&gFDMutex);
+		if ((DVGF_only_en == 0) && (DVGF_Num == 0) && !DVGF_SrcImg_Y_mmu) {
+			DVGF_SrcImg_Y_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			DVGF_SrcImg_C_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			WT_Fnl_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			RW_IIR_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			DVGF_WMF_FILT_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			DVGF_OutBuf_OCC_Ext_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			SrcImg_Y_Pre_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+			SrcImg_C_Pre_mmu = kcalloc(DPE_MMU_ARRAY_SIZE, sizeof(struct tee_mmu), GFP_KERNEL);
+		}
+		if (!DVGF_SrcImg_Y_mmu || !DVGF_SrcImg_C_mmu || !WT_Fnl_mmu ||
+		    !RW_IIR_mmu || !DVGF_WMF_FILT_mmu || !DVGF_OutBuf_OCC_Ext_mmu ||
+		    !SrcImg_Y_Pre_mmu || !SrcImg_C_Pre_mmu) {
+			if (DVGF_only_en == 0)
+				dpe_free_dvgf_arrays();
+			mutex_unlock(&gFDMutex);
+			return -ENOMEM;
+		}
+		if (DVGF_only_en >= DPE_MMU_ARRAY_SIZE) {
+			mutex_unlock(&gFDMutex);
+			LOG_ERR("DVGF_only_en(%u) >= %d\n", DVGF_only_en, DPE_MMU_ARRAY_SIZE);
+			return -ENOSPC;
+		}
+		dvgf_slot = DVGF_wr_idx;
+		memset(&DVGF_SrcImg_Y_mmu[dvgf_slot], 0, sizeof(struct tee_mmu));
+		memset(&DVGF_SrcImg_C_mmu[dvgf_slot], 0, sizeof(struct tee_mmu));
+		memset(&SrcImg_Y_Pre_mmu[dvgf_slot], 0, sizeof(struct tee_mmu));
+		memset(&SrcImg_C_Pre_mmu[dvgf_slot], 0, sizeof(struct tee_mmu));
+		memset(&DVGF_OutBuf_OCC_Ext_mmu[dvgf_slot], 0, sizeof(struct tee_mmu));
+		memset(&WT_Fnl_mmu[dvgf_slot], 0, sizeof(struct tee_mmu));
+		memset(&RW_IIR_mmu[dvgf_slot], 0, sizeof(struct tee_mmu));
+		memset(&DVGF_WMF_FILT_mmu[dvgf_slot], 0, sizeof(struct tee_mmu));
 
+		success = dpe_get_dma_buffer(&DVGF_SrcImg_Y_mmu[dvgf_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_fd);
+		if (!success) {
+			LOG_INF("get Dpe_InBuf_SrcImg_Y fail\n");
+			goto err_dvgf_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y =
+			sg_dma_address(DVGF_SrcImg_Y_mmu[dvgf_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Ofs;
+		get_dvgf_iova[0] += 1;
+
+		success = dpe_get_dma_buffer(&DVGF_SrcImg_C_mmu[dvgf_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_fd);
+		if (!success) {
+			LOG_INF("get Dpe_InBuf_SrcImg_C fail\n");
+			goto err_dvgf_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C =
+			sg_dma_address(DVGF_SrcImg_C_mmu[dvgf_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Ofs;
+		get_dvgf_iova[1] += 1;
+
+		success = dpe_get_dma_buffer(&SrcImg_Y_Pre_mmu[dvgf_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Pre_fd);
+		if (!success) {
+			LOG_INF("get Dpe_InBuf_SrcImg_Y_Pre fail\n");
+			goto err_dvgf_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_Pre =
+			sg_dma_address(SrcImg_Y_Pre_mmu[dvgf_slot].sgt->sgl) +
+			_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Pre_Ofs;
+		get_dvgf_iova[2] += 1;
+
+		success = dpe_get_dma_buffer(&SrcImg_C_Pre_mmu[dvgf_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Pre_fd);
+		if (!success) {
+			LOG_INF("get Dpe_InBuf_SrcImg_C_Pre fail\n");
+			goto err_dvgf_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C_Pre =
+			sg_dma_address(SrcImg_C_Pre_mmu[dvgf_slot].sgt->sgl) +
+			_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Pre_Ofs;
+		get_dvgf_iova[3] += 1;
+
+		success = dpe_get_dma_buffer(&DVGF_OutBuf_OCC_Ext_mmu[dvgf_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_fd);
+		if (!success) {
+			LOG_INF("get Dpe_OutBuf_OCC_Ext fail\n");
+			goto err_dvgf_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Ext =
+			sg_dma_address(DVGF_OutBuf_OCC_Ext_mmu[dvgf_slot].sgt->sgl) +
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_Ofs;
+		get_dvgf_iova[4] += 1;
+
+		success = dpe_get_dma_buffer(&WT_Fnl_mmu[dvgf_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WT_Fnl_fd);
+		if (!success) {
+			LOG_INF("get Dpe_OutBuf_WMT_Fnl fail\n");
+			goto err_dvgf_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WT_Fnl =
+			sg_dma_address(WT_Fnl_mmu[dvgf_slot].sgt->sgl) +
+			_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_OutBuf_WT_Fnl_Ofs;
+		get_dvgf_iova[6] += 1;
+
+		success = dpe_get_dma_buffer(&RW_IIR_mmu[dvgf_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_RW_IIR_fd);
+		if (!success) {
+			LOG_INF("get Dpe_OutBuf_RW_IIR fail\n");
+			goto err_dvgf_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_RW_IIR =
+			sg_dma_address(RW_IIR_mmu[dvgf_slot].sgt->sgl) +
+			_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_OutBuf_RW_IIR_Ofs;
+		get_dvgf_iova[7] += 1;
+
+		WMF_FILT_Ofs = _req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_Ofs;
+		success = dpe_get_dma_buffer(&DVGF_WMF_FILT_mmu[dvgf_slot],
+			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_fd);
+		if (!success) {
+			LOG_INF("get Dpe_OutBuf_WMF_FILT fail\n");
+			goto err_dvgf_enque;
+		}
+		_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_FILT =
+			sg_dma_address(DVGF_WMF_FILT_mmu[dvgf_slot].sgt->sgl) + WMF_FILT_Ofs;
+		get_dvgf_iova[8] += 1;
+
+		DVGF_wr_idx = (DVGF_wr_idx + 1) % DPE_MMU_ARRAY_SIZE;
 		DVGF_only_en++;
 		DVGF_Num++;
-
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("=============DVGF CONFIGs=================\n");
-			LOG_INF("SrcImg_Y fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Ofs);
-		}
-
-
-		success = dpe_get_dma_buffer(&DVGF_SrcImg_Y_mmu[DVGF_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y =
-			(sg_dma_address(DVGF_SrcImg_Y_mmu[DVGF_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Ofs));
-			get_dvgf_iova[0] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_InBuf_SrcImg_Y = %llu iova[0] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y, get_dvp_iova[0]);
-				LOG_INF("==========================================\n");
-			}
-		} else {
-			LOG_INF("get Dpe_InBuf_SrcImg_Y fail\n");
-			mutex_unlock(&gFDMutex);
-			return ENQUE_FAIL;
-		}
-
-
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("Dpe_InBuf_SrcImg_C fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Ofs);
-		}
-
-		success = dpe_get_dma_buffer(&DVGF_SrcImg_C_mmu[DVGF_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C =
-			(sg_dma_address(DVGF_SrcImg_C_mmu[DVGF_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Ofs));
-			get_dvgf_iova[1] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("SrcImg_C = %llu iova[1] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C, get_dvp_iova[1]);
-				LOG_INF("=======================================\n");
-			}
-		} else {
-			LOG_INF("get Dpe_InBuf_SrcImg_C fail\n");
-			mutex_unlock(&gFDMutex);
-			return ENQUE_FAIL;
-		}
-
-
-			success = dpe_get_dma_buffer(&SrcImg_Y_Pre_mmu[DVGF_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Pre_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_Pre =
-				sg_dma_address(SrcImg_Y_Pre_mmu[DVGF_only_en-1].sgt->sgl) +
-				_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_InBuf_SrcImg_Y_Pre_Ofs;
-				get_dvgf_iova[2] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_InBuf_SrcImg_Y_Pre = %llu iova[6]=%d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_Y_Pre,
-					get_dvgf_iova[2]);
-					LOG_INF("====================================\n");
-				}
-			} else {
-				LOG_INF("get Dpe_InBuf_SrcImg_Y_Pre fail\n");
-				mutex_unlock(&gFDMutex);
-				return ENQUE_FAIL;
-			}
-
-
-			success = dpe_get_dma_buffer(&SrcImg_C_Pre_mmu[DVGF_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Pre_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C_Pre =
-				sg_dma_address(SrcImg_C_Pre_mmu[DVGF_only_en-1].sgt->sgl) +
-				_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_InBuf_SrcImg_C_Pre_Ofs;
-				get_dvgf_iova[3] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_InBuf_SrcImg_C_Pre = %llu iova[7]= %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_InBuf_SrcImg_C_Pre,
-					get_dvgf_iova[3]);
-					LOG_INF("===========================\n");
-				}
-			}	else {
-				LOG_INF("get Dpe_InBuf_SrcImg_C_Pre fail\n");
-				mutex_unlock(&gFDMutex);
-				return ENQUE_FAIL;
-			}
-
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("OCC_Ext fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_Ofs);
-		}
-
-		//mutex_lock(&gFDMutex);
-		success = dpe_get_dma_buffer(&DVGF_OutBuf_OCC_Ext_mmu[DVGF_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Ext =
-			(sg_dma_address(DVGF_OutBuf_OCC_Ext_mmu[DVGF_only_en-1].sgt->sgl) +
-			(_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_OCC_Ext_Ofs));
-			get_dvgf_iova[4] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_OCC_Ext = %llu, get_dvs_iova[5] = %d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_OCC_Ext, get_dvs_iova[4]);
-				LOG_INF("=========================================\n");
-			}
-		} else {
-			LOG_INF("get Dpe_OutBuf_OCC_Ext fail\n");
-			mutex_unlock(&gFDMutex);
-			return ENQUE_FAIL;
-		}
-		//mutex_unlock(&gFDMutex);
-
-		//WMT_Fnl
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("OutBuf_WMT_Fnl fd= %x ,offset = %x\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WT_Fnl_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WT_Fnl_Ofs);
-		}
-		success = dpe_get_dma_buffer(&WT_Fnl_mmu[DVGF_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WT_Fnl_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WT_Fnl =
-			sg_dma_address(WT_Fnl_mmu[DVGF_only_en-1].sgt->sgl) +
-			_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_OutBuf_WT_Fnl_Ofs;
-			get_dvgf_iova[6] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("WT_Fnl_mmu = %llu iova[6]=%d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WT_Fnl,
-				get_dvgf_iova[6]);
-				LOG_INF("====================================\n");
-			}
-		} else {
-			LOG_INF("get Dpe_OutBuf_WMT_Fnl fail\n");
-			mutex_unlock(&gFDMutex);
-			return ENQUE_FAIL;
-		}
-		//RW_IIR
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("Dpe_OutBuf_RW_IIR fd= %x ,offset = %x\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_RW_IIR_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_RW_IIR_Ofs);
-		}
-		success = dpe_get_dma_buffer(&RW_IIR_mmu[DVGF_only_en-1],
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_RW_IIR_fd);
-		if (success) {
-			_req->m_pDpeConfig[ucnt].Dpe_OutBuf_RW_IIR =
-			sg_dma_address(RW_IIR_mmu[DVGF_only_en-1].sgt->sgl) +
-			_req->m_pDpeConfig[0].DPE_DMapSettings.Dpe_OutBuf_RW_IIR_Ofs;
-			get_dvgf_iova[7] += 1;
-			if (DPE_debug_log_en == 1) {
-				LOG_INF("Dpe_OutBuf_RW_IIR = %llu iova[6]=%d\n",
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_RW_IIR,
-				get_dvgf_iova[7]);
-				LOG_INF("====================================\n");
-			}
-		} else {
-			LOG_INF("get Dpe_OutBuf_RW_IIR fail\n");
-			mutex_unlock(&gFDMutex);
-			return ENQUE_FAIL;
-		}
-
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("Dpe_OutBuf_WMF_FILT fd = %d offset = %d\n",
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_fd,
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_Ofs);
-		}
-		WMF_FILT_Ofs =
-		_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_Ofs;
-			//mutex_lock(&gFDMutex);
-			success = dpe_get_dma_buffer(&DVGF_WMF_FILT_mmu[DVGF_only_en-1],
-			_req->m_pDpeConfig[ucnt].DPE_DMapSettings.Dpe_OutBuf_WMF_FILT_fd);
-			if (success) {
-				_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_FILT =
-				(sg_dma_address(DVGF_WMF_FILT_mmu[DVGF_only_en-1].sgt->sgl) +
-				WMF_FILT_Ofs);
-				get_dvgf_iova[8] += 1;
-				if (DPE_debug_log_en == 1) {
-					LOG_INF("Dpe_OutBuf_WMF_FILT = %llu iova[6] = %d\n",
-					_req->m_pDpeConfig[ucnt].Dpe_OutBuf_WMF_FILT,
-					get_dvgf_iova[8]);
-					LOG_INF("===================\n");
-				}
-			} else {
-				LOG_INF("get Dpe_OutBuf_WMF_FILT fail\n");
-				mutex_unlock(&gFDMutex);
-				return ENQUE_FAIL;
-			}
 		mutex_unlock(&gFDMutex);
 	}
 
 	memcpy(frames[0].data, &_req->m_pDpeConfig[ucnt],
-					sizeof(struct DPE_Config_V2));
+	       sizeof(struct DPE_Config_V2));
 
 	if (DPE_debug_log_en == 1) {
 		LOG_INF("[%s]1 frm_width:%d!\n", __func__,
-		_req->m_pDpeConfig[ucnt].Dpe_DVSSettings.frm_width);
+			_req->m_pDpeConfig[ucnt].Dpe_DVSSettings.frm_width);
 	}
 
 	pDpeConfig = &_req->m_pDpeConfig[ucnt];
 	ucnt++;
 
-		//LOG_ERR("[%s] request queued with 11 frame(%d)", __func__, f);
-		//LOG_INF("[%s] DPE_CTRL_REG:0x%x!\n", __func__,
-	//						pDpeConfig->DPE_CTRL);
-
-	//}
 	return 0;
-}
-static void mmu_release(struct tee_mmu *mmu, int fd_cnt)
-{
-	//LOG_INF("mmu_release fd_cnt = %d\n", fd_cnt);
-	if (mmu->dma_buf) {
-		//LOG_INF("put mmu->dma_buf = %x\n", mmu->dma_buf);
-		dma_buf_unmap_attachment_unlocked(mmu->attach, mmu->sgt, DMA_BIDIRECTIONAL);
-		dma_buf_detach(mmu->dma_buf, mmu->attach);
-		dma_buf_put(mmu->dma_buf);
-		//LOG_INF("put end\n");
+
+err_dvs_enque:
+	dpe_release_dvs_slot(dvs_slot);
+	if (DVS_only_en == 0)
+		dpe_free_dvs_arrays();
+	mutex_unlock(&gFDMutex);
+	return ENQUE_FAIL;
+
+err_dvp_enque:
+	dpe_release_dvp_slot(dvp_slot);
+	if (DVP_only_en == 0)
+		dpe_free_dvp_arrays();
+	if (dvs_enqueued) {
+		DVS_wr_idx = (DVS_wr_idx + DPE_MMU_ARRAY_SIZE - 1) % DPE_MMU_ARRAY_SIZE;
+		DVS_only_en--;
+		if (DVS_Num > 0)
+			DVS_Num--;
+		dpe_release_dvs_slot(dvs_slot);
+		if (DVS_only_en == 0)
+			dpe_free_dvs_arrays();
 	}
+	mutex_unlock(&gFDMutex);
+	return ENQUE_FAIL;
+
+err_dvgf_enque:
+	dpe_release_dvgf_slot(dvgf_slot);
+	if (DVGF_only_en == 0)
+		dpe_free_dvgf_arrays();
+	mutex_unlock(&gFDMutex);
+	return ENQUE_FAIL;
 }
+
 static signed int dpe_deque_cb(struct frame *frames, void *req)
 {
 	unsigned int f, fcnt, ucnt;
 	unsigned int pd_frame_num;
-	unsigned int DPE_P4_EN;
 	struct DPE_Request *_req;
-	struct DPE_Config_V2 *pDpeConfig;
-	int i, dvs_cnt, dvp_cnt, dvp_put, dvs_put, dvgf_cnt;
-	struct tee_mmu	temp_dvs;
-	struct tee_mmu	temp_dvp;
-	struct tee_mmu	temp_dvgf;
-
-	//LOG_INF("dpe_deque start1\n");
+	struct DPE_Config_V2 *pDpeConfig = NULL;
+	unsigned int i;
+	int dvs_cnt = 0, dvp_cnt = 0, dvgf_cnt = 0;
 
 	_req = (struct DPE_Request *) req;
 	if (frames == NULL || _req == NULL)
@@ -2595,391 +2501,78 @@ static signed int dpe_deque_cb(struct frame *frames, void *req)
 	if (DPE_debug_log_en == 1)
 		LOG_INF("dpe_deque start2\n");
 
-	/*TODO: m_ReqNum is FrmNum; FIFO only thus f starts from 0 */
 	ucnt = 0;
 	fcnt = _req->m_ReqNum;
+	if (fcnt == 0)
+		return 0;
+
 	for (f = 0; f < fcnt; f++) {
 		pDpeConfig = (struct DPE_Config_V2 *) frames[f].data;
 		if (pDpeConfig->Dpe_DVSSettings.is_pd_mode) {
 			pd_frame_num = pDpeConfig->Dpe_DVSSettings.pd_frame_num;
 			memcpy(&_req->m_pDpeConfig[ucnt], frames[f].data,
-						sizeof(struct DPE_Config_V2));
-			f += (pd_frame_num-1);
+			       sizeof(struct DPE_Config_V2));
+			f += (pd_frame_num - 1);
 		} else {
 			memcpy(&_req->m_pDpeConfig[ucnt], frames[f].data,
-						sizeof(struct DPE_Config_V2));
+			       sizeof(struct DPE_Config_V2));
 		}
 		pDpeConfig = &_req->m_pDpeConfig[ucnt];
 		ucnt++;
-		//memcpy(&_req->m_pDpeConfig[f], frames[f].data,
-		//sizeof(struct DPE_Config_V2));
 		if (DPE_debug_log_en == 1) {
-			LOG_INF("[%s]request dequeued frame(%d/%d).", __func__, f,
-									fcnt);
+			LOG_INF("[%s]request dequeued frame(%d/%d).", __func__, f, fcnt);
 		}
-#ifdef dpe_dump_read_en
-		//LOG_INF(
-		//"[%s] request queued with  frame(%d)", __func__, f);
-		LOG_DBG(
-		"[%s] DPE_CTRL_REG:0x%x!\n",
-			__func__, pDpeConfig->DPE_CTRL);
-#endif
 	}
-	dvp_cnt = 0;
-	dvs_cnt = 0;
-	dvgf_cnt = 0;
-	dvp_put = 0;
-	dvs_put = 0;
-	//spin_lock(&(DPEInfo.SpinLockFD));
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("put fd DVS_only_en =%d, DVP_only_en =%d\n",
-			DVS_only_en, DVP_only_en);
-		  LOG_INF("put fd DVS_Num =%d DVP_Num =%d\n", DVS_Num, DVP_Num);
-		  LOG_INF("[dpe_deque] Dpe_engineSelect %d\n",
-		  pDpeConfig->Dpe_engineSelect);
-		}
+
+	if (!pDpeConfig) {
+		_req->m_ReqNum = ucnt;
+		return 0;
+	}
+
 	if ((pDpeConfig->Dpe_engineSelect == MODE_DVS_ONLY) ||
-		(pDpeConfig->Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
-		//LOG_INF("dpe_deque DVS put fd\n");
+	    (pDpeConfig->Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
 		mutex_lock(&gFDMutex);
-		DPE_P4_EN = (((_req->m_pDpeConfig[0].Dpe_DVSSettings.TuningBuf_ME.DVS_ME_28) &
-							0x400) >> 10);
-		//LOG_INF("dpe_deque DPE_P4_EN = %d\n", DPE_P4_EN);
-		mutex_unlock(&gFDMutex);
-
-		//mutex_lock(&gFDMutex);
-		//LOG_INF("put fd DVS_only_en =%d, get_dvs_iova =%d\n",
-		//DVS_only_en, get_dvs_iova[0]);
-		if (DVS_only_en > 0)
-			i = DVS_only_en - 1;
-
-//		mutex_unlock(&gFDMutex);
-
-		//spin_unlock(&(DPEInfo.SpinLockFD));
-		mutex_lock(&gFDMutex);
-		if (get_dvs_iova[0] >= 1) {
-			get_dvs_iova[0]--;
-			memcpy(&temp_dvs, &SrcImg_Y_L_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvs, 0);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque SrcImg_Y_L_mmu put fd\n");
-
-			dvs_cnt++;
-		}
-
-		if (get_dvs_iova[1] >= 1) {
-			get_dvs_iova[1]--;
-			memcpy(&temp_dvs, &SrcImg_Y_R_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvs, 1);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque SrcImg_Y_R_mmu put fd\n");
-			dvs_cnt++;
-		}
-
-		if (get_dvs_iova[2] >= 1) {
-			get_dvs_iova[2]--;
-			memcpy(&temp_dvs, &OutBuf_OCC_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvs, 2);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque OutBuf_OCC_mmu put fd\n");
-			dvs_cnt++;
-		}
-
-		if (get_dvs_iova[3] >= 1) {
-			get_dvs_iova[3]--;
-			memcpy(&temp_dvs, &OutBuf_OCC_Ext_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvs, 3);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque OutBuf_OCC_Ext_mmu put fd\n");
-			dvs_cnt++;
-		}
-
-		if (get_dvs_iova[4] >= 1) {
-			get_dvs_iova[4]--;
-			memcpy(&temp_dvs, &OutBuf_OCC_Hist_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvs, 4);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque OutBuf_OCC_Hist_mmu put fd\n");
-			dvs_cnt++;
-		}
-
-		if (DPE_P4_EN == 1) {
-			if (DPE_debug_log_en == 1)
-				LOG_INF("p4 Buf put fd\n");
-
-			if (get_dvs_iova[5] >= 1) {
-				get_dvs_iova[5]--;
-				memcpy(&temp_dvs, &SrcImg_Y_L_Pre_mmu[i], sizeof(struct tee_mmu));
-				mmu_release(&temp_dvs, 5);
-				if (DPE_debug_log_en == 1)
-					LOG_INF("dpe_deque SrcImg_Y_L_Pre put fd\n");
-				dvs_cnt++;
-			}
-
-			if (get_dvs_iova[6] >= 1) {
-				//mutex_lock(&gFDMutex);
-				get_dvs_iova[6]--;
-				memcpy(&temp_dvs, &SrcImg_Y_R_Pre_mmu[i], sizeof(struct tee_mmu));
-				mmu_release(&temp_dvs, 6);
-				dvs_cnt++;
-			}
-
-			if (get_dvs_iova[7] >= 1) {
-				get_dvs_iova[7]--;
-				memcpy(&temp_dvs, &InBuf_P4_L_mmu[i], sizeof(struct tee_mmu));
-				mmu_release(&temp_dvs, 7);
-				dvs_cnt++;
-			}
-
-			if (get_dvs_iova[8] >= 1) {
-				get_dvs_iova[8]--;
-				memcpy(&temp_dvs, &InBuf_P4_R_mmu[i], sizeof(struct tee_mmu));
-				mmu_release(&temp_dvs, 8);
-				dvs_cnt++;
-			}
-		}
-
-		DVS_only_en--;
-		if (DVS_only_en == 0) {
-			//mutex_lock(&gFDMutex);
-			DVS_Num = 0;
-			kfree((struct tee_mmu *)SrcImg_Y_L_mmu);
-			kfree((struct tee_mmu *)SrcImg_Y_R_mmu);
-			kfree((struct tee_mmu *)OutBuf_OCC_mmu);
-			kfree((struct tee_mmu *)OutBuf_OCC_Hist_mmu);
-			kfree((struct tee_mmu *)OutBuf_OCC_Ext_mmu);
-			kfree((struct tee_mmu *)SrcImg_Y_L_Pre_mmu);
-			kfree((struct tee_mmu *)SrcImg_Y_R_Pre_mmu);
-			kfree((struct tee_mmu *)InBuf_P4_L_mmu);
-			kfree((struct tee_mmu *)InBuf_P4_R_mmu);
-			//mutex_unlock(&gFDMutex);
+		if (DVS_only_en > 0 && DVS_only_en <= DPE_MMU_ARRAY_SIZE && SrcImg_Y_L_mmu) {
+			i = DVS_rd_idx;
+			dvs_cnt = dpe_release_dvs_slot(i);
+			DVS_rd_idx = (DVS_rd_idx + 1) % DPE_MMU_ARRAY_SIZE;
+			DVS_only_en--;
+			if (DVS_only_en == 0)
+				dpe_free_dvs_arrays();
 		}
 		mutex_unlock(&gFDMutex);
 	}
 
 	if ((pDpeConfig->Dpe_engineSelect == MODE_DVP_ONLY) ||
-		(pDpeConfig->Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
-		//mutex_lock(&gFDMutex);
-		if (DPE_debug_log_en == 1)
-			LOG_INF("dpe_deque DVP put fd\n");
-
-		if (DVP_only_en > 0)
-			i = DVP_only_en - 1;
-
+	    (pDpeConfig->Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
 		mutex_lock(&gFDMutex);
-		if (get_dvp_iova[0] >= 1) {
-			get_dvp_iova[0]--;
-			memcpy(&temp_dvp, &SrcImg_Y_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvp, 0);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque SrcImg_Y_mmu put fd\n");
-
-			dvp_cnt++;
-		}
-//		mutex_unlock(&gFDMutex);
-		//mutex_lock(&gFDMutex);
-		if (get_dvp_iova[1] >= 1) {
-			get_dvp_iova[1]--;
-			memcpy(&temp_dvp, &SrcImg_C_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvp, 1);
-			dvp_cnt++;
-		}
-//		mutex_unlock(&gFDMutex);
-		//mutex_lock(&gFDMutex);
-		if (get_dvp_iova[2] >= 1) {
-			get_dvp_iova[2]--;
-			memcpy(&temp_dvp, &InBuf_OCC_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvp, 2);
-			dvp_cnt++;
-		}
-//		mutex_unlock(&gFDMutex);
-		//mutex_lock(&gFDMutex);
-		if (get_dvp_iova[3] >= 1) {
-			get_dvp_iova[3]--;
-			memcpy(&temp_dvp, &OutBuf_CRM_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvp, 3);
-			dvp_cnt++;
-		}
-//		mutex_unlock(&gFDMutex);
-		//mutex_lock(&gFDMutex);
-		if (get_dvp_iova[4] >= 1) {
-			get_dvp_iova[4]--;
-			memcpy(&temp_dvp, &WMF_RD_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvp, 4);
-			dvp_cnt++;
-		}
-//		mutex_unlock(&gFDMutex);
-		//mutex_lock(&gFDMutex);
-		if (get_dvp_iova[5] >= 1) {
-			get_dvp_iova[5]--;
-			memcpy(&temp_dvp, &ASF_HF_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvp, 5);
-			dvp_cnt++;
-		}
-//		mutex_unlock(&gFDMutex);
-		//mutex_lock(&gFDMutex);
-		if ((get_dvp_iova[6] >= 1) && (DVP_is16BitMode == 0)) {
-			get_dvp_iova[6]--;
-			memcpy(&temp_dvp, &WMF_FILT_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvp, 6);
-			dvp_cnt++;
-		}
-//		mutex_unlock(&gFDMutex);
-		//mutex_lock(&gFDMutex);
-		if (DVP_is16BitMode == 1) {
-			if (get_dvp_iova[7] >= 1) {
-				get_dvp_iova[7]--;
-				memcpy(&temp_dvp, &InBuf_OCC_Ext_mmu[i], sizeof(struct tee_mmu));
-				mmu_release(&temp_dvp, 7);
-				dvp_cnt++;
-			}
-
-			if (get_dvp_iova[8] >= 1) {
-				get_dvp_iova[8]--;
-				memcpy(&temp_dvp, &ASF_RD_Ext_mmu[i], sizeof(struct tee_mmu));
-				mmu_release(&temp_dvp, 8);
-				dvp_cnt++;
-			}
-
-			if (get_dvp_iova[9] >= 1) {
-				get_dvp_iova[9]--;
-				memcpy(&temp_dvp, &ASF_HF_Ext_mmu[i], sizeof(struct tee_mmu));
-				mmu_release(&temp_dvp, 9);
-				dvp_cnt++;
-			}
-		}
-//		mutex_unlock(&gFDMutex);
-		//mutex_lock(&gFDMutex);
-		DVP_only_en--;
-		if (DVP_only_en == 0) {
-			kfree((struct tee_mmu *)SrcImg_Y_mmu);
-			kfree((struct tee_mmu *)SrcImg_C_mmu);
-			kfree((struct tee_mmu *)InBuf_OCC_mmu);
-			kfree((struct tee_mmu *)OutBuf_CRM_mmu);
-			kfree((struct tee_mmu *)ASF_RM_mmu);
-			kfree((struct tee_mmu *)ASF_RD_mmu);
-			kfree((struct tee_mmu *)ASF_HF_mmu);
-			kfree((struct tee_mmu *)WMF_RD_mmu);
-			kfree((struct tee_mmu *)WMF_FILT_mmu);
-			kfree((struct tee_mmu *)InBuf_OCC_Ext_mmu);
-			kfree((struct tee_mmu *)ASF_RM_Ext_mmu);
-			kfree((struct tee_mmu *)ASF_RD_Ext_mmu);
-			kfree((struct tee_mmu *)ASF_HF_Ext_mmu);
-			DVP_Num = 0;
+		if (DVP_only_en > 0 && DVP_only_en <= DPE_MMU_ARRAY_SIZE && SrcImg_Y_mmu) {
+			i = DVP_rd_idx;
+			dvp_cnt = dpe_release_dvp_slot(i);
+			DVP_rd_idx = (DVP_rd_idx + 1) % DPE_MMU_ARRAY_SIZE;
+			DVP_only_en--;
+			if (DVP_only_en == 0)
+				dpe_free_dvp_arrays();
 		}
 		mutex_unlock(&gFDMutex);
 	}
 
 	if (pDpeConfig->Dpe_engineSelect == MODE_DVGF_ONLY) {
-		//mutex_lock(&gFDMutex);
-		if (DPE_debug_log_en == 1)
-			LOG_INF("dpe_deque DVGF put fd\n");
-
-		if (DVGF_only_en > 0)
-			i = DVGF_only_en - 1;
-
 		mutex_lock(&gFDMutex);
-		if (get_dvgf_iova[0] >= 1) {
-			get_dvgf_iova[0]--;
-			memcpy(&temp_dvgf, &DVGF_SrcImg_Y_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvgf, 0);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque SrcImg_Y_Pre_mmu put fd\n");
-
-			dvgf_cnt++;
-		}
-
-		if (get_dvgf_iova[1] >= 1) {
-			get_dvgf_iova[1]--;
-			memcpy(&temp_dvgf, &DVGF_SrcImg_C_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvgf, 1);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque SrcImg_C_mmu put fd\n");
-
-			dvgf_cnt++;
-		}
-
-
-		if (get_dvgf_iova[2] >= 1) {
-			get_dvgf_iova[2]--;
-			memcpy(&temp_dvgf, &SrcImg_Y_Pre_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvgf, 2);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque SrcImg_Y_Pre_mmu put fd\n");
-
-			dvgf_cnt++;
-		}
-
-		if (get_dvgf_iova[3] >= 1) {
-			get_dvgf_iova[3]--;
-			memcpy(&temp_dvgf, &SrcImg_C_Pre_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvgf, 3);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque SrcImg_C_Pre_mmu put fd\n");
-
-			dvgf_cnt++;
-		}
-
-		if (get_dvgf_iova[4] >= 1) {
-			get_dvgf_iova[4]--;
-			memcpy(&temp_dvgf, &DVGF_OutBuf_OCC_Ext_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvgf, 4);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque DVGF_OutBuf_OCC_Ext_mmu put fd\n");
-
-			dvgf_cnt++;
-		}
-
-
-
-		if (get_dvgf_iova[6] >= 1) {
-			get_dvgf_iova[6]--;
-			memcpy(&temp_dvgf, &WT_Fnl_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvgf, 6);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque WT_Fnl_mmu put fd\n");
-
-			dvgf_cnt++;
-		}
-
-		if (get_dvgf_iova[7] >= 1) {
-			get_dvgf_iova[7]--;
-			memcpy(&temp_dvgf, &RW_IIR_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvgf, 7);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque RW_IIR_mmu put fd\n");
-
-			dvgf_cnt++;
-		}
-
-		if (get_dvgf_iova[8] >= 1) {
-			get_dvgf_iova[8]--;
-			memcpy(&temp_dvgf, &DVGF_WMF_FILT_mmu[i], sizeof(struct tee_mmu));
-			mmu_release(&temp_dvgf, 8);
-			if (DPE_debug_log_en == 1)
-				LOG_INF("dpe_deque DVGF_WMF_FILT_mmu put fd\n");
-
-			dvgf_cnt++;
-		}
-
-		DVGF_only_en--;
-		if (DVGF_only_en == 0) {
-			kfree((struct tee_mmu *)SrcImg_Y_Pre_mmu);
-			kfree((struct tee_mmu *)SrcImg_C_Pre_mmu);
-			kfree((struct tee_mmu *)WT_Fnl_mmu);
-			kfree((struct tee_mmu *)RW_IIR_mmu);
-			kfree((struct tee_mmu *)DVGF_SrcImg_Y_mmu);
-			kfree((struct tee_mmu *)DVGF_SrcImg_C_mmu);
-			kfree((struct tee_mmu *)DVGF_OutBuf_OCC_Ext_mmu);
-			kfree((struct tee_mmu *)DVGF_WMF_FILT_mmu);
-			DVGF_Num = 0;
+		if (DVGF_only_en > 0 && DVGF_only_en <= DPE_MMU_ARRAY_SIZE && DVGF_SrcImg_Y_mmu) {
+			i = DVGF_rd_idx;
+			dvgf_cnt = dpe_release_dvgf_slot(i);
+			DVGF_rd_idx = (DVGF_rd_idx + 1) % DPE_MMU_ARRAY_SIZE;
+			DVGF_only_en--;
+			if (DVGF_only_en == 0)
+				dpe_free_dvgf_arrays();
 		}
 		mutex_unlock(&gFDMutex);
 	}
-	LOG_INF("put end put_dvs = %d put_dvp = %d put_dvgf = %d\n",
-	dvs_cnt, dvp_cnt, dvgf_cnt);
 
-	//!mutex_unlock(&gDpeMutex);
+	LOG_INF("put end put_dvs = %d put_dvp = %d put_dvgf = %d\n",
+		dvs_cnt, dvp_cnt, dvgf_cnt);
+
 	_req->m_ReqNum = ucnt;
 	return 0;
 }
@@ -7420,11 +7013,7 @@ static long DPE_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 		{
 			if (copy_from_user(&dpe_DpeReq, (void *)Param,
 				sizeof(struct DPE_Request)) == 0) {
-				//mutex_lock(&gDpeDequeMutex);
-				//mutex_lock(&gDVSMutex);
-				spin_lock_irqsave(
-				&(DPEInfo.SpinLockIrq[DPE_IRQ_TYPE_INT_DVP_ST]),
-						  flags);
+				mutex_lock(&gDpeDequeMutex);
 				kDpeReq.m_pDpeConfig =
 					g_DpeDequeReq_Struct.DpeFrameConfig;
 
@@ -7445,9 +7034,7 @@ static long DPE_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 
 				dequeNum = kDpeReq.m_ReqNum;
 				dpe_DpeReq.m_ReqNum = dequeNum;
-				spin_unlock_irqrestore(
-				&(DPEInfo.SpinLockIrq[DPE_IRQ_TYPE_INT_DVP_ST]),
-						       flags);
+				mutex_unlock(&gDpeDequeMutex);
 				//mutex_unlock(&gDpeDequeMutex);
 //				mutex_unlock(&gDVSMutex);
 				if (dpe_DpeReq.m_pDpeConfig == NULL) {
@@ -7818,15 +7405,20 @@ static signed int DPE_open(struct inode *pInode, struct file *pFile)
 	DVP_is16BitMode = 0;
 	DVS_only_en = 0;
 	DVS_Num = 0;
+	DVS_wr_idx = 0;
+	DVS_rd_idx = 0;
 	DVP_only_en = 0;
 	DVP_Num = 0;
+	DVP_wr_idx = 0;
+	DVP_rd_idx = 0;
 	DVGF_only_en = 0;
 	DVGF_Num = 0;
+	DVGF_wr_idx = 0;
+	DVGF_rd_idx = 0;
 
-	for (i = 0 ; i < 10 ; i++) {
-		get_dvs_iova[i] = 0;
-		get_dvp_iova[i] = 0;
-	}
+	memset(get_dvs_iova, 0, sizeof(get_dvs_iova));
+	memset(get_dvp_iova, 0, sizeof(get_dvp_iova));
+	memset(get_dvgf_iova, 0, sizeof(get_dvgf_iova));
 	spin_unlock(&(DPEInfo.SpinLockFD));
 
 	/* Enable clock */
@@ -8027,51 +7619,54 @@ static const struct v4l2_file_operations vid_fops = {
 static int vidioc_qbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 {
 	/*struct video_device *vdev = video_devdata(file);*/
-	unsigned long ret;
+	int ret = 0;
 	struct DPE_USER_INFO_STRUCT *pUserInfo;
-	static struct DPE_Request ureq;
-	static struct DPE_Request kreq;
-	/* size of cfgs = 3 owing to call stact limitation*/
-	static struct DPE_Config_V2 cfgs[3];//[MAX_FRAMES_PER_REQUEST];
+	struct DPE_Request ureq = {0};
+	struct DPE_Request kreq = {0};
+	struct DPE_Config_V2 *cfgs = NULL;
 	struct DPE_Config_V2 *pcfgs;
-	//unsigned long flags;
 	unsigned int m_real_ReqNum, f;
 	int temp_req;
-	//unsigned int p_cnt;
-	//pid_t ProcessID;
 
-	//int tmep_cnt;
 	if (DPE_debug_log_en == 1) {
 		LOG_INF("[%s]buf address/len = %lu/0x%x\n",
 		__func__, p->m.userptr,  p->length);
 	}
 	pUserInfo = (struct DPE_USER_INFO_STRUCT *) (file->private_data);
-	ret = copy_from_user(&ureq, (void __user *)p->m.userptr, sizeof(ureq));
-	 //LOG_INF("Copy 1 from userm_ret=%d\n", ret);
-	if (ret != 0)
+	if (copy_from_user(&ureq, (void __user *)p->m.userptr, sizeof(ureq)) != 0) {
+		ret = -EFAULT;
 		goto EXIT;
-	 //LOG_INF("Copy 2 from ureq.m_ReqNum =%d\n", ureq.m_ReqNum);
-	//if (ureq.m_ReqNum > MAX_FRAMES_PER_REQUEST)
-	if (ureq.m_ReqNum > 3)
+	}
+	if (!ureq.m_ReqNum || ureq.m_ReqNum > 3 || ureq.m_pDpeConfig == NULL) {
+		ret = -EINVAL;
 		goto EXIT;
-	 //LOG_INF("Copy from userm_ReqNum OK\n");
-	 //LOG_INF("[%s]This request has %d configs.\n", __func__, ureq.m_ReqNum);
-	if (ureq.m_pDpeConfig == NULL)
+	}
+	cfgs = kcalloc(MAX_FRAMES_PER_REQUEST, sizeof(*cfgs), GFP_KERNEL);
+	if (!cfgs) {
+		ret = -ENOMEM;
 		goto EXIT;
-	 //LOG_INF("Copy from user m_pDpeConfig OK\n");
-	ret = copy_from_user(&cfgs[0], (void __user *)ureq.m_pDpeConfig,
-				ureq.m_ReqNum * sizeof(struct DPE_Config_V2));
-	if (ret != 0)
+	}
+	if (copy_from_user(&cfgs[0], (void __user *)ureq.m_pDpeConfig,
+			   ureq.m_ReqNum * sizeof(struct DPE_Config_V2)) != 0) {
+		ret = -EFAULT;
 		goto EXIT;
-	//LOG_INF("Copy from user OK\n");
+	}
 	m_real_ReqNum = ureq.m_ReqNum;
 	for (f = 0; f < ureq.m_ReqNum; f++) {
 		if (cfgs[f].Dpe_DVSSettings.is_pd_mode) {
+			unsigned int pd_num = cfgs[f].Dpe_DVSSettings.pd_frame_num;
+
+			if (pd_num < 1 || pd_num > MAX_FRAMES_PER_REQUEST ||
+			    m_real_ReqNum + (pd_num - 1) > MAX_FRAMES_PER_REQUEST) {
+				ret = -EINVAL;
+				goto EXIT;
+			}
 			pcfgs = &cfgs[f];
 			Get_Tile_Info(pcfgs);
-		m_real_ReqNum += (cfgs[f].Dpe_DVSSettings.pd_frame_num-1);
+			m_real_ReqNum += (pd_num - 1);
 		}
 	}
+	ret = 0;
 	kreq.m_pDpeConfig = cfgs;
 	kreq.m_ReqNum = m_real_ReqNum;
 
@@ -8147,96 +7742,80 @@ static int vidioc_qbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 //	mutex_unlock(&gDVSMutex);
 
 EXIT:
+	kfree(cfgs);
 	return ret;
 }
 static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 {
 	/*struct video_device *vdev = video_devdata(file);*/
 	signed int Ret = 0;
-	static struct DPE_Request ureq;
-	static struct DPE_Request kreq;
-	/* size of cfgs = 3 owing to call stact limitation*/
-	static struct DPE_Config_V2 cfgs[3];//[MAX_FRAMES_PER_REQUEST];
-	//unsigned long flags;
-	//unsigned int m_real_ReqNum;
+	struct DPE_Request ureq = {0};
+	struct DPE_Request kreq = {0};
+	struct DPE_Config_V2 *cfgs = NULL;
 
-	//struct DPE_Config_V2 *pDpeConfig;
 	if (DPE_debug_log_en == 1) {
 		LOG_INF("DPE_DumpReg  star\n");
-		DPE_DumpReg();//!test
+		DPE_DumpReg();
 		LOG_INF("DPE_DumpReg end\n");
 	}
-	//LOG_INF("[%s]buf address/len = 0x%llu/0x%x, ureq =0x%x\n",
-	//__func__, p->m.userptr,  p->length, sizeof(ureq));
 
-	Ret = copy_from_user(&ureq, (void __user *)p->m.userptr, sizeof(ureq));
-
-	Ret = copy_from_user(&cfgs[0], (void __user *)ureq.m_pDpeConfig,
-				ureq.m_ReqNum * sizeof(struct DPE_Config_V2));
-
-	if (Ret == 0) {
-
-		//!mutex_lock(&gDpeDequeMutex);
-		//mutex_lock(&gDVSMutex);
-		kreq.m_pDpeConfig = cfgs;
-		if (DPE_debug_log_en == 1) {
-			LOG_INF("[vidioc dqbuf] Dpe_engineSelect = %d\n",
-			cfgs[0].Dpe_engineSelect);
-		}
-		if (cfgs[0].Dpe_engineSelect == MODE_DVS_ONLY)
-			dpe_deque_request_isp7s(&dpe_reqs_dvs, &kreq.m_ReqNum, &kreq);
-
-
-		if ((cfgs[0].Dpe_engineSelect == MODE_DVP_ONLY) ||
-				(cfgs[0].Dpe_engineSelect == MODE_DVS_DVP_BOTH)) {
-			dpe_deque_request_isp7s(&dpe_reqs_dvp, &kreq.m_ReqNum, &kreq);
-		}
-
-		if (cfgs[0].Dpe_engineSelect == MODE_DVGF_ONLY)
-			dpe_deque_request_isp7s(&dpe_reqs_dvgf, &kreq.m_ReqNum, &kreq);
-
-
-		//spin_unlock_irqrestore(&(DPEInfo.SpinLockIrq[DPE_IRQ_TYPE_INT_DVP_ST]),
-		//		flags);
-		//!mutex_unlock(&gDpeDequeMutex);
-//		mutex_unlock(&gDVSMutex);
-		ureq.m_ReqNum = kreq.m_ReqNum;
-		if (ureq.m_pDpeConfig == NULL) {
-			LOG_ERR("NULL user pointer");
-			Ret = -EFAULT;
-			goto EXIT;
-		}
-		//For Register Dump
-		//LOG_INF("[vidioc dqbuf] b Dpe_RegDump = %d\n",
-		//cfgs[0].Dpe_RegDump);
-
-		// if (cfgs[0].Dpe_RegDump == 1)
-			// DPE_Dump_kernelReg(&cfgs[0]);//!Kernel Dump
-
-		//LOG_INF("[vidioc dqbuf] b DVS_CTRL00 = 0x%x\n",
-		//cfgs[0].DPE_Kernel_DpeConfig.DVS_CTRL00);
-		if (copy_to_user
-		    ((void *)ureq.m_pDpeConfig, kreq.m_pDpeConfig,
-		     kreq.m_ReqNum * sizeof(struct DPE_Config_V2)) != 0) {
-			LOG_ERR
-			    ("DPE_DEQUE_REQ copy_to_user frameconfig failed\n");
-			Ret = -EFAULT;
-		}
-		if (copy_to_user
-		    ((void *)p->m.userptr, &ureq, sizeof(ureq)) != 0) {
-			LOG_ERR("DPE_DEQUE_REQ copy_to_user failed\n");
-			Ret = -EFAULT;
-		}
-
-	} else {
+	if (copy_from_user(&ureq, (void __user *)p->m.userptr, sizeof(ureq)) != 0) {
+		Ret = -EFAULT;
+		goto EXIT;
+	}
+	if (!ureq.m_ReqNum || ureq.m_ReqNum > MAX_FRAMES_PER_REQUEST ||
+	    ureq.m_pDpeConfig == NULL) {
+		Ret = -EINVAL;
+		goto EXIT;
+	}
+	cfgs = kcalloc(MAX_FRAMES_PER_REQUEST, sizeof(*cfgs), GFP_KERNEL);
+	if (!cfgs) {
+		Ret = -ENOMEM;
+		goto EXIT;
+	}
+	if (copy_from_user(&cfgs[0], (void __user *)ureq.m_pDpeConfig,
+			   ureq.m_ReqNum * sizeof(struct DPE_Config_V2)) != 0) {
 		LOG_ERR("DPE_CMD_DPE_DEQUE_REQ copy_from_user failed\n");
+		Ret = -EFAULT;
+		goto EXIT;
+	}
+
+	mutex_lock(&gDpeDequeMutex);
+	kreq.m_pDpeConfig = cfgs;
+	kreq.m_ReqNum = ureq.m_ReqNum;
+	if (DPE_debug_log_en == 1) {
+		LOG_INF("[vidioc dqbuf] Dpe_engineSelect = %d\n",
+		cfgs[0].Dpe_engineSelect);
+	}
+	if (cfgs[0].Dpe_engineSelect == MODE_DVS_ONLY)
+		dpe_deque_request_isp7s(&dpe_reqs_dvs, &kreq.m_ReqNum, &kreq);
+
+	if ((cfgs[0].Dpe_engineSelect == MODE_DVP_ONLY) ||
+			(cfgs[0].Dpe_engineSelect == MODE_DVS_DVP_BOTH))
+		dpe_deque_request_isp7s(&dpe_reqs_dvp, &kreq.m_ReqNum, &kreq);
+
+	if (cfgs[0].Dpe_engineSelect == MODE_DVGF_ONLY)
+		dpe_deque_request_isp7s(&dpe_reqs_dvgf, &kreq.m_ReqNum, &kreq);
+	mutex_unlock(&gDpeDequeMutex);
+
+	if (kreq.m_ReqNum > MAX_FRAMES_PER_REQUEST) {
+		Ret = -EINVAL;
+		goto EXIT;
+	}
+	ureq.m_ReqNum = kreq.m_ReqNum;
+	if (copy_to_user((void *)ureq.m_pDpeConfig, kreq.m_pDpeConfig,
+			 kreq.m_ReqNum * sizeof(struct DPE_Config_V2)) != 0) {
+		LOG_ERR("DPE_DEQUE_REQ copy_to_user frameconfig failed\n");
+		Ret = -EFAULT;
+	}
+	if (copy_to_user((void *)p->m.userptr, &ureq, sizeof(ureq)) != 0) {
+		LOG_ERR("DPE_DEQUE_REQ copy_to_user failed\n");
 		Ret = -EFAULT;
 	}
 
-	//LOG_INF("[%s]buf address/len = %lu/0x%x\n",
-	//	__func__, p->m.userptr,  p->length);
 EXIT:
-	return 0;
+	kfree(cfgs);
+	return Ret;
 }
 static int vidioc_querycap(struct file *file, void  *priv,
 					struct v4l2_capability *cap)

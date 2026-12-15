@@ -2427,6 +2427,7 @@ static int btmtk_uart_fw_own(struct btmtk_dev *bdev)
 #endif
 			BTMTK_WARN("%s fw not allow sleep, keep drv own, cmd[9] = 0x%02x", __func__, cmd[9]);
 			cif_dev->own_state = BTMTK_DRV_OWN;
+			btmtk_uart_update_fw_own_timer(cif_dev);
 			goto unlock;
 		}
 	} else
@@ -2610,8 +2611,10 @@ static int btmtk_cif_probe(struct tty_struct *tty)
 	}
 
 #if (USE_DEVICE_NODE == 1)
-	if (!bdev->cif_dev)
+	if (bdev->cif_dev) {
 		kfree(bdev->cif_dev);
+		bdev->cif_dev = NULL;
+	}
 
 	cif_dev = kzalloc(sizeof(*cif_dev), GFP_KERNEL);
 #else
@@ -2655,7 +2658,8 @@ static int btmtk_cif_probe(struct tty_struct *tty)
 	/* Do HIF events */
 	ret = btmtk_uart_tty_probe(tty);
 
-	bt_trx_wakelock = wakeup_source_register(NULL, "bt_drv_trx");
+	if (!bt_trx_wakelock)
+		bt_trx_wakelock = wakeup_source_register(NULL, "bt_drv_trx");
 
 #if (USE_DEVICE_NODE == 1)
 	btmtk_connv3_sub_drv_init(bdev);
@@ -2732,9 +2736,9 @@ static void btmtk_cif_disconnect(struct tty_struct *tty)
 #if (USE_DEVICE_NODE == 0)
 		devm_kfree(tty->dev, cif_dev);
 #endif
+		wakeup_source_unregister(bt_trx_wakelock);
+		bt_trx_wakelock = NULL;
 	}
-	wakeup_source_unregister(bt_trx_wakelock);
-	bt_trx_wakelock = NULL;
 	/* Set End/Error state */
 	btmtk_set_chip_state((void *)bdev, cif_state->ops_end);
 	btmtk_uart_cif_mutex_unlock(bdev);

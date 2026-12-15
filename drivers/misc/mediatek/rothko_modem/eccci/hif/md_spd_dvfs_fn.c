@@ -11,6 +11,7 @@
 #include <linux/kdev_t.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
+#include <linux/mutex.h>
 #include <linux/sched/clock.h> /* local_clock() */
 #include <linux/kthread.h>
 #include <linux/delay.h>
@@ -28,43 +29,48 @@
 #include <linux/of.h>
 #include "md_spd_dvfs_fn.h"
 
+static DEFINE_MUTEX(s_cluster_freq_lock);
 static unsigned int s_cluster_num;
 static unsigned int s_cluster_freq_rdy;
 static int *s_target_freq;
 static struct freq_qos_request *s_tchbst_rq;
 
 /* CPU frequency adjust relate */
-static void cpu_cluster_freq_tbl_init(void)
+static void cpu_cluster_freq_tbl_init_locked(void)
 {
-	unsigned int i;
+	unsigned int i, j, cnt = 0;
 	int cpu;
 	struct cpufreq_policy *policy = NULL;
+
+	if (s_cluster_freq_rdy)
+		return;
 
 	/* query policy number */
 	for_each_possible_cpu(cpu) {
 		policy = cpufreq_cpu_get(cpu);
-
 		if (policy) {
-			s_cluster_num++;
+			cnt++;
 			cpu = cpumask_last(policy->related_cpus);
+			cpufreq_cpu_put(policy);
 		}
 	}
 
-	if (s_cluster_num == 0) {
-		pr_info("ccci: spd: %s, no policy for cpu", __func__);
+	if (cnt == 0) {
+		pr_info("ccci: spd: %s, no policy for cpu\n", __func__);
 		return;
 	}
-	s_tchbst_rq = kcalloc(s_cluster_num, sizeof(struct freq_qos_request), GFP_KERNEL);
+	s_tchbst_rq = kcalloc(cnt, sizeof(struct freq_qos_request), GFP_KERNEL);
 	if (s_tchbst_rq == NULL)
 		return;
 
-	s_target_freq = kcalloc(s_cluster_num, sizeof(int), GFP_KERNEL);
+	s_target_freq = kcalloc(cnt, sizeof(int), GFP_KERNEL);
 	if (s_target_freq)
-		for (i = 0; i < s_cluster_num; i++)
+		for (i = 0; i < cnt; i++)
 			s_target_freq[i] = -1;
 	else {
 		pr_info("ccci: spd: %s s_target_freq fail\n", __func__);
 		kfree(s_tchbst_rq);
+		s_tchbst_rq = NULL;
 		return;
 	}
 
@@ -73,32 +79,64 @@ static void cpu_cluster_freq_tbl_init(void)
 		policy = cpufreq_cpu_get(cpu);
 		if (!policy)
 			continue;
-		if (i >= s_cluster_num) {
-			pr_info("ccci: spd: %s fail: i >= s_cluster_num\n", __func__);
+		if (i >= cnt) {
+			cpufreq_cpu_put(policy);
+			pr_info("ccci: spd: %s fail: i >= cnt\n", __func__);
+			for (j = 0; j < i; j++)
+				freq_qos_remove_request(&s_tchbst_rq[j]);
+			kfree(s_target_freq);
+			s_target_freq = NULL;
 			kfree(s_tchbst_rq);
+			s_tchbst_rq = NULL;
 			return;
 		}
 		freq_qos_add_request(&policy->constraints, &(s_tchbst_rq[i]), FREQ_QOS_MIN, 0);
 		cpu = cpumask_last(policy->related_cpus);
+		cpufreq_cpu_put(policy);
 		i++;
 	}
 
+	if (i == 0) {
+		kfree(s_target_freq);
+		s_target_freq = NULL;
+		kfree(s_tchbst_rq);
+		s_tchbst_rq = NULL;
+		return;
+	}
+
+	s_cluster_num = i;
 	s_cluster_freq_rdy = 1;
+}
+
+static void cpu_cluster_freq_tbl_init(void)
+{
+	mutex_lock(&s_cluster_freq_lock);
+	cpu_cluster_freq_tbl_init_locked();
+	mutex_unlock(&s_cluster_freq_lock);
 }
 
 void mtk_ccci_qos_cpu_cluster_freq_update(int freq[], unsigned int num)
 {
-	unsigned int min_num = s_cluster_num > num ? num : s_cluster_num;
+	unsigned int min_num;
 	unsigned int i;
 	char buf[256];
 	int ret = 0;
 	int ret_t[8];
 	int update = 0;
 
+	mutex_lock(&s_cluster_freq_lock);
+	if (!s_cluster_freq_rdy)
+		cpu_cluster_freq_tbl_init_locked();
+
 	if (!s_cluster_freq_rdy) {
+		mutex_unlock(&s_cluster_freq_lock);
 		pr_info("ccci: spd: cpu cluster frequency not ready\n");
 		return;
 	}
+
+	min_num = s_cluster_num > num ? num : s_cluster_num;
+	if (min_num > ARRAY_SIZE(ret_t))
+		min_num = ARRAY_SIZE(ret_t);
 
 	for (i = 0; i < min_num; i++) {
 		ret_t[i] = 0;
@@ -109,6 +147,7 @@ void mtk_ccci_qos_cpu_cluster_freq_update(int freq[], unsigned int num)
 		}
 		ret += scnprintf(&buf[ret], sizeof(buf) - ret, "%d(%d),", freq[i], ret_t[i]);
 	}
+	mutex_unlock(&s_cluster_freq_lock);
 	if (update)
 		pr_info("ccci: spd: %s [%u:%u]\n", buf, num, min_num);
 }

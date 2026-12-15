@@ -320,6 +320,24 @@ static int opfunc_power_on_internal(unsigned int drv_type)
 		return ret;
 	}
 
+	{
+		static bool conf_refreshed;
+
+		if (!conf_refreshed) {
+			const struct conninfra_conf *conf = conninfra_conf_get_cfg();
+
+			conf_refreshed = true;
+			if (conf != NULL) {
+				if (conf->pre_cal_mode == PRE_CAL_MODE_DEFAULT)
+					g_pre_cal_mode = PRE_CAL_SCREEN_ON_DISABLED;
+				else
+					g_pre_cal_mode = conf->pre_cal_mode;
+				pr_info("[%s] [pre_cal] Refreshed g_pre_cal_mode = %u",
+					__func__, g_pre_cal_mode);
+			}
+		}
+	}
+
 	/* check if func already on */
 	if (g_connv3_ctx.drv_inst[drv_type].drv_status == DRV_STS_POWER_ON) {
 		pr_warn("func(%d) already on\n", drv_type);
@@ -1952,6 +1970,24 @@ static int __check_hif_dump_cb(enum connv3_drv_type to_drv)
 	return 0;
 }
 
+/*
+ * HIF dump must never park a reset-triggering thread forever on
+ * core_lock (it is a plain mutex): if another subsystem wedges while
+ * holding it, abort the dump after 2s and let the reset proceed.
+ */
+static int connv3_lock_core_for_hif_dump(struct connv3_ctx *ctx)
+{
+	int tries;
+
+	for (tries = 0; tries < 200; tries++) {
+		if (osal_trylock_sleepable_lock(&ctx->core_lock))
+			return 0;
+		osal_sleep_ms(10);
+	}
+	pr_warn("[%s] core_lock busy for 2s, abort HIF dump\n", __func__);
+	return -EBUSY;
+}
+
 int connv3_core_hif_dbg_start(enum connv3_drv_type from_drv, enum connv3_drv_type to_drv)
 {
 	int ret;
@@ -1964,7 +2000,7 @@ int connv3_core_hif_dbg_start(enum connv3_drv_type from_drv, enum connv3_drv_typ
 	if (ret)
 		return ret;
 
-	ret = osal_lock_sleepable_lock(&ctx->core_lock);
+	ret = connv3_lock_core_for_hif_dump(ctx);
 	if (ret) {
 		pr_err("[%s] get lock fail, ret = %d\n",
 			__func__, ret);
@@ -1994,7 +2030,7 @@ int connv3_core_hif_dbg_end(enum connv3_drv_type from_drv, enum connv3_drv_type 
 	if (ret)
 		return ret;
 
-	ret = osal_lock_sleepable_lock(&ctx->core_lock);
+	ret = connv3_lock_core_for_hif_dump(ctx);
 	if (ret) {
 		pr_err("[%s] get lock fail, ret = %d\n",
 			__func__, ret);
@@ -2027,7 +2063,7 @@ int connv3_core_hif_dbg_read(
 	if (ret)
 		return ret;
 
-	ret = osal_lock_sleepable_lock(&ctx->core_lock);
+	ret = connv3_lock_core_for_hif_dump(ctx);
 	if (ret) {
 		pr_err("[%s] get lock fail, ret = %d\n",
 			__func__, ret);
@@ -2058,7 +2094,7 @@ int connv3_core_hif_dbg_write(
 	if (ret)
 		return ret;
 
-	ret = osal_lock_sleepable_lock(&ctx->core_lock);
+	ret = connv3_lock_core_for_hif_dump(ctx);
 	if (ret) {
 		pr_err("[%s] get lock fail, ret = %d\n",
 			__func__, ret);
@@ -2089,7 +2125,7 @@ int connv3_core_hif_dbg_write_mask(
 	if (ret)
 		return ret;
 
-	ret = osal_lock_sleepable_lock(&ctx->core_lock);
+	ret = connv3_lock_core_for_hif_dump(ctx);
 	if (ret) {
 		pr_err("[%s] get lock fail, ret = %d\n",
 			__func__, ret);

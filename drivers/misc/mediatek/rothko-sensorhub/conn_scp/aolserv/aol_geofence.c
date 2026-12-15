@@ -121,16 +121,22 @@ void aol_geofence_msg_notify(unsigned int msg_id, unsigned int *buf, unsigned in
 		pr_notice("[%s] no client is attached", __func__);
 		return;
 	}
-	mutex_unlock(&ctx->lock);
 
 	data_buf = aol_buffer_alloc(&g_geo_buf_pool);
 
 	if (data_buf == NULL) {
+		mutex_unlock(&ctx->lock);
 		pr_notice("[%s] cannot allocate buffer", __func__);
 		return;
 	}
 
 	pr_info("[%s] msgId=[%d] size=[%d]", __func__, msg_id, size);
+	if (size > MAX_BUF_LEN - 2 * sizeof(u32)) {
+		pr_notice("[%s] msg size %u exceeds buffer\n", __func__, size);
+		aol_buffer_free(&g_geo_buf_pool, data_buf);
+		mutex_unlock(&ctx->lock);
+		return;
+	}
 
 	memcpy(&(data_buf->buf[buf_idx]), &msg_id, sizeof(u32));
 	buf_idx += sizeof(u32);
@@ -143,6 +149,7 @@ void aol_geofence_msg_notify(unsigned int msg_id, unsigned int *buf, unsigned in
 	data_buf->msg_id = msg_id;
 
 	aol_buffer_active_push(&g_geo_buf_pool, data_buf);
+	mutex_unlock(&ctx->lock);
 
 	wake_up_interruptible(&g_geofence_wq);
 }
@@ -198,15 +205,17 @@ int aol_geofence_bind_to_conap(void)
 	ctx->geofence_conap_cb.conap_scp_state_notify_cb = aol_geofence_state_change;
 
 	ret = conap_scp_register_drv(DRV_TYPE_GEOFENCE, &ctx->geofence_conap_cb);
-	if (ret)
+	if (ret) {
 		pr_notice("[%s] register conap fail [%d]", __func__, ret);
+		return ret;
+	}
 
-
-	if (is_scp_ready() == 0)
+	if (is_scp_ready() == 1)
 		pr_info("[%s] scp ready", __func__);
 	else
 		pr_info("[%s] scp not ready", __func__);
 
+	g_geofence_ctx.is_conap_init = true;
 	return ret;
 }
 
@@ -233,6 +242,8 @@ static int mtk_aol_geofence_open(struct inode *inode, struct file *file)
 	aol_geofence_bind_to_conap();
 
 	if (ctx->status == AOL_GEOFENCE_INACTIVE) {
+		aol_buf_pool_deinit(&g_geo_buf_pool);
+		g_geo_dev_opened = false;
 		mutex_unlock(&ctx->lock);
 		pr_notice("[%s] status inactive", __func__);
 		return -ENODEV;
@@ -242,6 +253,10 @@ static int mtk_aol_geofence_open(struct inode *inode, struct file *file)
 
 	cur_status = conap_scp_is_drv_ready(DRV_TYPE_GEOFENCE);
 	if (cur_status == 0) {
+		mutex_lock(&ctx->lock);
+		aol_buf_pool_deinit(&g_geo_buf_pool);
+		g_geo_dev_opened = false;
+		mutex_unlock(&ctx->lock);
 		pr_notice("[%s] conap_scp is not ready", __func__);
 		return -ENODEV;
 	}
@@ -263,10 +278,15 @@ static ssize_t mtk_aol_geofence_read(struct file *file, char __user *buf,
 	if (count > MAX_BUF_LEN)
 		count = MAX_BUF_LEN;
 
-	data_buf = aol_buffer_active_pop(&g_geo_buf_pool);
-	if (data_buf == NULL) {
-		up(&rd_mtx);
-		return 0;
+	{
+		int pop_err = 0;
+
+		data_buf = aol_buffer_active_pop_checked(&g_geo_buf_pool,
+							 count, &pop_err);
+		if (data_buf == NULL) {
+			up(&rd_mtx);
+			return pop_err;
+		}
 	}
 
 	pr_info("[%s] msg_id=[%d] size=[%d]", __func__, data_buf->msg_id, data_buf->size);
@@ -292,17 +312,17 @@ static ssize_t mtk_aol_geofence_write(struct file *filp, const char __user *buf,
 	int copy_size = 0, idx = 0;
 
 	down(&wr_mtx);
-	if (count > 0) {
-		copy_size = (count < MAX_BUF_LEN) ? count : MAX_BUF_LEN;
-		if (copy_from_user(&g_tmp_buf[0], &buf[0], copy_size)) {
-			retval = -EFAULT;
-			pr_info("[%s] copy_from_user failed retval=%d", __func__, retval);
-			goto out;
-		}
-	} else {
-		retval = -EFAULT;
+	if (count < 2 * sizeof(u32) || count > MAX_BUF_LEN) {
+		retval = -EINVAL;
 		pr_info("[%s] packet length:%zd is not allowed, retval = %d",
-					__func__, count, retval);
+			__func__, count, retval);
+		goto out;
+	}
+	copy_size = count;
+	if (copy_from_user(&g_tmp_buf[0], &buf[0], copy_size)) {
+		retval = -EFAULT;
+		pr_info("[%s] copy_from_user failed retval=%d", __func__, retval);
+		goto out;
 	}
 
 	memcpy(&msg_id, &g_tmp_buf[0], sizeof(u32));
@@ -313,7 +333,7 @@ static ssize_t mtk_aol_geofence_write(struct file *filp, const char __user *buf,
 	pr_info("[%s] msgId=[%u] size=[%u]", __func__, msg_id, msg_sz);
 
 	written = conap_scp_send_message(DRV_TYPE_GEOFENCE, msg_id,
-						&g_tmp_buf[idx], count-(2*sizeof(u32)));
+						&g_tmp_buf[idx], copy_size - (2 * sizeof(u32)));
 
 	if (written == 0) {
 		retval = copy_size;
@@ -440,6 +460,8 @@ int aol_geofence_init(void)
 
 err_out:
 	if (g_aol_geofence_devobj != NULL) {
+		if (!IS_ERR_OR_NULL(g_aol_geofence_devobj->cls))
+			class_destroy(g_aol_geofence_devobj->cls);
 		if (err == 0)
 			cdev_del(&g_aol_geofence_devobj->chdev);
 		if (ret == 0)

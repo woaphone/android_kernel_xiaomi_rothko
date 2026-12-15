@@ -850,7 +850,7 @@ static int disp_c3d_write_1dlut_to_reg(struct mtk_ddp_comp *comp,
 	if (c3d_lut == NULL) {
 		ret = -EFAULT;
 	} else {
-		pr_notice("%s", __func__);
+		C3DFLOW_LOG("%s", __func__);
 		c3d_lut1d = (unsigned int *) &(c3d_lut->lut1d[0]);
 		C3DFLOW_LOG("%x, %x, %x, %x, %x", c3d_lut1d[0],
 				c3d_lut1d[2], c3d_lut1d[3], c3d_lut1d[5], c3d_lut1d[6]);

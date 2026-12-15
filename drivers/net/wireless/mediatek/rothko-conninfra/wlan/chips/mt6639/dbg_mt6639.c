@@ -2324,8 +2324,8 @@ void mt6639_dumpN45CoreReg(struct ADAPTER *ad, u_int8_t fgIsDumpViaBt)
 	uint32_t general_dump[GENERAL_LOG_NUM];
 	uint32_t ctl_status_dump[CTRL_LOG_NUM];
 
-	if (!mt6639_is_ap2conn_off_readable(ad) ||
-	    !mt6639_is_conn2wf_readable(ad))
+	if (!mt6639_is_ap2conn_off_readable(ad, fgIsDumpViaBt) ||
+	    !mt6639_is_conn2wf_readable(ad, fgIsDumpViaBt))
 		return;
 
 	kalMemZero(ctl_status_dump, sizeof(ctl_status_dump));
@@ -2655,18 +2655,25 @@ void mt6639_DumpBusHangCr(struct ADAPTER *ad)
 		goto start_dump_via_bt;
 	}
 
-	if (debug_ops && debug_ops->dumpPcieStatus)
-		readable = debug_ops->dumpPcieStatus(ad->prGlueInfo);
-
+	/* Select the transport before any endpoint probe, not after it faults. */
+	if (fgIsBusAccessFailed || fgIsMcuOff || ad->fgIsFwOwn ||
+	    ad->rAcpiState == ACPI_STATE_D3
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+	    || READ_ONCE(ad->prGlueInfo->rHifInfo.fgPciSuspending)
+	    || ad->prGlueInfo->rHifInfo.fgPciOwnPending
+#endif
+	   )
+		goto start_dump_via_bt;
 #if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
 	if (debug_ops && debug_ops->checkDumpViaBt)
 		dumpViaBt = debug_ops->checkDumpViaBt();
-	if (readable == FALSE || dumpViaBt)
-		goto start_dump_via_bt;
-#else
-	if (readable == FALSE)
+	if (dumpViaBt)
 		goto start_dump_via_bt;
 #endif
+	if (debug_ops && debug_ops->dumpPcieStatus)
+		readable = debug_ops->dumpPcieStatus(ad->prGlueInfo);
+	if (readable == FALSE)
+		goto start_dump_via_bt;
 
 #if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
 	mt6639_dumpConninfraBus(ad, FALSE);

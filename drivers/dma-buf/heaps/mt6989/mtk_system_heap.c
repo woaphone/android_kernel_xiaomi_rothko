@@ -275,6 +275,7 @@ static int fill_buffer_info(struct system_heap_buffer *buffer,
 
 	ret = copy_sg_table(table, new_table);
 	if (ret) {
+		sg_free_table(new_table);
 		kfree(new_table);
 		return ret;
 	}
@@ -282,6 +283,7 @@ static int fill_buffer_info(struct system_heap_buffer *buffer,
 	if (!cache_data) {
 		cache_data = kzalloc(sizeof(*cache_data), GFP_KERNEL);
 		if (!cache_data) {
+			sg_free_table(new_table);
 			kfree(new_table);
 			return -ENOMEM;
 		}
@@ -291,7 +293,7 @@ static int fill_buffer_info(struct system_heap_buffer *buffer,
 
 	cache_data->mapped_table[dom_id] = new_table;
 	cache_data->mapped[dom_id] = true;
-	cache_data->dev_info[dom_id].dev = a->dev;
+	cache_data->dev_info[dom_id].dev = get_device(a->dev);
 	cache_data->dev_info[dom_id].direction = dir;
 	/* TODO: check map_attrs affect??? */
 	cache_data->dev_info[dom_id].map_attrs = a->dma_map_attrs;
@@ -344,12 +346,16 @@ static void system_heap_detach(struct dma_buf *dmabuf,
 	struct system_heap_buffer *buffer = dmabuf->priv;
 	struct dma_heap_attachment *a = attachment->priv;
 
-	if (a->mapped)
-		system_heap_unmap_cached(attachment, a->table, a->direction);
+	bool was_mapped;
 
 	mutex_lock(&buffer->lock);
 	list_del(&a->list);
+	was_mapped = a->mapped;
+	a->mapped = false;
 	mutex_unlock(&buffer->lock);
+
+	if (was_mapped)
+		system_heap_unmap_cached(attachment, a->table, a->direction);
 
 	sg_free_table(a->table);
 	kfree(a->table);
@@ -428,6 +434,7 @@ static struct sg_table *mtk_mm_heap_map_dma_buf(struct dma_buf_attachment *attac
 	ret = fill_buffer_info(buffer, table,
 			       attachment, direction, tab_id, dom_id);
 	if (ret) {
+		dma_unmap_sgtable(attachment->dev, table, direction, attr);
 		mutex_unlock(&buffer->map_lock);
 		return ERR_PTR(ret);
 	}
@@ -757,7 +764,7 @@ static void system_heap_buf_free(struct mtk_deferred_freelist_item *item,
 			__free_pages(page, compound_order(page));
 		} else {
 			for (j = 0; j < NUM_ORDERS; j++) {
-				if (compound_order(page) == orders[j])
+				if (compound_order(page) == mtk_dmabuf_orders[j])
 					break;
 			}
 			if (j < NUM_ORDERS) {
@@ -824,6 +831,8 @@ static void mtk_mm_heap_dma_buf_release(struct dma_buf *dmabuf)
 				continue;
 
 			dma_unmap_sgtable(dev_info.dev, table, dev_info.direction, attrs);
+			put_device(dev_info.dev);
+			cache_data->dev_info[k].dev = NULL;
 			cache_data->mapped[k] = false;
 			sg_free_table(table);
 			kfree(table);
@@ -872,7 +881,7 @@ static void system_heap_dma_buf_release(struct dma_buf *dmabuf)
 		page = sg_page(sg);
 
 		for (j = 0; j < NUM_ORDERS; j++) {
-			if (compound_order(page) == orders[j])
+			if (compound_order(page) == mtk_dmabuf_orders[j])
 				break;
 		}
 		if (j < NUM_ORDERS) {
@@ -1071,9 +1080,9 @@ static struct page *alloc_largest_available(unsigned long size,
 	int i;
 
 	for (i = 0; i < NUM_ORDERS; i++) {
-		if (size <  (PAGE_SIZE << orders[i]))
+		if (size <  (PAGE_SIZE << mtk_dmabuf_orders[i]))
 			continue;
-		if (max_order < orders[i])
+		if (max_order < mtk_dmabuf_orders[i])
 			continue;
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL)
 		if (boost_pool) {
@@ -1093,7 +1102,7 @@ static struct page *alloc_largest_available(unsigned long size,
 				page_pools[i]->need_refill(page_pools[i]))
 				wake_up_process(page_pools[i]->refill_kthread);
 		} else {
-			page = alloc_pages(order_flags[i], orders[i]);
+			page = alloc_pages(order_flags[i], mtk_dmabuf_orders[i]);
 		}
 
 		return page;
@@ -1111,7 +1120,7 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	struct system_heap_buffer *buffer;
 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 	unsigned long size_remaining = len;
-	unsigned int max_order = orders[0];
+	unsigned int max_order = mtk_dmabuf_orders[0];
 	struct dma_buf *dmabuf;
 	struct sg_table *table;
 	struct scatterlist *sg;
@@ -1454,9 +1463,9 @@ static int mtk_heap_create(const char *name, const struct dma_heap_ops *ops,
 {
 	struct dma_heap_export_info exp_info;
 	struct mtk_heap_priv_info *heap_priv;
-	struct mtk_heap_priv_info *heap_priv_uncache;
+	struct mtk_heap_priv_info *heap_priv_uncache = NULL;
 	struct dma_heap *heap;
-	char *name_uncache;
+	char *name_uncache = NULL;
 	int ret;
 
 	heap_priv = kzalloc(sizeof(*heap_priv), GFP_KERNEL);
@@ -1465,15 +1474,28 @@ static int mtk_heap_create(const char *name, const struct dma_heap_ops *ops,
 		goto out;
 	}
 
+	if (uncached) {
+		name_uncache = kasprintf(GFP_KERNEL, "%s-uncached", name);
+		if (!name_uncache) {
+			ret = -ENOMEM;
+			goto out_free_heap;
+		}
+		heap_priv_uncache = kzalloc(sizeof(*heap_priv), GFP_KERNEL);
+		if (!heap_priv_uncache) {
+			ret = -ENOMEM;
+			goto out_free_heap_1;
+		}
+	}
+
 	exp_info.priv = heap_priv;
 	exp_info.name = name;
 	exp_info.ops = ops;
 
 	if (pool) {
-		heap_priv->page_pools = dynamic_page_pools_create(orders, NUM_ORDERS);
+		heap_priv->page_pools = dynamic_page_pools_create(mtk_dmabuf_orders, NUM_ORDERS);
 		if (IS_ERR(heap_priv->page_pools)) {
 			ret = -ENOMEM;
-			goto out_free_heap;
+			goto out_free_heap_2;
 		}
 	}
 	heap_priv->uncached = false;
@@ -1484,9 +1506,13 @@ static int mtk_heap_create(const char *name, const struct dma_heap_ops *ops,
 		ret = -ENOMEM;
 		goto out_free_pools;
 	}
+	/* Once dma_heap_add() succeeds, heap_priv and page_pools are permanently live. */
 	ret = set_heap_dev_dma(dma_heap_get_dev(heap));
-	if (ret)
-		goto out_free_pools;
+	if (ret) {
+		kfree(heap_priv_uncache);
+		kfree(name_uncache);
+		goto out;
+	}
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL)
 	if (strcmp(name, "mtk_mm") == 0) {
@@ -1504,17 +1530,6 @@ static int mtk_heap_create(const char *name, const struct dma_heap_ops *ops,
 	pr_info("%s add heap[%s] success\n", __func__, exp_info.name);
 	/* Add uncached heap if need */
 	if (uncached) {
-		name_uncache = kasprintf(GFP_KERNEL, "%s-uncached", name);
-		if (!name_uncache) {
-			ret = -ENOMEM;
-			goto out_free_pools;
-		}
-		heap_priv_uncache = kzalloc(sizeof(*heap_priv), GFP_KERNEL);
-		if (!heap_priv_uncache) {
-			ret = -ENOMEM;
-			goto out_free_heap_1;
-		}
-
 		exp_info.priv = heap_priv_uncache;
 		exp_info.name = name_uncache;
 		exp_info.ops = ops;
@@ -1526,12 +1541,14 @@ static int mtk_heap_create(const char *name, const struct dma_heap_ops *ops,
 		heap = dma_heap_add(&exp_info);
 		if (IS_ERR(heap)) {
 			ret = -ENOMEM;
-			goto out_free_heap_2;
+			kfree(heap_priv_uncache);
+			kfree(name_uncache);
+			goto out;
 		}
 
 		ret = set_heap_dev_dma(dma_heap_get_dev(heap));
 		if (ret)
-			goto out_free_heap_2;
+			goto out;
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL)
 		if (strcmp(name_uncache, "mtk_mm-uncached") == 0) {
@@ -1554,12 +1571,12 @@ static int mtk_heap_create(const char *name, const struct dma_heap_ops *ops,
 
 	return 0;
 
+out_free_pools:
+	dynamic_page_pools_free(heap_priv->page_pools, NUM_ORDERS);
 out_free_heap_2:
 	kfree(heap_priv_uncache);
 out_free_heap_1:
 	kfree(name_uncache);
-out_free_pools:
-	dynamic_page_pools_free(heap_priv->page_pools, NUM_ORDERS);
 out_free_heap:
 	kfree(heap_priv);
 out:
@@ -1652,7 +1669,7 @@ static int mtk_system_heap_create(void)
 	// smmu support 4K/2M/1G granule
 	smmu_v3_enable = smmu_v3_enabled();
 	if (smmu_v3_enable)
-		orders[0] = 9;
+		mtk_dmabuf_orders[0] = 9;
 
 	ret = mtk_dmabuf_page_pool_init_shrinker();
 	if (ret)

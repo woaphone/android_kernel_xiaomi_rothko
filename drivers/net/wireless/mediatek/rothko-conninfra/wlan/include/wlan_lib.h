@@ -189,6 +189,13 @@
 #define WLAN_OID_TIMEOUT_THRESHOLD_IN_RESETTING		300
 
 #define WLAN_OID_NO_ACK_THRESHOLD			3
+/*
+ * Hard ceiling for consecutive OID timeouts.  Each timeout costs 2 s and
+ * any response from the chip clears the count, so reaching this means the
+ * firmware has not answered for 12 s straight.  Past it the driver only
+ * logs and keeps timing out, leaving Wi-Fi dead until it is toggled.
+ */
+#define WLAN_OID_NO_ACK_RESET_THRESHOLD		6
 
 
 /* If not setting the priority, 0 is the default */

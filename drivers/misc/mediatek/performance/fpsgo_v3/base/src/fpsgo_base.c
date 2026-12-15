@@ -1184,6 +1184,7 @@ void fpsgo_delete_render_info(int pid,
 	fpsgo_base2fbt_item_del(data->p_blc, data->dep_arr, data);
 	data->p_blc = NULL;
 	data->dep_arr = NULL;
+	fpsgo_ux_reset(data);
 
 	if (fpsgo_base_is_finished(data))
 		delete = 1;
@@ -2048,6 +2049,7 @@ void fpsgo_clear(void)
 		iter->p_blc = NULL;
 		iter->dep_arr = NULL;
 		n = rb_first(&render_pid_tree);
+		fpsgo_ux_reset(iter);
 
 		if (fpsgo_base_is_finished(iter))
 			delete = 1;

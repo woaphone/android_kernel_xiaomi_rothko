@@ -77,8 +77,8 @@ static int sensor_list_seq_get_list(struct sensor_info *list,
 	}
 
 	spin_lock_irqsave(&rx_notify_lock, flags);
-	if (rx_notify.sequence != notify.sequence &&
-	    rx_notify.sensor_type != notify.sensor_type &&
+	if (rx_notify.sequence != notify.sequence ||
+	    rx_notify.sensor_type != notify.sensor_type ||
 	    rx_notify.command != notify.command) {
 		pr_err("reply fail\n");
 		spin_unlock_irqrestore(&rx_notify_lock, flags);
@@ -104,7 +104,9 @@ static int sensor_list_seq_get_list(struct sensor_info *list,
 		}
 		if (info.sensor_type >= SENSOR_TYPE_SENSOR_MAX ||
 				!info.sensor_type || !info.gain) {
-			pr_err("read wrong sensor info\n");
+			pr_err("read wrong sensor info: type=%u gain=%u name=%.*s\n",
+			       info.sensor_type, info.gain,
+			       (int)sizeof(info.name), info.name);
 			continue;
 		}
 		list[i].sensor_type = info.sensor_type;

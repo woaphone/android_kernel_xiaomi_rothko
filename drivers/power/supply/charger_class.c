@@ -800,6 +800,16 @@ int charger_dev_enable_hidden_mode(struct charger_device *charger_dev, bool en)
 }
 EXPORT_SYMBOL(charger_dev_enable_hidden_mode);
 
+int charger_dev_set_boost_voltage_limit(struct charger_device *chg_dev, u32 uv)
+{
+	if (chg_dev != NULL && chg_dev->ops != NULL &&
+		chg_dev->ops->set_boost_voltage_limit)
+		return chg_dev->ops->set_boost_voltage_limit(chg_dev, uv);
+
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL(charger_dev_set_boost_voltage_limit);
+
 #ifdef OPLUS_FEATURE_CHG_BASIC
 int charger_dev_enable_ship_mode(struct charger_device *charger_dev)
 {
@@ -811,15 +821,6 @@ int charger_dev_enable_ship_mode(struct charger_device *charger_dev)
 }
 EXPORT_SYMBOL(charger_dev_enable_ship_mode);
 
-int charger_dev_set_boost_voltage_limit(struct charger_device *chg_dev, u32 uv)
-{
-	if (chg_dev != NULL && chg_dev->ops != NULL &&
-		chg_dev->ops->set_boost_voltage_limit)
-		return chg_dev->ops->set_boost_voltage_limit(chg_dev, uv);
-
-	return -EOPNOTSUPP;
-}
-EXPORT_SYMBOL(charger_dev_set_boost_voltage_limit);
 
 int charger_dev_set_pr_swap_state(struct charger_device *chg_dev, bool state)
 {

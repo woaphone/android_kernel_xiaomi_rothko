@@ -4721,6 +4721,11 @@ int bt_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 		 */
 		u8 new_soc_hd[] = { 0x03, 0x00, 0x00, 0x00, 0x00};
 
+		if (skb->len < 4) {
+			BTMTK_ERR("%s: invalid SCO TX skb len %u", __func__, skb->len);
+			ret = -EINVAL;
+			goto exit;
+		}
 		BTMTK_INFO_RAW(skb->data, skb->len, "%s: VTS TX before rearrange[%d]:",
 					__func__, skb->len);
 
@@ -4867,6 +4872,12 @@ static void btmtk_rx_work(struct work_struct *work)
 			 * original:  03 AA BB   LL 	  PP PP PP
 			 */
 			u8 original_soc_hd[] = { 0x00, 0x00, 0x00 };
+
+			if (skb->len < 4) {
+				BTMTK_ERR("%s: invalid SCO RX skb len %u", __func__, skb->len);
+				kfree_skb(skb);
+				continue;
+			}
 			original_soc_hd[0] = skb->data[0];
 			original_soc_hd[1] = skb->data[3];
 			original_soc_hd[2] = skb->data[1] - 2;

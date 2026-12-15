@@ -545,7 +545,7 @@ static int ultra_vsync_notify(struct subdrv_ctx *ctx, unsigned int sof_cnt)
 
 	sensor_output_cnt = (subdrv_i2c_rd_u8(ctx, 0x4848) << 8);
 	sensor_output_cnt |= subdrv_i2c_rd_u8(ctx, 0x4849);
-	DRV_LOG_MUST(ctx, "sensormode(%d) sof_cnt(%d) sensor_output_cnt(%d)\n",
+	DRV_LOG(ctx, "sensormode(%d) sof_cnt(%d) sensor_output_cnt(%d)\n",
 		ctx->current_scenario_id, sof_cnt, sensor_output_cnt);
 	return 0;
 };

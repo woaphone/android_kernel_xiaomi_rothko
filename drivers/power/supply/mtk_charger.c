@@ -1253,6 +1253,8 @@ static ssize_t ADC_Charger_Voltage_show(struct device *dev,
 	struct mtk_charger *pinfo = dev->driver_data;
 	int vbus = get_vbus(pinfo); /* mV */
 
+	if (vbus < 0)
+		return vbus;
 	chr_err("%s: %d\n", __func__, vbus);
 	return sprintf(buf, "%d\n", vbus);
 }
@@ -2218,11 +2220,12 @@ EXPORT_SYMBOL(mtk_chg_enable_vbus_ovp);
 /* return false if vbus is over max_charger_voltage */
 static bool mtk_chg_check_vbus(struct mtk_charger *info)
 {
-	int vchr = 0;
+	int vchr = get_vbus(info); /* mV */
 
-	vchr = get_vbus(info) * 1000; /* uV */
-	if (vchr > info->data.max_charger_voltage) {
-		chr_err("%s: vbus(%d mV) > %d mV\n", __func__, vchr / 1000,
+	if (vchr < 0)
+		return false;
+	if ((s64)vchr * 1000 > info->data.max_charger_voltage) {
+		chr_err("%s: vbus(%d mV) > %d mV\n", __func__, vchr,
 			info->data.max_charger_voltage / 1000);
 		return false;
 	}
@@ -2232,15 +2235,16 @@ static bool mtk_chg_check_vbus(struct mtk_charger *info)
 static void mtk_battery_notify_VCharger_check(struct mtk_charger *info)
 {
 #if defined(BATTERY_NOTIFY_CASE_0001_VCHARGER)
-	int vchr = 0;
+	int vchr = get_vbus(info); /* mV */
 
-	vchr = get_vbus(info) * 1000; /* uV */
-	if (vchr < info->data.max_charger_voltage)
+	if (vchr < 0)
+		return;
+	if ((s64)vchr * 1000 < info->data.max_charger_voltage)
 		info->notify_code &= ~CHG_VBUS_OV_STATUS;
 	else {
 		info->notify_code |= CHG_VBUS_OV_STATUS;
 		chr_err("[BATTERY] charger_vol(%d mV) > %d mV\n",
-			vchr / 1000, info->data.max_charger_voltage / 1000);
+			vchr, info->data.max_charger_voltage / 1000);
 		mtk_chgstat_notify(info);
 	}
 #endif
@@ -2432,7 +2436,7 @@ static void mtk_chg_get_tchg(struct mtk_charger *info)
 	}
 }
 
-static void charger_check_status(struct mtk_charger *info)
+static void charger_check_status(struct mtk_charger *info, bool temperature_valid)
 {
 	bool charging = true;
 	bool chg_dev_chgen = true;
@@ -2446,6 +2450,10 @@ static void charger_check_status(struct mtk_charger *info)
 	temperature = info->battery_temp;
 	thermal = &info->thermal;
 	uisoc = get_uisoc(info);
+	if (!temperature_valid) {
+		charging = false;
+		goto stop_charging;
+	}
 
 	info->setting.vbat_mon_en = true;
 	if (info->enable_sw_jeita == true || info->enable_vbat_mon != true ||
@@ -2769,8 +2777,14 @@ static bool charger_init_algo(struct mtk_charger *info)
 	return true;
 }
 
+enum mtk_pp_request {
+	MTK_PP_SET,
+	MTK_PP_ATTACH,
+	MTK_PP_RETRY,
+};
+
 static int mtk_charger_force_disable_power_path(struct mtk_charger *info,
-	int idx, bool disable);
+	int idx, bool disable, enum mtk_pp_request request);
 static int mtk_charger_plug_out(struct mtk_charger *info)
 {
 	struct charger_data *pdata1 = &info->chg_data[CHG1_SETTING];
@@ -2800,7 +2814,7 @@ static int mtk_charger_plug_out(struct mtk_charger *info)
 	charger_dev_set_input_current(info->chg1_dev, 100000);
 	charger_dev_set_mivr(info->chg1_dev, info->data.min_charger_voltage);
 	charger_dev_plug_out(info->chg1_dev);
-	mtk_charger_force_disable_power_path(info, CHG1_SETTING, true);
+	mtk_charger_force_disable_power_path(info, CHG1_SETTING, true, MTK_PP_SET);
 
 	if (info->enable_vbat_mon)
 		charger_dev_enable_6pin_battery_charging(info->chg1_dev, false);
@@ -2847,9 +2861,7 @@ static int mtk_charger_plug_in(struct mtk_charger *info,
 	info->sc.disable_in_this_plug = false;
 
 	charger_dev_plug_in(info->chg1_dev);
-	mtk_charger_force_disable_power_path(info, CHG1_SETTING, false);
-
-	return 0;
+	return mtk_charger_force_disable_power_path(info, CHG1_SETTING, false, MTK_PP_ATTACH);
 }
 
 static bool mtk_is_charger_on(struct mtk_charger *info)
@@ -2869,15 +2881,18 @@ static bool mtk_is_charger_on(struct mtk_charger *info)
 			mutex_unlock(&info->cable_out_lock);
 		}
 	} else {
-		if (info->chr_type != chr_type)
-			mtk_charger_plug_in(info, chr_type);
-
 		if (info->cable_out_cnt > 0) {
 			mtk_charger_plug_out(info);
-			mtk_charger_plug_in(info, chr_type);
 			mutex_lock(&info->cable_out_lock);
 			info->cable_out_cnt = 0;
 			mutex_unlock(&info->cable_out_lock);
+		}
+		if (info->chr_type != chr_type) {
+			if (mtk_charger_plug_in(info, chr_type))
+				return false;
+		} else if (READ_ONCE(info->plug_in_pp_pending) &&
+			   mtk_charger_force_disable_power_path(info, CHG1_SETTING, false, MTK_PP_RETRY)) {
+			return false;
 		}
 	}
 
@@ -2994,7 +3009,7 @@ static int charger_routine_thread(void *arg)
 	unsigned long flags;
 	unsigned int init_times = 3;
 	static bool is_module_init_done;
-	bool is_charger_on;
+	bool is_charger_on, temperature_valid;
 	int ret;
 	int vbat_min = 0;
 	int vbat_max = 0;
@@ -3035,7 +3050,11 @@ static int charger_routine_thread(void *arg)
 		spin_unlock_irqrestore(&info->slock, flags);
 		info->charger_thread_timeout = false;
 
-		info->battery_temp = get_battery_temperature(info);
+		ret = get_battery_temperature(info, &info->battery_temp);
+		temperature_valid = !ret;
+		if (ret)
+			dev_warn_ratelimited(&info->pdev->dev,
+					     "cannot read charger battery temperature: %d\n", ret);
 		ret = charger_dev_get_adc(info->chg1_dev,
 			ADC_CHANNEL_VBAT, &vbat_min, &vbat_max);
 		if (ret < 0)
@@ -3062,13 +3081,13 @@ static int charger_routine_thread(void *arg)
 
 		check_battery_exist(info);
 		check_dynamic_mivr(info);
-		charger_check_status(info);
+		charger_check_status(info, temperature_valid);
 		mtk_check_ta_status(info);
 		kpoc_power_off_check(info);
 
 		{
-			bool allowed = !is_disable_charger(info) && is_charger_on &&
-				       info->can_charging;
+			bool allowed = temperature_valid && !is_disable_charger(info) &&
+				       is_charger_on && info->can_charging;
 
 			if (!rothko_pd_cp_poll(info, allowed) && allowed) {
 				if (info->algo.do_algorithm)
@@ -3441,6 +3460,8 @@ static int psy_charger_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = get_vbus(info);
+		if (val->intval < 0)
+			return val->intval;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		val->intval = info->chg_data[idx].junction_temp_max * 10;
@@ -3516,7 +3537,6 @@ static int mtk_charger_enable_power_path(struct mtk_charger *info,
 	}
 
 	mutex_lock(&info->pp_lock[idx]);
-	info->enable_pp[idx] = en;
 
 	if (info->force_disable_pp[idx])
 		goto out;
@@ -3534,12 +3554,15 @@ static int mtk_charger_enable_power_path(struct mtk_charger *info,
 	pr_info("%s: enable power path = %d\n", __func__, en);
 	ret = charger_dev_enable_powerpath(chg_dev, en);
 out:
+	if (!ret)
+		info->enable_pp[idx] = en;
 	mutex_unlock(&info->pp_lock[idx]);
+	put_device(&chg_dev->dev);
 	return ret;
 }
 
 static int mtk_charger_force_disable_power_path(struct mtk_charger *info,
-	int idx, bool disable)
+	int idx, bool disable, enum mtk_pp_request request)
 {
 	int ret = 0;
 	struct charger_device *chg_dev = NULL;
@@ -3565,14 +3588,24 @@ static int mtk_charger_force_disable_power_path(struct mtk_charger *info,
 
 	mutex_lock(&info->pp_lock[idx]);
 
+	if (request == MTK_PP_RETRY && !info->plug_in_pp_pending)
+		goto out;
 	if (disable == info->force_disable_pp[idx])
 		goto out;
 
-	info->force_disable_pp[idx] = disable;
 	ret = charger_dev_enable_powerpath(chg_dev,
-		info->force_disable_pp[idx] ? false : info->enable_pp[idx]);
+		disable ? false : info->enable_pp[idx]);
+	if (!ret)
+		info->force_disable_pp[idx] = disable;
 out:
+	if (idx == CHG1_SETTING && (request != MTK_PP_SET || !ret))
+		WRITE_ONCE(info->plug_in_pp_pending, ret != 0);
+	if (ret)
+		dev_warn_ratelimited(&info->pdev->dev,
+				     "power path %d disable=%d request=%d failed: %d\n",
+				     idx, disable, request, ret);
 	mutex_unlock(&info->pp_lock[idx]);
+	put_device(&chg_dev->dev);
 	return ret;
 }
 
@@ -3581,7 +3614,7 @@ static int psy_charger_set_property(struct power_supply *psy,
 			const union power_supply_propval *val)
 {
 	struct mtk_charger *info;
-	int idx;
+	int idx, ret;
 
 	chr_err("%s: prop:%d %d\n", __func__, psp, val->intval);
 
@@ -3605,7 +3638,7 @@ static int psy_charger_set_property(struct power_supply *psy,
 		idx = HVDVCHG2_SETTING;
 	else {
 		chr_err("%s fail\n", __func__);
-		return 0;
+		return -EINVAL;
 	}
 
 	switch (psp) {
@@ -3624,16 +3657,14 @@ static int psy_charger_set_property(struct power_supply *psy,
 			val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
-		if (val->intval > 0)
-			mtk_charger_enable_power_path(info, idx, false);
-		else
-			mtk_charger_enable_power_path(info, idx, true);
+		ret = mtk_charger_enable_power_path(info, idx, val->intval <= 0);
+		if (ret)
+			return ret;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
-		if (val->intval > 0)
-			mtk_charger_force_disable_power_path(info, idx, true);
-		else
-			mtk_charger_force_disable_power_path(info, idx, false);
+		ret = mtk_charger_force_disable_power_path(info, idx, val->intval > 0, MTK_PP_SET);
+		if (ret)
+			return ret;
 		break;
 	default:
 		return -EINVAL;
@@ -4057,7 +4088,7 @@ static int mtk_charger_probe(struct platform_device *pdev)
 	/* 8 = KERNEL_POWER_OFF_CHARGING_BOOT */
 	/* 9 = LOW_POWER_OFF_CHARGING_BOOT */
 	if (info != NULL && info->bootmode != 8 && info->bootmode != 9)
-		mtk_charger_force_disable_power_path(info, CHG1_SETTING, true);
+		mtk_charger_force_disable_power_path(info, CHG1_SETTING, true, MTK_PP_SET);
 
 	kthread_run(charger_routine_thread, info, "charger_thread");
 

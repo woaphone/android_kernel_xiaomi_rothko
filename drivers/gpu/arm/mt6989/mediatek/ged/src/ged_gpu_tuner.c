@@ -234,10 +234,10 @@ static ssize_t custom_hint_set_store(struct kobject *kobj,
 		else
 			ret = ged_gpu_tuner_hint_restore(packagename, feature);
 
-		len = strlen(packagename);
-		strncpy(gpu_tuner_last_custom_hint.packagename,
-			packagename, len);
-		strncpy(gpu_tuner_last_custom_hint.cmd, cmd, strlen(cmd));
+		strscpy(gpu_tuner_last_custom_hint.packagename,
+			packagename, sizeof(gpu_tuner_last_custom_hint.packagename));
+		strscpy(gpu_tuner_last_custom_hint.cmd,
+			cmd, sizeof(gpu_tuner_last_custom_hint.cmd));
 
 		gpu_tuner_last_custom_hint.feature = feature;
 		gpu_tuner_last_custom_hint.value = value;
@@ -406,10 +406,8 @@ GED_ERROR ged_gpu_tuner_hint_set(
 				goto ERROR;
 			}
 
-			memset(item->status.packagename, 0, BUF_LEN);
-				len = strlen(packagename);
-
-			strncpy(item->status.packagename, packagename, len);
+			strscpy(item->status.packagename, packagename,
+				sizeof(item->status.packagename));
 			item->status.feature = item->status.value = 0;
 			memset(item->status.cmd, 0, BUF_LEN);
 		}

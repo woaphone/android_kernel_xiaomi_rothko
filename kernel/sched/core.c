@@ -8004,6 +8004,10 @@ keep_resched:
 		 * changes to task_struct made by pick_next_task().
 		 */
 		RCU_INIT_POINTER(rq->curr, next);
+		/* Re-evaluate after the first runnable task or the idle task is current. */
+		if (IS_ENABLED(CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT) &&
+		    (prev == rq->idle || next == rq->idle))
+			sugov_ext_idle_transition(rq, next == rq->idle);
 
 		/*
 		 * The membarrier system call requires each architecture

@@ -20,8 +20,9 @@
 #include "mtk-smi-dbg.h"
 #include "tinysys-scmi.h"
 #include "vcp_status.h"
-#include "clk-mtk.h"
+#include "clk-mt6989-mtk.h"
 #include "mtk-pd-chk.h"
+#include "mtk-mminfra-debug.h"
 
 #if IS_ENABLED(CONFIG_MTK_AEE_FEATURE)
 #include <mt-plat/aee.h>
@@ -163,7 +164,7 @@ static void do_mminfra_bkrs(bool is_restore)
 	}
 }
 
-static void mminfra_clk_set(bool is_enable)
+static int mminfra_clk_set(bool is_enable)
 {
 	int err = 0;
 	int i, j;
@@ -179,7 +180,7 @@ static void mminfra_clk_set(bool is_enable)
 				pr_notice("mminfra clk(%d) enable fail:%d\n", i, err);
 				for (j = i - 1; j >= 0; j--)
 					clk_disable_unprepare(mminfra_clk[j]);
-				return;
+				return err;
 			}
 		}
 	} else {
@@ -190,6 +191,7 @@ static void mminfra_clk_set(bool is_enable)
 				pr_notice("mminfra clk(%d) null\n", i);
 		}
 	}
+	return 0;
 }
 
 static bool is_mminfra_power_on(void)
@@ -284,9 +286,12 @@ static int mtk_mminfra_pd_callback(struct notifier_block *nb,
 	u32 val;
 
 	if (flags == GENPD_NOTIFY_ON) {
-		count = atomic_inc_return(&clk_ref_cnt);
 		if (!no_sleep_pd_cb) {
-			mminfra_clk_set(true);
+			if (mminfra_clk_set(true)) {
+				pr_notice("%s: mminfra_clk_set enable failed\n", __func__);
+				return NOTIFY_BAD;
+			}
+			count = atomic_inc_return(&clk_ref_cnt);
 			mminfra_cg_check(true);
 			if (mminfra_bkrs) {
 				/* avoid suspend/resume fail when mminfra debug
@@ -298,18 +303,22 @@ static int mtk_mminfra_pd_callback(struct notifier_block *nb,
 			}
 			cmdq_util_mmuen_devapc_disable();
 			test_base = ioremap(bkrs_reg_pa, 4);
-			val = readl_relaxed(test_base);
-			if (val != bk_val) {
-				pr_notice("%s: HRE restore failed %#x=%x\n",
-					__func__, bkrs_reg_pa, val);
+			if (test_base) {
+				val = readl_relaxed(test_base);
+				if (val != bk_val) {
+					pr_notice("%s: HRE restore failed %#x=%x\n",
+						__func__, bkrs_reg_pa, val);
 #if IS_ENABLED(CONFIG_MTK_AEE_FEATURE)
-				aee_kernel_warning("mminfra",
-					"HRE restore failed %#x=%x, bk_val=%x\n",
-					bkrs_reg_pa, val, bk_val);
+					aee_kernel_warning("mminfra",
+						"HRE restore failed %#x=%x, bk_val=%x\n",
+						bkrs_reg_pa, val, bk_val);
 #endif
-				BUG_ON(1);
+					BUG_ON(1);
+				}
+				iounmap(test_base);
+			} else {
+				pr_notice("%s: ioremap %#x failed\n", __func__, bkrs_reg_pa);
 			}
-			iounmap(test_base);
 			if (!skip_apsrc) {
 				writel(0x20002, dbg->gce_base + GCE_GCTL_VALUE);
 				pr_notice("%s: enable gce apsrc: %#x=%#x\n",
@@ -317,6 +326,8 @@ static int mtk_mminfra_pd_callback(struct notifier_block *nb,
 					readl(dbg->gce_base + GCE_GCTL_VALUE));
 			}
 			mtk_mminfra_gce_sram_en();
+		} else {
+			count = atomic_inc_return(&clk_ref_cnt);
 		}
 		if (dbg->spm_base && dbg->mm_mtcmos_mask && dbg->vlp_base) {
 			if ((readl(dbg->spm_base+0xea8) & dbg->mm_mtcmos_mask)
@@ -328,6 +339,8 @@ static int mtk_mminfra_pd_callback(struct notifier_block *nb,
 		if (!no_sleep_pd_cb)
 			pr_notice("%s: enable clk ref_cnt=%d\n", __func__, count);
 	} else if (flags == GENPD_NOTIFY_PRE_OFF) {
+		if (atomic_read(&clk_ref_cnt) <= 0)
+			return NOTIFY_OK;
 		if (!no_sleep_pd_cb) {
 			if (!skip_apsrc) {
 				writel(0, dbg->gce_base + GCE_GCTL_VALUE);
@@ -336,10 +349,14 @@ static int mtk_mminfra_pd_callback(struct notifier_block *nb,
 					readl(dbg->gce_base + GCE_GCTL_VALUE));
 			}
 			test_base = ioremap(bkrs_reg_pa, 4);
-			bk_val = readl_relaxed(test_base);
+			if (test_base) {
+				bk_val = readl_relaxed(test_base);
+				iounmap(test_base);
+			} else {
+				pr_notice("%s: ioremap %#x failed\n", __func__, bkrs_reg_pa);
+			}
 			if (mminfra_bkrs)
 				do_mminfra_bkrs(false);
-			iounmap(test_base);
 			count = atomic_read(&clk_ref_cnt);
 			if (count != 1) {
 				pr_notice("%s: wrong clk ref_cnt=%d in PRE_OFF\n",
@@ -375,6 +392,10 @@ static int mminfra_voter_mon(void *data)
 	pr_notice("%s set mm pwr on\n", __func__);
 	pm_runtime_get(dbg->comm_dev[0]);
 	voter_addr = ioremap(dbg->mm_voter_base, 0x4);
+	if (!voter_addr) {
+		pm_runtime_put(dbg->comm_dev[0]);
+		return -ENOMEM;
+	}
 	while (!kthread_should_stop()) {
 		val = readl(voter_addr);
 		for(bit = 0; bit < 32; bit++) {
@@ -428,7 +449,7 @@ static int mminfra_power_mon(void *data)
 }
 #endif
 
-int mminfra_scmi_test(const char *val, const struct kernel_param *kp)
+static int mminfra_scmi_test(const char *val, const struct kernel_param *kp)
 {
 	int ret, arg0;
 	unsigned int test_case;
@@ -465,7 +486,7 @@ static struct kernel_param_ops scmi_test_ops = {
 module_param_cb(scmi_test, &scmi_test_ops, NULL, 0644);
 MODULE_PARM_DESC(scmi_test, "scmi test");
 
-int mminfra_ut(const char *val, const struct kernel_param *kp)
+static int mminfra_ut(const char *val, const struct kernel_param *kp)
 {
 #if IS_ENABLED(CONFIG_MTK_MMINFRA_DEBUG)
 	int ret, arg0;
@@ -536,7 +557,7 @@ module_param_cb(mminfra_ut, &mminfra_ut_ops, NULL, 0644);
 MODULE_PARM_DESC(mminfra_ut, "mminfra ut");
 
 
-int mminfra_log(const char *val, const struct kernel_param *kp)
+static int mminfra_log(const char *val, const struct kernel_param *kp)
 {
 	int ret;
 	unsigned int test_case;
@@ -689,7 +710,7 @@ static int mminfra_smi_dbg_cb(struct notifier_block *nb,
 
 void mtk_mminfra_off_gipc(void)
 {
-	if (vcp_gipc) {
+	if (vcp_gipc && dbg && dbg->vcp_gipc_in_set) {
 		writel(MM_INFRA_OFF, dbg->vcp_gipc_in_set);
 		pr_notice("VCP_GIPC_IN_SET = 0x%x\n", readl(dbg->vcp_gipc_in_set));
 	}
@@ -767,9 +788,25 @@ static int mminfra_debug_probe(struct platform_device *pdev)
 	u32 comm_id, vlp_base_pa, spm_base_pa, tmp;
 	int ret = 0, i = 0, irq, comm_nr = 0, clk_nr = 0;
 
-	dbg = kzalloc(sizeof(*dbg), GFP_KERNEL);
+	dbg = devm_kzalloc(&pdev->dev, sizeof(*dbg), GFP_KERNEL);
 	if (!dbg)
 		return -ENOMEM;
+
+	node = pdev->dev.of_node;
+	of_property_for_each_string(node, "clock-names", prop, name) {
+		clk = devm_clk_get(&pdev->dev, name);
+		if (IS_ERR(clk)) {
+			dev_notice(&pdev->dev, "%s: clks of %s init failed (%ld)\n",
+				__func__, name, PTR_ERR(clk));
+			return PTR_ERR(clk);
+		}
+
+		if (clk_nr == MMINFRA_MAX_CLK_NUM) {
+			dev_notice(&pdev->dev, "%s: clk num is wrong\n", __func__);
+			return -EINVAL;
+		}
+		mminfra_clk[clk_nr++] = clk;
+	}
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res) {
@@ -790,9 +827,10 @@ static int mminfra_debug_probe(struct platform_device *pdev)
 
 		of_property_read_u32(node, "mediatek,common-id", &comm_id);
 		comm_pdev = of_find_device_by_node(node);
-		of_node_put(node);
-		if (!comm_pdev)
-			return -EINVAL;
+		if (!comm_pdev) {
+			of_node_put(node);
+			return -EPROBE_DEFER;
+		}
 		pr_notice("[mminfra] comm_id=%d, comm_nr=%d\n", comm_id, comm_nr);
 		dbg->comm_dev[comm_nr++] = &comm_pdev->dev;
 	}
@@ -878,22 +916,7 @@ static int mminfra_debug_probe(struct platform_device *pdev)
 	mtk_pd_notifier.notifier_call = mtk_mminfra_pd_callback;
 	ret = dev_pm_genpd_add_notifier(dev, &mtk_pd_notifier);
 
-	of_property_for_each_string(node, "clock-names", prop, name) {
-		clk = devm_clk_get(dev, name);
-		if (IS_ERR(clk)) {
-			dev_notice(dev, "%s: clks of %s init failed\n",
-				__func__, name);
-			ret = PTR_ERR(clk);
-			break;
-		}
-
-		if (clk_nr == MMINFRA_MAX_CLK_NUM) {
-			dev_notice(dev, "%s: clk num is wrong\n", __func__);
-			ret = -EINVAL;
-			break;
-		}
-		mminfra_clk[clk_nr++] = clk;
-	}
+	/* Clocks were already acquired before registering notifiers/IRQs. */
 	if (of_property_read_bool(node, "init-clk-on")) {
 		atomic_inc(&clk_ref_cnt);
 		if (!vcp_gipc)
@@ -919,11 +942,11 @@ static void mminfra_debug_shutdown(struct platform_device *pdev)
 static int mminfra_pm_prepare(struct device *dev)
 {
 	pr_notice("mminfra prepare\n");
-	if (vcp_gipc) {
-		mtk_clk_mminfra_hwv_power_ctrl_optional(true, CLK_MMINFRA_PWR_VOTE_BIT_MMINFRA);
+	if (vcp_gipc && dbg && dbg->vcp_gipc_in_set) {
+		mt6989_clk_mminfra_hwv_power_ctrl_optional(true, CLK_MMINFRA_PWR_VOTE_BIT_MMINFRA);
 		writel(MM_SYS_SUSPEND, dbg->vcp_gipc_in_set);
 		pr_notice("VCP_GIPC_IN_SET = 0x%x\n", readl(dbg->vcp_gipc_in_set));
-		mtk_clk_mminfra_hwv_power_ctrl_optional(false, CLK_MMINFRA_PWR_VOTE_BIT_MMINFRA);
+		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, CLK_MMINFRA_PWR_VOTE_BIT_MMINFRA);
 	}
 	return 0;
 }
@@ -931,15 +954,15 @@ static int mminfra_pm_prepare(struct device *dev)
 static void mminfra_pm_complete(struct device *dev)
 {
 	pr_notice("mminfra complete\n");
-	if (vcp_gipc) {
-		mtk_clk_mminfra_hwv_power_ctrl_optional(true, CLK_MMINFRA_PWR_VOTE_BIT_MMINFRA);
+	if (vcp_gipc && dbg && dbg->vcp_gipc_in_set) {
+		mt6989_clk_mminfra_hwv_power_ctrl_optional(true, CLK_MMINFRA_PWR_VOTE_BIT_MMINFRA);
 		pr_notice("mminfra mtcmos = 0x%x, hfrp mtcmos = 0x%x, done bits=0x%x\n",
 			readl(dbg->spm_base+0xea8), readl(dbg->spm_base+0xeac),
 			readl(dbg->vlp_base+0x91c));
 		pr_notice("mminfra dummy2 = 0x%x\n", readl(dbg->mminfra_base+0x408));
 		writel(MM_SYS_RESUME, dbg->vcp_gipc_in_set);
 		pr_notice("VCP_GIPC_IN_SET = 0x%x\n", readl(dbg->vcp_gipc_in_set));
-		mtk_clk_mminfra_hwv_power_ctrl_optional(false, CLK_MMINFRA_PWR_VOTE_BIT_MMINFRA);
+		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, CLK_MMINFRA_PWR_VOTE_BIT_MMINFRA);
 	}
 }
 

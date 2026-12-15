@@ -32,8 +32,8 @@ static gfp_t order_flags[] = {HIGH_ORDER_GFP, HIGH_ORDER_GFP, LOW_ORDER_GFP};
  * of order 0 pages can significantly improve the performance of many IOMMUs
  * by reducing TLB pressure and time spent updating page tables.
  */
-static unsigned int orders[] = {8, 4, 0};
-#define NUM_ORDERS ARRAY_SIZE(orders)
+#define NUM_ORDERS 3
+extern unsigned int mtk_dmabuf_orders[NUM_ORDERS];
 
 /* page types we track in the pool */
 enum {

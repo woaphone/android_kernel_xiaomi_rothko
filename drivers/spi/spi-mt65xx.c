@@ -396,7 +396,6 @@ static int mtk_spi_hw_init(struct spi_controller *host,
 	if (!chip_config)
 		chip_config = &mtk_default_chip_info;
 
-	cpu_latency_qos_update_request(&mdata->qos_request, 500);
 	cpha = spi->mode & SPI_CPHA ? 1 : 0;
 	cpol = spi->mode & SPI_CPOL ? 1 : 0;
 
@@ -404,8 +403,8 @@ static int mtk_spi_hw_init(struct spi_controller *host,
 	if (mdata->dev_comp->ipm_design) {
 		/* SPI transfer without idle time until packet length done */
 		reg_val |= SPI_CMD_IPM_NONIDLE_MODE;
-		if (mdata->dev_comp->sw_cs)
-			reg_val |= SPI_CMD_CS_PIN_SEL;
+		/* Keep hardware auto-CS for spi-mem; prepare_message enables sw_cs. */
+		reg_val &= ~SPI_CMD_CS_PIN_SEL;
 		if (spi->mode & SPI_LOOP)
 			reg_val |= SPI_CMD_IPM_SPIM_LOOP;
 		else
@@ -452,13 +451,8 @@ static int mtk_spi_hw_init(struct spi_controller *host,
 			reg_val &= ~SPI_CMD_SAMPLE_SEL;
 	}
 
-	if (mdata->dev_comp->sw_cs) {
-		reg_val |= SPI_CMD_FINISH_IE;
-		reg_val &= ~SPI_CMD_PAUSE_IE;
-	} else {
-		/* set finish and pause interrupt always enable */
-		reg_val |= SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE;
-	}
+	/* set finish and pause interrupt always enable; sw_cs adjusts in prepare_message */
+	reg_val |= SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE;
 
 	/* disable dma mode */
 	reg_val &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA);
@@ -504,7 +498,23 @@ static int mtk_spi_hw_init(struct spi_controller *host,
 static int mtk_spi_prepare_message(struct spi_controller *host,
 				   struct spi_message *msg)
 {
-	return mtk_spi_hw_init(host, msg->spi);
+	struct mtk_spi *mdata = spi_controller_get_devdata(host);
+	u32 reg_val;
+	int ret;
+
+	cpu_latency_qos_update_request(&mdata->qos_request, 500);
+	ret = mtk_spi_hw_init(host, msg->spi);
+	if (ret)
+		return ret;
+
+	if (mdata->dev_comp->sw_cs) {
+		reg_val = readl(mdata->base + SPI_CMD_REG);
+		if (mdata->dev_comp->ipm_design)
+			reg_val |= SPI_CMD_CS_PIN_SEL;
+		reg_val &= ~SPI_CMD_PAUSE_IE;
+		writel(reg_val, mdata->base + SPI_CMD_REG);
+	}
+	return 0;
 }
 
 static int mtk_spi_unprepare_message(struct spi_controller *host,

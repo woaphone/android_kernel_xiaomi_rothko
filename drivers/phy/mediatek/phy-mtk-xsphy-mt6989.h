@@ -410,7 +410,7 @@ static void mt6989_u2_phy_instance_power_off(struct mtk_xsphy *xsphy,
 	dev_info(xsphy->dev, "%s(%d)\n", __func__, index);
 }
 
-static void mt6989_u2_phy_instance_set_mode(struct mtk_xsphy *xsphy,
+static int mt6989_u2_phy_instance_set_mode(struct mtk_xsphy *xsphy,
 				     struct xsphy_instance *inst,
 				     enum phy_mode mode,
 				     int submode)
@@ -428,6 +428,9 @@ static void mt6989_u2_phy_instance_set_mode(struct mtk_xsphy *xsphy,
 			tmp |= P2D_FORCE_IDDIG | P2D_RG_IDDIG;
 			break;
 		case PHY_MODE_USB_HOST:
+			/* Return D+/D- from charger detection to the host MAC. */
+			mtk_phy_clear_bits(inst->port_base + XSP_USBPHYACR6,
+					   P2A6_RG_BC11_SW_EN);
 			mt6989_u2_phy_host_props_set(xsphy, inst);
 			tmp |= P2D_FORCE_IDDIG;
 			tmp &= ~P2D_RG_IDDIG;
@@ -436,7 +439,7 @@ static void mt6989_u2_phy_instance_set_mode(struct mtk_xsphy *xsphy,
 			tmp &= ~(P2D_FORCE_IDDIG | P2D_RG_IDDIG);
 			break;
 		default:
-			return;
+			return 0;
 		}
 		writel(tmp, inst->port_base + XSP_U2PHYDTM1);
 	} else {
@@ -444,6 +447,11 @@ static void mt6989_u2_phy_instance_set_mode(struct mtk_xsphy *xsphy,
 		case PHY_MODE_BC11_SW_SET:
 			if (xsphy->bc11_switch_disable)
 				break;
+
+			/* A delayed BC1.2 request can follow a sink-to-host swap. */
+			tmp = readl(inst->port_base + XSP_U2PHYDTM1);
+			if ((tmp & (P2D_FORCE_IDDIG | P2D_RG_IDDIG)) == P2D_FORCE_IDDIG)
+				return -EBUSY;
 
 			mtk_phy_set_bits(inst->port_base + XSP_USBPHYACR6,
 					 P2A6_RG_BC11_SW_EN);
@@ -487,9 +495,11 @@ static void mt6989_u2_phy_instance_set_mode(struct mtk_xsphy *xsphy,
 					   P2A3_RG_USB20_EN_PU_DP));
 			break;
 		default:
-			return;
+			break;
 		}
 	}
+
+	return 0;
 }
 
 static void mt6989_u3_phy_instance_power_on(struct mtk_xsphy *xsphy,

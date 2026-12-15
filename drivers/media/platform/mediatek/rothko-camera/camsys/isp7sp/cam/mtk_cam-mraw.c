@@ -1410,8 +1410,6 @@ static int mtk_mraw_pm_suspend(struct device *dev)
 
 	dev_dbg(dev, "- %s\n", __func__);
 
-	if (pm_runtime_suspended(dev))
-		return 0;
 #ifdef NOT_READY
 	/* Disable ISP's view finder and wait for TG idle */
 	dev_dbg(dev, "mraw suspend, disable VF\n");
@@ -1444,8 +1442,8 @@ static int mtk_mraw_pm_resume(struct device *dev)
 
 	dev_dbg(dev, "- %s\n", __func__);
 
-	if (pm_runtime_suspended(dev))
-		return 0;
+	/* pm_runtime_force_suspend() disabled runtime PM;
+	 * force_resume must run even when suspended. */
 
 	/* Force ISP HW to resume */
 	ret = pm_runtime_force_resume(dev);

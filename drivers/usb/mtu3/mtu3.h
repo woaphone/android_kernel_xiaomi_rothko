@@ -227,6 +227,9 @@ struct otg_switch_mtk {
 	enum usb_role default_role;
 	enum usb_role current_role;
 	struct usb_role_switch *role_sw;
+	struct mutex role_lock;
+	bool role_ready;
+	bool host_cleanup_pending;
 	bool role_sw_used;
 	bool is_u3_drd;
 	bool manual_drd_enabled;
@@ -279,7 +282,14 @@ struct ssusb_mtk {
 	bool mt6989;
 	bool clk_mgr;
 	bool force_vbus;
+	bool noise_still_tr;
+	bool gen1_txdeemph;
+	bool clk_enabled;
+	bool phy_powered;
+	bool spm_powered;
+	bool is_suspended;
 	u32 hwrscs_vers;
+	struct regmap *usb_mbist;
 };
 
 /**
@@ -371,6 +381,7 @@ struct mtu3 {
 	unsigned u1_enable:1;
 	unsigned u2_enable:1;
 	unsigned u3_capable:1;
+	unsigned u3_lpm:1;
 	unsigned delayed_status:1;
 	unsigned gen2cp:1;
 	unsigned connected:1;
@@ -430,9 +441,21 @@ static inline void mtu3_clrbits(void __iomem *base, u32 offset, u32 bits)
 }
 
 int ssusb_check_clocks(struct ssusb_mtk *ssusb, u32 ex_clks);
+void ssusb_ip_sw_reset(struct ssusb_mtk *ssusb);
+int ssusb_clks_enable(struct ssusb_mtk *ssusb);
+void ssusb_clks_disable(struct ssusb_mtk *ssusb);
+int ssusb_phy_power_on(struct ssusb_mtk *ssusb);
+void ssusb_phy_power_off(struct ssusb_mtk *ssusb);
 int ssusb_set_power_state(struct ssusb_mtk *ssusb, enum mtu3_power_state state);
+int ssusb_wait_power_state(struct ssusb_mtk *ssusb);
 void ssusb_set_force_vbus(struct ssusb_mtk *ssusb, bool on);
+void ssusb_set_noise_still_tr(struct ssusb_mtk *ssusb);
+void ssusb_set_txdeemph(struct ssusb_mtk *ssusb);
 int ssusb_phy_set_mode(struct ssusb_mtk *ssusb, enum phy_mode mode);
+int mtu3_device_enable(struct mtu3 *mtu);
+void mtu3_device_disable(struct mtu3 *mtu);
+void mtu3_check_params(struct mtu3 *mtu);
+void mtu3_set_speed(struct mtu3 *mtu, enum usb_device_speed speed);
 struct usb_request *mtu3_alloc_request(struct usb_ep *ep, gfp_t gfp_flags);
 void mtu3_free_request(struct usb_ep *ep, struct usb_request *req);
 void mtu3_req_complete(struct mtu3_ep *mep,

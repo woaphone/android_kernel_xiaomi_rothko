@@ -174,8 +174,8 @@ uint8_t mt6639_dumpPcieRegWithScanDump(void);
 bool mt6639_CheckDumpViaBt(void);
 #endif
 
-u_int8_t mt6639_is_ap2conn_off_readable(struct ADAPTER *ad);
-u_int8_t mt6639_is_conn2wf_readable(struct ADAPTER *ad);
+u_int8_t mt6639_is_ap2conn_off_readable(struct ADAPTER *ad, u_int8_t via_bt);
+u_int8_t mt6639_is_conn2wf_readable(struct ADAPTER *ad, u_int8_t via_bt);
 #endif
 
 #if CFG_SUPPORT_LINK_QUALITY_MONITOR

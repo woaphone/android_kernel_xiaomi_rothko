@@ -7,7 +7,9 @@
 
 #include "../../../../../include/linux/soc/mediatek/mtk_sip_svc.h"
 #include <linux/arm-smccc.h>
+#include <linux/bitops.h>
 #include <linux/errno.h>
+#include <linux/types.h>
 
 #include "mtk-smmu-v3.h"
 #include "smmu_secure.h"
@@ -166,7 +168,7 @@ int mtk_smmu_pm_get(uint32_t smmu_type)
 
 	ret = mtk_smmu_atf_call_common(smmu_type, SMMU_SECURE_PM_GET);
 	if (ret) {
-		pr_info("%s, smc call fail:%d, type:%u\n", __func__, ret, smmu_type);
+		pr_debug("%s, smc call fail:%d, type:%u\n", __func__, ret, smmu_type);
 		/* The IOMMU probe caller passes failures to ERR_PTR(). */
 		return ret < 0 ? ret : -EIO;
 	}

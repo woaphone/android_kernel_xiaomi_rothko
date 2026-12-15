@@ -310,7 +310,8 @@ static bool dpm_build_request_info_pdo(
 
 	for (i = 0; i < snk_cap->nr; i++) {
 		DPM_DBG("EvaSinkCap%d\n", i+1);
-		dpm_extract_pdo_info(snk_cap->pdos[i], &sink);
+		if (!dpm_extract_pdo_info(snk_cap->pdos[i], &sink))
+			continue;
 
 		find_cap = dpm_find_match_req_info(pd_port, req_info,
 				&sink, src_cap->nr, src_cap->pdos,
@@ -380,7 +381,9 @@ static bool dpm_build_default_request_info(
 	struct dpm_pdo_info_t source;
 	struct pd_port_power_caps *src_cap = &pd_port->pe_data.remote_src_cap;
 
-	dpm_extract_pdo_info(src_cap->pdos[0], &source);
+	if (!src_cap->nr ||
+	    !dpm_extract_pdo_info(src_cap->pdos[0], &source))
+		return false;
 
 	req_info->pos = 1;
 	req_info->type = source.type;
@@ -489,6 +492,7 @@ int pd_dpm_update_tcp_request(struct pd_port *pd_port,
 		struct tcp_dpm_pd_request *pd_req)
 {
 	bool find_cap = false;
+	bool restore_policy = false;
 	uint8_t type = DPM_PDO_TYPE_FIXED;
 	struct dpm_pdo_info_t sink;
 	struct dpm_rdo_info_t req_info;
@@ -510,6 +514,20 @@ int pd_dpm_update_tcp_request(struct pd_port *pd_port,
 #else
 		return TCP_DPM_RET_DENIED_INVALID_REQUEST;
 #endif
+	} else if ((policy & DPM_CHARGING_POLICY_MASK) == DPM_CHARGING_POLICY_VSAFE5V &&
+		   pd_req->mv > TCPC_VBUS_SINK_5V) {
+		uint8_t def_policy = pd_port->dpm_charging_policy_default;
+
+		/*
+		 * pd_dpm_exit_pps() pins policy to VSAFE5V while exiting PPS.
+		 * Once board PPS is released and a fixed PD caller explicitly
+		 * requests >5 V, restore the non-PPS default policy.
+		 */
+		if ((def_policy & DPM_CHARGING_POLICY_MASK) != DPM_CHARGING_POLICY_VSAFE5V &&
+		    (def_policy & DPM_CHARGING_POLICY_MASK) < DPM_CHARGING_POLICY_PPS) {
+			policy = def_policy;
+			restore_policy = true;
+		}
 	}
 
 	DPM_INFO("Policy=0x%X\n", policy);
@@ -537,6 +555,9 @@ int pd_dpm_update_tcp_request(struct pd_port *pd_port,
 		return TCP_DPM_RET_DENIED_INVALID_REQUEST;
 	}
 
+	if (restore_policy)
+		pd_port->dpm_charging_policy = policy;
+
 #if CONFIG_USB_PD_REV30_PPS_SINK
 	if ((policy & DPM_CHARGING_POLICY_MASK) >= DPM_CHARGING_POLICY_PPS) {
 		if (pd_req->scoped_pps)
@@ -562,7 +583,8 @@ int pd_dpm_exit_pps(struct pd_port *pd_port, u32 attach_gen, int ma)
 		return TCP_DPM_RET_DENIED_INVALID_REQUEST;
 
 	/* A PD source's first PDO must be fixed vSafe5V. */
-	dpm_extract_pdo_info(caps->pdos[0], &src);
+	if (!dpm_extract_pdo_info(caps->pdos[0], &src))
+		return TCP_DPM_RET_DENIED_INVALID_REQUEST;
 	if (src.type != DPM_PDO_TYPE_FIXED || src.vmin != TCPC_VBUS_SINK_5V ||
 	    src.vmax != TCPC_VBUS_SINK_5V || src.ma < 10 || ma < 10)
 		return TCP_DPM_RET_DENIED_INVALID_REQUEST;
@@ -585,10 +607,14 @@ int pd_dpm_update_tcp_request_ex(struct pd_port *pd_port,
 	struct pd_port_power_caps *src_cap = &pd_port->pe_data.remote_src_cap;
 	struct tcpc_device __maybe_unused *tcpc = pd_port->tcpc;
 
-	if (READ_ONCE(pd_port->board_pps_owned) || pd_req->pos > src_cap->nr)
+	if (READ_ONCE(pd_port->board_pps_owned) ||
+	    !pd_req->pos || pd_req->pos > src_cap->nr)
 		return TCP_DPM_RET_DENIED_INVALID_REQUEST;
 
-	dpm_extract_pdo_info(src_cap->pdos[pd_req->pos-1], &source);
+	if (!dpm_extract_pdo_info(src_cap->pdos[pd_req->pos-1], &source) ||
+	    pd_req->vmin < source.vmin || pd_req->vmin > source.vmax ||
+	    !pd_req->oper_uw || pd_req->oper_uw > pd_req->max_uw)
+		return TCP_DPM_RET_DENIED_INVALID_REQUEST;
 
 	req_info.pos = pd_req->pos;
 	req_info.type = source.type;
@@ -627,7 +653,8 @@ static uint8_t pd_dpm_build_rdo(struct pd_port *pd_port)
 	/* If we can't find any cap to use, choose default setting */
 	if (!find_cap) {
 		DPM_INFO("Can't find any SrcCap\n");
-		dpm_build_default_request_info(pd_port, &req_info);
+		if (!dpm_build_default_request_info(pd_port, &req_info))
+			return 0;
 	} else
 		DPM_INFO("Select SrcCap%d\n", req_info.pos);
 
@@ -647,8 +674,6 @@ int pd_dpm_update_tcp_request_again(struct pd_port *pd_port)
 void pd_dpm_snk_evaluate_caps(struct pd_port *pd_port)
 {
 	uint8_t pos = 0;
-
-	PD_BUG_ON(pd_get_msg_data_payload(pd_port) == NULL);
 
 	pd_dpm_dr_inform_source_cap(pd_port);
 
@@ -800,7 +825,8 @@ static inline bool dpm_evaluate_request(
 
 	pdo = src_cap->pdos[rdo_pos-1];
 
-	dpm_extract_pdo_info(pdo, &src_info);
+	if (!dpm_extract_pdo_info(pdo, &src_info))
+		return false;
 	pd_extract_rdo_power(rdo, pdo, &op_curr, &max_curr);
 
 	if (src_info.ma < op_curr) {
@@ -1473,14 +1499,38 @@ void pd_dpm_dr_inform_source_cap(struct pd_port *pd_port)
 		| DPM_REACTION_ATTEMPT_GET_FLAG;
 	struct pd_event *pd_event = pd_get_curr_pd_event(pd_port);
 	struct pd_port_power_caps *src_cap = &pd_port->pe_data.remote_src_cap;
+	uint32_t *pdos = pd_get_msg_data_payload(pd_port);
+	int count = pd_get_msg_data_count(pd_port);
 
 	if (!pd_event_data_msg_match(pd_event, PD_DATA_SOURCE_CAP))
 		return;
 
-	src_cap->nr = pd_get_msg_data_count(pd_port);
-	memcpy(src_cap->pdos,
-		pd_get_msg_data_payload(pd_port),
-		pd_get_msg_data_size(pd_port));
+	if (!dpm_is_valid_source_cap(pdos, count)) {
+		struct tcpc_device __maybe_unused *tcpc = pd_port->tcpc;
+
+		DPM_INFO("Invalid Source_Capabilities\n");
+		memset(src_cap, 0, sizeof(*src_cap));
+		pd_port->pe_data.selected_cap = 0;
+		pd_port->pending_snk_cap = 0;
+		pd_port->last_rdo = 0;
+		pd_port->pe_data.explicit_contract = false;
+		pd_port->pe_data.pe_ready = false;
+		pd_port->pe_data.dpm_flags &= ~DPM_FLAGS_RESET_PARTNER_MASK;
+#if CONFIG_USB_PD_REV30_PPS_SINK
+		pd_port->request_apdo = false;
+		pd_dpm_start_pps_request(pd_port, false);
+#endif
+		if (!pd_put_tcp_pd_event(pd_port, TCP_DPM_EVT_ERROR_RECOVERY,
+					 PD_TCP_FROM_PE)) {
+			DPM_INFO("Source cap recovery event failed\n");
+			pd_reset_pe_timer(pd_port);
+			pd_notify_pe_error_recovery(pd_port);
+		}
+		return;
+	}
+
+	src_cap->nr = count;
+	memcpy(src_cap->pdos, pdos, sizeof(*pdos) * count);
 
 	pd_dpm_update_pdos_flags(pd_port, src_cap->pdos[0], true);
 

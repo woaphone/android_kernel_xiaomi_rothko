@@ -4,6 +4,7 @@
  */
 
 #include <linux/types.h>
+#include <linux/errno.h>
 #include <linux/string.h>
 #include <linux/printk.h>
 #include <linux/spinlock.h>
@@ -100,26 +101,14 @@ static int conn_pwr_get_low_battery_level(struct conn_pwr_update_info *info)
 	return ret;
 }
 
-static int conn_pwr_get_thermal_level(struct conn_pwr_update_info *info, int current_temp)
+static int conn_pwr_get_thermal_level(int current_temp)
 {
 	int ret = CONN_PWR_THR_LV_0;
 	int thermal_max_level = 0;
-	int thermal_level = 0;
 
 	if (conn_pwr_get_plat_level(CONN_PWR_PLAT_THERMAL, &thermal_max_level) != 0) {
 		pr_info("%s conn_pwr cant get max temp\n", __func__);
 		return ret;
-	}
-
-	if (conn_pwr_get_plat_level(CONN_PWR_PLAT_THERMAL_LEVEL, &thermal_level) != 0) {
-		pr_info("%s conn_pwr cant get thermal level\n", __func__);
-		return ret;
-	}
-
-	/* if host thermal set level directly, we will ignore max_temp and recovery_temp */
-	if (info->reason == CONN_PWR_ARB_THERMAL_LEVEL) {
-		pr_info("%s host thermal set level, level = %d\n", __func__, thermal_level);
-		return thermal_level;
 	}
 
 	g_thermal_info.max_temp = thermal_max_level;
@@ -156,6 +145,7 @@ static int conn_pwr_get_thermal_level(struct conn_pwr_update_info *info, int cur
 
 static int conn_pwr_set_level(struct conn_pwr_update_info *info, int radio_power_level[], int current_temp)
 {
+	unsigned int host_level = g_platform_pwr_level[CONN_PWR_PLAT_THERMAL_LEVEL];
 	int customer_level = 0;
 	int radio_value = 0;
 	int i;
@@ -173,9 +163,11 @@ static int conn_pwr_set_level(struct conn_pwr_update_info *info, int radio_power
 		break;
 	case CONN_PWR_ARB_THERMAL:
 	case CONN_PWR_ARB_TEMP_CHECK:
-	case CONN_PWR_ARB_THERMAL_LEVEL:
 		g_platform_pwr_level[CONN_PWR_PLAT_THERMAL] =
-			conn_pwr_get_thermal_level(info, current_temp);
+			conn_pwr_get_thermal_level(current_temp);
+		break;
+	case CONN_PWR_ARB_THERMAL_LEVEL:
+		host_level = info->thermal_level;
 		break;
 	default:
 		break;
@@ -188,9 +180,12 @@ static int conn_pwr_set_level(struct conn_pwr_update_info *info, int radio_power
 
 	for (i = 0; i < CONN_PWR_DRV_MAX; i++) {
 		radio_power_level[i] = g_platform_pwr_level[CONN_PWR_PLAT_LOW_BATTERY];
-		if (i == CONN_PWR_DRV_WIFI &&
-			(radio_power_level[i] < g_platform_pwr_level[CONN_PWR_PLAT_THERMAL]))
-			radio_power_level[i] = g_platform_pwr_level[CONN_PWR_PLAT_THERMAL];
+		if (i == CONN_PWR_DRV_WIFI) {
+			unsigned int thermal = max(g_platform_pwr_level[CONN_PWR_PLAT_THERMAL],
+						   host_level);
+
+			radio_power_level[i] = max_t(int, radio_power_level[i], thermal);
+		}
 
 		radio_value =
 			CONN_PWR_GET_CUSTOMER_POWER_LEVEL(
@@ -216,7 +211,7 @@ EXPORT_SYMBOL(conn_pwr_get_drv_level);
 int conn_pwr_get_platform_level(enum conn_pwr_plat_type type, int *level)
 {
 	if (level != NULL && type < CONN_PWR_PLAT_MAX && type >= 0) {
-		*level = g_platform_pwr_level[type];
+		*level = READ_ONCE(g_platform_pwr_level[type]);
 		return 0;
 	} else {
 		return -1;
@@ -251,20 +246,23 @@ static int conn_pwr_is_adie_support(void)
 int conn_pwr_arbitrate(struct conn_pwr_update_info *info)
 {
 	int radio_power_level[CONN_PWR_DRV_MAX] = {CONN_PWR_THR_LV_0};
+	bool host_thermal;
+	int ret = 0;
 	int i;
 	int current_temp = 0;
 	unsigned long flag;
 
+	if (!info)
+		return -EINVAL;
+	host_thermal = info->reason == CONN_PWR_ARB_THERMAL_LEVEL;
+
 	if (!g_enable) {
 		pr_info("%s disable\n", __func__);
-		return 0;
+		return host_thermal ? -EAGAIN : 0;
 	}
 
-	if (info == NULL)
-		return -1;
-
 	if (conn_pwr_is_adie_support() == 0)
-		return 0;
+		return host_thermal ? -ENODEV : 0;
 
 	if (info->reason == CONN_PWR_ARB_SUBSYS_ON_OFF) {
 		if (info->drv == CONN_PWR_DRV_WIFI) {
@@ -305,13 +303,25 @@ int conn_pwr_arbitrate(struct conn_pwr_update_info *info)
 		}
 	} else {
 		for (i = 0; i < CONN_PWR_DRV_MAX; i++) {
+			if (host_thermal && i != CONN_PWR_DRV_WIFI)
+				continue;
 			if (conn_pwr_get_drv_status(i) == CONN_PWR_DRV_STATUS_ON &&
-				g_radio_pwr_level[i] != radio_power_level[i])
-				conn_pwr_notify_event(i, CONN_PWR_EVENT_LEVEL,
-					&radio_power_level[i]);
+			    g_radio_pwr_level[i] != radio_power_level[i]) {
+				int err = conn_pwr_notify_event(i, CONN_PWR_EVENT_LEVEL,
+								&radio_power_level[i]);
+
+				if (host_thermal && err) {
+					ret = err;
+					break;
+				}
+			}
 
 			g_radio_pwr_level[i] = radio_power_level[i];
 		}
+
+		if (host_thermal && !ret)
+			WRITE_ONCE(g_platform_pwr_level[CONN_PWR_PLAT_THERMAL_LEVEL],
+				   info->thermal_level);
 
 		if ((info->reason == CONN_PWR_ARB_THERMAL ||
 			info->reason == CONN_PWR_ARB_TEMP_CHECK) &&
@@ -329,7 +339,7 @@ int conn_pwr_arbitrate(struct conn_pwr_update_info *info)
 
 	spin_unlock_irqrestore(&pwr_core_lock, flag);
 
-	return 0;
+	return ret;
 }
 
 int conn_pwr_report_level_required(enum conn_pwr_drv_type type,

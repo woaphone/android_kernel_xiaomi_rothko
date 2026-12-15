@@ -8,7 +8,7 @@
 
 extern void (*cpufreq_notifier_fp)(int cid, unsigned long freq);
 extern int (*fpsgo_notify_qudeq_fp)(int qudeq, unsigned int startend, int pid,
-		unsigned long long identifier);
+		unsigned long long identifier, unsigned long long sf_buf_id);
 extern int (*fpsgo_notify_frame_hint_fp)(int qudeq,
 		int pid, int frameID,
 		unsigned long long id,

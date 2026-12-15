@@ -117,9 +117,21 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 	mtk_common_ged_dvfs_write_sysram_last_commit_dual();
 
 	/* on,off/ SWCG(BG3D)/ MTCMOS/ BUCK */
-	if (gpufreq_power_control(GPU_PWR_ON) < 0) {
-		KBASE_PLATFORM_LOGE("Power On Failed");
-		return 1;
+	{
+		int retry, pwr_ret = -1;
+
+		for (retry = 0; retry < 3; retry++) {
+			pwr_ret = gpufreq_power_control(GPU_PWR_ON);
+			if (pwr_ret >= 0)
+				break;
+			dev_err(kbdev->dev, "[GPU] Power On Failed (try %d/3, ret=%d)\n",
+				retry + 1, pwr_ret);
+			udelay(200);
+		}
+		if (pwr_ret < 0) {
+			KBASE_PLATFORM_LOGE("Power On Failed after retries (%d)", pwr_ret);
+			return pwr_ret;
+		}
 	}
 
 	gpu_dvfs_status_footprint(GPU_DVFS_STATUS_STEP_2);
@@ -214,7 +226,12 @@ static int pm_callback_power_on(struct kbase_device *kbdev)
 
 	mutex_lock(&g_mfg_lock);
 	ret = pm_callback_power_on_nolock(kbdev);
-	mtk_notify_gpu_power_change(1);
+	if (unlikely(ret < 0)) {
+		dev_err(kbdev->dev, "[GPU] MFG power on failed (%d), skip power_change(1)\n", ret);
+		ret = 1;
+	} else {
+		mtk_notify_gpu_power_change(1);
+	}
 	mutex_unlock(&g_mfg_lock);
 
 	return ret;

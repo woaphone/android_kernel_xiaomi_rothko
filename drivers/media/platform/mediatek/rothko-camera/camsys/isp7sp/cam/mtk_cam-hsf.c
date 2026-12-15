@@ -77,7 +77,7 @@ int mtk_cam_dmabuf_get_iova(struct mtk_cam_ctx *ctx,
 		return -1;
 	}
 
-	table = dma_buf_map_attachment(attach, DMA_TO_DEVICE);
+	table = dma_buf_map_attachment_unlocked(attach, DMA_TO_DEVICE);
 	dev_info(cam->dev, "get dbuf dma_buf_map_attachment done\n");
 
 	if (IS_ERR(table)) {
@@ -100,7 +100,7 @@ void mtk_cam_dmabuf_free_iova(struct mtk_cam_ctx *ctx, struct mtk_cam_dma_map *d
 		//dev_info(cam->dev, "dmap is null\n");
 		return;
 	}
-	dma_buf_unmap_attachment(dmap->attach, dmap->table, DMA_TO_DEVICE);
+	dma_buf_unmap_attachment_unlocked(dmap->attach, dmap->table, DMA_TO_DEVICE);
 	dma_buf_detach(dmap->dbuf, dmap->attach);
 	dma_heap_buffer_free(dmap->dbuf);
 }
@@ -121,6 +121,7 @@ static unsigned int get_ccu_device(struct mtk_cam_hsf_ctrl *handle_inst)
 		return 1;
 	}
 	ret = of_property_read_u32(node, "mediatek,ccu-rproc", &handle);
+	of_node_put(node);
 	if (ret < 0) {
 		pr_info("error: ccu-rproc of_property_read_u32:%d\n", ret);
 		return ret;
@@ -128,11 +129,12 @@ static unsigned int get_ccu_device(struct mtk_cam_hsf_ctrl *handle_inst)
 	rproc_np = of_find_node_by_phandle(handle);
 	if (rproc_np) {
 		handle_inst->ccu_pdev = of_find_device_by_node(rproc_np);
+		of_node_put(rproc_np);
 		pr_info("handle_inst.ccu_pdev = 0x%pad\n", handle_inst->ccu_pdev);
 		if (!handle_inst->ccu_pdev) {
 			pr_info("error: failed to find ccu rproc pdev\n");
 			handle_inst->ccu_pdev = NULL;
-			return ret;
+			return -ENODEV;
 		}
 		/* keep for rproc_get_by_phandle() using */
 		handle_inst->ccu_handle = handle;

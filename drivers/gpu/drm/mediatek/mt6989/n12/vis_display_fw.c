@@ -70,7 +70,7 @@ bool vis_check_file_exist(struct vis_ctx *ctx, const char *name)
 	if (!ctx || !ctx->spi || !name)
 		return false;
 
-	ret = request_firmware(&fw, name, &ctx->spi->dev);
+	ret = firmware_request_nowarn(&fw, name, &ctx->spi->dev);
 	if (ret < 0 || !fw)
 		return false;
 	release_firmware(fw);

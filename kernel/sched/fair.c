@@ -4237,7 +4237,7 @@ static inline void update_cfs_group(struct sched_entity *se)
 }
 #endif /* !CONFIG_FAIR_GROUP_SCHED */
 
-static inline void cfs_rq_util_change(struct cfs_rq *cfs_rq, int flags)
+static inline void cfs_rq_util_change(struct cfs_rq *cfs_rq, bool blocked)
 {
 	struct rq *rq = rq_of(cfs_rq);
 
@@ -4256,7 +4256,10 @@ static inline void cfs_rq_util_change(struct cfs_rq *cfs_rq, int flags)
 		 *
 		 * See cpu_util_cfs().
 		 */
-		cpufreq_update_util(rq, flags);
+		if (blocked)
+			cpufreq_update_blocked_util(rq);
+		else
+			cpufreq_update_util(rq, 0);
 	}
 }
 
@@ -4944,7 +4947,7 @@ static void attach_entity_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 
 	add_tg_cfs_propagate(cfs_rq, se->avg.load_sum);
 
-	cfs_rq_util_change(cfs_rq, 0);
+	cfs_rq_util_change(cfs_rq, false);
 
 	trace_pelt_cfs_tp(cfs_rq);
 }
@@ -4976,7 +4979,7 @@ static void detach_entity_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 
 	add_tg_cfs_propagate(cfs_rq, -se->avg.load_sum);
 
-	cfs_rq_util_change(cfs_rq, 0);
+	cfs_rq_util_change(cfs_rq, false);
 
 	trace_pelt_cfs_tp(cfs_rq);
 }
@@ -4988,6 +4991,7 @@ static void detach_entity_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 #define SKIP_AGE_LOAD	0x2
 #define DO_ATTACH	0x4
 #define DO_DETACH	0x8
+#define UPDATE_BLOCKED	0x10
 
 /* Update task and its cfs_rq load average */
 static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
@@ -5027,7 +5031,7 @@ static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 		detach_entity_load_avg(cfs_rq, se);
 		update_tg_load_avg(cfs_rq);
 	} else if (decayed) {
-		cfs_rq_util_change(cfs_rq, 0);
+		cfs_rq_util_change(cfs_rq, flags & UPDATE_BLOCKED);
 
 		if (flags & UPDATE_TG)
 			update_tg_load_avg(cfs_rq);
@@ -10231,7 +10235,7 @@ static bool __update_blocked_fair(struct rq *rq, bool *done)
 		/* Propagate pending load changes to the parent, if any: */
 		se = cfs_rq->tg->se[cpu];
 		if (se && !skip_blocked_update(se))
-			update_load_avg(cfs_rq_of(se), se, UPDATE_TG);
+			update_load_avg(cfs_rq_of(se), se, UPDATE_TG | UPDATE_BLOCKED);
 
 		/*
 		 * There can be a lot of idle CPU cgroups.  Don't let fully
@@ -10328,7 +10332,7 @@ static void sched_balance_update_blocked_averages(int cpu)
 
 	update_blocked_load_status(rq, !done);
 	if (decayed)
-		cpufreq_update_util(rq, 0);
+		cpufreq_update_blocked_util(rq);
 	rq_unlock_irqrestore(rq, &rf);
 }
 

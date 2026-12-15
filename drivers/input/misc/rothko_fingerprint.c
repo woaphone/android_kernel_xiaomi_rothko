@@ -21,6 +21,7 @@
 #include <linux/pid.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
@@ -66,6 +67,10 @@ struct rothko_fp {
 	struct pinctrl *pins;
 	struct pinctrl_state *reset_low;
 	struct pinctrl_state *reset_high;
+	struct pinctrl_state *spi_mode;
+	struct pinctrl_state *spi_gpio_mode;
+	struct pinctrl_state *eint_default;
+	struct pinctrl_state *eint_pulldown;
 	struct input_dev *input;
 	struct sock *events;
 	struct miscdevice misc;
@@ -210,6 +215,23 @@ static void rothko_fp_disable_irq(struct rothko_fp *fp)
 	fp->irq_enabled = false;
 }
 
+static void rothko_fp_pins_pulldown(struct rothko_fp *fp)
+{
+	(void)pinctrl_select_state(fp->pins, fp->reset_low);
+	if (fp->spi_gpio_mode)
+		(void)pinctrl_select_state(fp->pins, fp->spi_gpio_mode);
+	if (fp->eint_pulldown)
+		(void)pinctrl_select_state(fp->pins, fp->eint_pulldown);
+}
+
+static void rothko_fp_pins_active(struct rothko_fp *fp)
+{
+	if (fp->spi_mode)
+		(void)pinctrl_select_state(fp->pins, fp->spi_mode);
+	if (fp->eint_default)
+		(void)pinctrl_select_state(fp->pins, fp->eint_default);
+}
+
 static int rothko_fp_power_on(struct rothko_fp *fp)
 {
 	int ret;
@@ -217,11 +239,13 @@ static int rothko_fp_power_on(struct rothko_fp *fp)
 	if (fp->powered)
 		return 0;
 
+	(void)pinctrl_select_state(fp->pins, fp->reset_low);
 	ret = regulator_enable(fp->vfp);
 	if (ret)
 		return ret;
-	/* Stock lets the sensor rail settle before releasing reset. */
+	/* Stock lets the sensor rail settle before releasing reset/pins. */
 	fsleep(10000);
+	rothko_fp_pins_active(fp);
 	fp->powered = true;
 	return 0;
 }
@@ -234,9 +258,12 @@ static int rothko_fp_power_off(struct rothko_fp *fp)
 		return 0;
 
 	rothko_fp_disable_irq(fp);
+	rothko_fp_pins_pulldown(fp);
 	ret = regulator_disable(fp->vfp);
 	if (!ret)
 		fp->powered = false;
+	else
+		rothko_fp_pins_active(fp);
 	return ret;
 }
 
@@ -517,7 +544,6 @@ static int rothko_fp_link_spi(struct rothko_fp *fp)
 static int rothko_fp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct pinctrl_state *state;
 	struct rothko_fp *fp;
 	u32 protocol;
 	int ret;
@@ -566,21 +592,25 @@ static int rothko_fp_probe(struct platform_device *pdev)
 	fp->reset_high = pinctrl_lookup_state(fp->pins, "reset_high");
 	if (IS_ERR(fp->reset_high))
 		return dev_err_probe(dev, PTR_ERR(fp->reset_high), "missing reset_high\n");
-	state = pinctrl_lookup_state(fp->pins, "spiio_spi_mode");
-	if (IS_ERR(state))
-		return dev_err_probe(dev, PTR_ERR(state), "missing spiio_spi_mode\n");
-	ret = pinctrl_select_state(fp->pins, state);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to select SPI pins\n");
-	state = pinctrl_lookup_state(fp->pins, "eint_default");
-	if (IS_ERR(state))
-		return dev_err_probe(dev, PTR_ERR(state), "missing eint_default\n");
-	ret = pinctrl_select_state(fp->pins, state);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to select EINT pin\n");
+	fp->spi_mode = pinctrl_lookup_state(fp->pins, "spiio_spi_mode");
+	if (IS_ERR(fp->spi_mode))
+		return dev_err_probe(dev, PTR_ERR(fp->spi_mode), "missing spiio_spi_mode\n");
+	fp->spi_gpio_mode = pinctrl_lookup_state(fp->pins, "spiio_gpio_mode");
+	if (IS_ERR(fp->spi_gpio_mode))
+		fp->spi_gpio_mode = NULL;
+	fp->eint_default = pinctrl_lookup_state(fp->pins, "eint_default");
+	if (IS_ERR(fp->eint_default))
+		return dev_err_probe(dev, PTR_ERR(fp->eint_default), "missing eint_default\n");
+	fp->eint_pulldown = pinctrl_lookup_state(fp->pins, "eint_pulldown");
+	if (IS_ERR(fp->eint_pulldown))
+		fp->eint_pulldown = NULL;
 	ret = pinctrl_select_state(fp->pins, fp->reset_low);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to assert reset\n");
+	if (fp->spi_gpio_mode)
+		(void)pinctrl_select_state(fp->pins, fp->spi_gpio_mode);
+	if (fp->eint_pulldown)
+		(void)pinctrl_select_state(fp->pins, fp->eint_pulldown);
 
 	fp->irq = platform_get_irq(pdev, 0);
 	if (fp->irq < 0)
@@ -637,12 +667,38 @@ static const struct of_device_id rothko_fp_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, rothko_fp_of_match);
 
+static int rothko_fp_suspend(struct device *dev)
+{
+	struct rothko_fp *fp = dev_get_drvdata(dev);
+
+	mutex_lock(&fp->lock);
+	if (!fp->powered)
+		rothko_fp_pins_pulldown(fp);
+	mutex_unlock(&fp->lock);
+	return 0;
+}
+
+static int rothko_fp_resume(struct device *dev)
+{
+	struct rothko_fp *fp = dev_get_drvdata(dev);
+
+	mutex_lock(&fp->lock);
+	if (fp->powered)
+		rothko_fp_pins_active(fp);
+	mutex_unlock(&fp->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(rothko_fp_pm_ops,
+				rothko_fp_suspend, rothko_fp_resume);
+
 static struct platform_driver rothko_fp_driver = {
 	.probe = rothko_fp_probe,
 	.remove = rothko_fp_remove,
 	.driver = {
 		.name = FP_NAME,
 		.of_match_table = rothko_fp_of_match,
+		.pm = pm_sleep_ptr(&rothko_fp_pm_ops),
 	},
 };
 module_platform_driver(rothko_fp_driver);

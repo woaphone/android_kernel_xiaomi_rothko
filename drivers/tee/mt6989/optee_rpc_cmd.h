@@ -139,4 +139,7 @@
  */
 #define OPTEE_RPC_CMD_RPMB_FRAMES	24
 
+/* MiTEE TUI RPC callback command */
+#define OPTEE_RPC_CMD_TUI_CALLBACK	0x5a
+
 #endif /*__OPTEE_RPC_CMD_H*/

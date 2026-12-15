@@ -42,9 +42,9 @@ static void rkx_do_send_sig_info_vh(void *data, int sig, struct task_struct *kil
 				.u.signal = {
 					.signal = sig,
 					.killer_pid = task_tgid_nr(killer),
-					.killer_uid = task_uid(killer).val,
+					.killer_uid = rkx_task_uid(killer),
 					.dst_pid = task_tgid_nr(dst),
-					.dst_uid = task_uid(dst).val,
+					.dst_uid = rkx_task_uid(dst),
 				},
 			};
 			rkx_send_message(&event);

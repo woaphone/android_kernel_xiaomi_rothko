@@ -118,32 +118,21 @@ int get_battery_voltage(struct mtk_charger *info)
 	return ret;
 }
 
-int get_battery_temperature(struct mtk_charger *info)
+int get_battery_temperature(struct mtk_charger *info, int *temperature)
 {
 	union power_supply_propval prop;
-	struct power_supply *bat_psy = NULL;
-	int ret = 0;
-	int tmp_ret = 0;
+	struct power_supply *bat_psy = info->bat_psy;
+	int ret;
 
-	bat_psy = info->bat_psy;
-
-	if (bat_psy == NULL || IS_ERR(bat_psy)) {
-		chr_err("%s retry to get bat_psy\n", __func__);
+	if (IS_ERR_OR_NULL(bat_psy)) {
 		bat_psy = devm_power_supply_get_by_reference(&info->pdev->dev, "gauge");
 		info->bat_psy = bat_psy;
 	}
-
-	if (bat_psy == NULL || IS_ERR(bat_psy)) {
-		chr_err("%s Couldn't get bat_psy\n", __func__);
-		ret = 27;
-	} else {
-		tmp_ret = power_supply_get_property(bat_psy,
-			POWER_SUPPLY_PROP_TEMP, &prop);
-		ret = prop.intval / 10;
-	}
-
-	chr_debug("%s:%d\n", __func__,
-		ret);
+	if (IS_ERR_OR_NULL(bat_psy))
+		return bat_psy ? PTR_ERR(bat_psy) : -ENODEV;
+	ret = power_supply_get_property(bat_psy, POWER_SUPPLY_PROP_TEMP, &prop);
+	if (!ret)
+		*temperature = prop.intval / 10;
 	return ret;
 }
 
@@ -194,44 +183,25 @@ int get_battery_current(struct mtk_charger *info)
 	return ret;
 }
 
-static int get_pmic_vbus(struct mtk_charger *info, int *vchr)
-{
-	union power_supply_propval prop;
-	static struct power_supply *chg_psy;
-	int ret;
-
-	if (chg_psy == NULL)
-		chg_psy = power_supply_get_by_name("mtk_charger_type");
-	if (chg_psy == NULL || IS_ERR(chg_psy)) {
-		chr_err("%s Couldn't get chg_psy\n", __func__);
-		ret = -1;
-	} else {
-		ret = power_supply_get_property(chg_psy,
-			POWER_SUPPLY_PROP_VOLTAGE_NOW, &prop);
-	}
-	*vchr = prop.intval;
-
-	chr_debug("%s vbus:%d\n", __func__,
-		prop.intval);
-	return ret;
-}
-
 int get_vbus(struct mtk_charger *info)
 {
-	int ret = 0;
-	int vchr = 0;
+	union power_supply_propval prop;
+	struct power_supply *chg_psy;
+	u32 uv;
+	int ret;
 
-	if (info == NULL)
-		return 0;
-	ret = charger_dev_get_vbus(info->chg1_dev, &vchr);
-	if (ret < 0) {
-		ret = get_pmic_vbus(info, &vchr);
-		if (ret < 0)
-			chr_err("%s: get vbus failed: %d\n", __func__, ret);
-	} else
-		vchr /= 1000;
+	if (!info)
+		return -EINVAL;
+	ret = charger_dev_get_vbus(info->chg1_dev, &uv);
+	if (!ret)
+		return uv / 1000;
 
-	return vchr;
+	chg_psy = power_supply_get_by_name("mtk_charger_type");
+	if (!chg_psy)
+		return ret;
+	ret = power_supply_get_property(chg_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &prop);
+	power_supply_put(chg_psy);
+	return ret < 0 ? ret : prop.intval / 1000;
 }
 
 int get_ibat(struct mtk_charger *info)

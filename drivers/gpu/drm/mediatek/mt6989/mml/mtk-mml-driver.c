@@ -1734,6 +1734,8 @@ static struct kthread_worker *mml_worker_create(const char *name)
 		int ret = sched_setscheduler(kt->task, SCHED_FIFO, &kt_param);
 
 		mml_log("%s thread %s result %d", __func__, name, ret);
+		/* Start the parked worker task so it is not flagged as hung. */
+		wake_up_process(kt->task);
 	}
 
 	return kt;

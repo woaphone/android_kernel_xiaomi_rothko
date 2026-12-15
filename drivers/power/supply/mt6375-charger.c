@@ -250,10 +250,8 @@ enum mt6375_chg_reg_field {
 	F_IS_TDET, F_ID_RUPSEL, F_USBID_EN,
 	/* MT6375_REG_USBID_CTRL2 */
 	F_USBID_FLOATING,
-#ifdef OPLUS_FEATURE_CHG_BASIC
 	/* MT6375_REG_OTG_V */
 	F_OTG_CV,
-#endif
 	F_MAX,
 };
 
@@ -290,6 +288,7 @@ enum mt6375_adc_chan {
 	ADC_CHAN_IBUS,
 	ADC_CHAN_IBAT,
 	ADC_CHAN_TEMP_JC,
+	ADC_CHAN_TS,
 	ADC_CHAN_USBDP,
 	ADC_CHAN_USBDM,
 	ADC_CHAN_SBU2,
@@ -336,6 +335,7 @@ struct mt6375_chg_data {
 	struct regulator_desc rdesc;
 	struct iio_channel *iio_adcs;
 	struct mutex attach_lock;
+	u32 attach_gen;
 	bool stopping;
 #ifdef CONFIG_OPLUS_HVDCP_SUPPORT
 	struct mutex detach_count_lock;
@@ -377,10 +377,10 @@ struct mt6375_chg_data {
 	bool oplus_hvdcp_detect;
 	bool oplus_get_hvdcp_bc12_result;
 #endif
+	struct regulator *otg_regu;
 #ifdef OPLUS_FEATURE_CHG_BASIC
 /* oplus add for pd become usb port */
 	int bc12_retry;
-	struct regulator* otg_regu;
 #endif
 #ifdef OPLUS_FEATURE_CHG_BASIC
 /* oplus add for charging icon disappears slowly */
@@ -522,11 +522,11 @@ static const struct mt6375_chg_range mt6375_chg_ranges[F_MAX] = {
 	[F_IRCMP_R] = MT6375_CHG_RANGE(0, 116900, 16700, 0, false),
 	[F_DCDT_SEL] = MT6375_CHG_RANGE(0, 600, 300, 0, false),
 	[F_DP_LDO_VSEL] = MT6375_CHG_RANGE_T(mt6375_chg_dpdm_ldo_vsel, false),
+	[F_OTG_CV] = MT6375_CHG_RANGE(4850, 5500, 25, 20, false),
 #ifdef OPLUS_FEATURE_CHG_BASIC
 /* oplus add for uvlo */
 	[F_CHRD_UV_VREF] = MT6375_CHG_RANGE(2600, 3700, 100, 0, false),
 	[F_CHRD_OV_VREF] = MT6375_CHG_RANGE_T(mt6375_chg_chrd_ov, false),
-	[F_OTG_CV] = MT6375_CHG_RANGE(4850, 5500, 25, 20, false),
 #endif
 };
 
@@ -614,10 +614,9 @@ static const struct mt6375_chg_field mt6375_chg_fields[F_MAX] = {
 			       5, 6, false),
 	MT6375_CHG_FIELD(F_USBID_EN, MT6375_REG_USBID_CTRL1, 7, 7),
 	MT6375_CHG_FIELD(F_USBID_FLOATING, MT6375_REG_USBID_CTRL2, 1, 1),
+	MT6375_CHG_FIELD(F_OTG_CV, MT6375_REG_OTG_V, 0, 5),
 #ifdef OPLUS_FEATURE_CHG_BASIC
 	MT6375_CHG_FIELD(F_CHRDET_EXT, MT6375_REG_CHRDET_STAT, 2, 2),
-/* oplus add for setting otg vol*/
-	MT6375_CHG_FIELD(F_OTG_CV, MT6375_REG_OTG_V, 0, 5),
 #endif
 };
 
@@ -630,7 +629,9 @@ int mt6375_set_hvdcp_to_9v(void);
 int mt6375_reset_hvdcp_reg(struct mt6375_chg_data *ddata, bool en);
 void oplus_set_hvdcp_flag_clear(void);
 #endif
+#if defined(OPLUS_FEATURE_CHG_BASIC) || defined(CONFIG_OPLUS_HVDCP_SUPPORT)
 static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en);
+#endif
 
 static inline int mt6375_chg_field_set(struct mt6375_chg_data *ddata,
 				       enum mt6375_chg_reg_field fd, u32 val);
@@ -783,6 +784,9 @@ recover:
 	return killer;
 }
 
+static int mt6375_chg_set_usbsw(struct mt6375_chg_data *ddata,
+				enum mt6375_usbsw usbsw);
+
 static int mt6375_chg_regulator_enable(struct regulator_dev *rdev)
 {
 	int ret;
@@ -790,6 +794,9 @@ static int mt6375_chg_regulator_enable(struct regulator_dev *rdev)
 
 	if (mt6375_chg_is_usb_killer(ddata))
 		return -EIO;
+	/* Ensure BC1.2 is off and DP/DM is routed to USB MAC for OTG host */
+	mt6375_chg_field_set(ddata, F_BC12_EN, 0);
+	mt6375_chg_set_usbsw(ddata, USBSW_USB);
 	ret = mt6375_set_boost_param(ddata, true);
 	if (ret < 0)
 		return ret;
@@ -1079,22 +1086,26 @@ static int mt6375_get_chg_status(struct mt6375_chg_data *ddata)
 	}
 }
 
-static void mt6375_chg_check_dpdm_ov(struct mt6375_chg_data *ddata, int attach)
+static int mt6375_chg_check_dpdm_ov(struct mt6375_chg_data *ddata, int attach)
 {
 	struct chgdev_notify *mtk_chg_noti = &(ddata->chgdev->noti);
 	int ret, vdp, vdm;
 
 	if (attach == ATTACH_TYPE_NONE)
-		return;
+		return 0;
 
 	/* Check if USB DPDM is Over Voltage */
 	ret = iio_read_channel_processed(&ddata->iio_adcs[ADC_CHAN_USBDP], &vdp);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_notice(ddata->dev, "%s: Failed to read USB DP voltage\n", __func__);
+		return ret;
+	}
 
 	ret = iio_read_channel_processed(&ddata->iio_adcs[ADC_CHAN_USBDM], &vdm);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_notice(ddata->dev, "%s: Failed to read USB DM voltage\n", __func__);
+		return ret;
+	}
 
 	vdp = U_TO_M(vdp);
 	vdm = U_TO_M(vdm);
@@ -1103,7 +1114,9 @@ static void mt6375_chg_check_dpdm_ov(struct mt6375_chg_data *ddata, int attach)
 			   __func__, DPDM_OV_THRESHOLD_mV, vdp, vdm);
 		mtk_chg_noti->dpdmov_stat = true;
 		charger_dev_notify(ddata->chgdev, CHARGER_DEV_NOTIFY_DPDM_OVP);
+		return -EOVERFLOW;
 	}
+	return 0;
 }
 
 static enum power_supply_type mt6375_chg_get_psy_type(
@@ -1112,7 +1125,7 @@ static enum power_supply_type mt6375_chg_get_psy_type(
 	return POWER_SUPPLY_TYPE_USB;
 }
 
-static void mt6375_chg_attach_pre_process(struct mt6375_chg_data *ddata,
+static int mt6375_chg_attach_pre_process(struct mt6375_chg_data *ddata,
 					  enum mt6375_attach_trigger trig,
 					  int attach)
 {
@@ -1123,6 +1136,11 @@ static void mt6375_chg_attach_pre_process(struct mt6375_chg_data *ddata,
 	int i = 0, idx = ONLINE_GET_IDX(attach);
 	int active_idx = 0, pre_active_idx = 0;
 	bool was_online, online, pd_attach_changed;
+
+	if (trig < ATTACH_TRIG_IGNORE || trig > ATTACH_TRIG_TYPEC ||
+	    attach < 0 || attach > 0xff || idx >= pdata->nr_port ||
+	    ONLINE_GET_ATTACH(attach) >= ATTACH_TYPE_MAX)
+		return -EINVAL;
 
 	mt_dbg(ddata->dev, "trig=%s,attach=0x%x\n",
 	       mt6375_attach_trig_names[trig], attach);
@@ -1143,7 +1161,7 @@ static void mt6375_chg_attach_pre_process(struct mt6375_chg_data *ddata,
 #endif
 		mt_dbg(ddata->dev, "trig=%s ignored\n",
 		       mt6375_attach_trig_names[trig]);
-		return;
+		return 0;
 	}
 	attach = ONLINE_GET_ATTACH(attach);
 #ifdef CONFIG_OPLUS_HVDCP_SUPPORT
@@ -1186,8 +1204,10 @@ static void mt6375_chg_attach_pre_process(struct mt6375_chg_data *ddata,
 #endif
 
 	mutex_lock(&ddata->attach_lock);
-	if (ddata->stopping)
-		goto unlock;
+	if (ddata->stopping) {
+		mutex_unlock(&ddata->attach_lock);
+		return -ESHUTDOWN;
+	}
 
 	was_online = atomic_read(&ddata->attach[ddata->active_idx]) != ATTACH_TYPE_NONE;
 	if (attach == ATTACH_TYPE_NONE) {
@@ -1198,8 +1218,11 @@ static void mt6375_chg_attach_pre_process(struct mt6375_chg_data *ddata,
 	/* A negotiated PD attachment supersedes a completed BC1.2 result. */
 	pd_attach_changed = attach > ATTACH_TYPE_PD && attach < ATTACH_TYPE_MAX &&
 			    attach != atomic_read(&ddata->attach[idx]);
-	if (!ddata->bc12_dn[idx] || pd_attach_changed)
+	if (!ddata->bc12_dn[idx] || pd_attach_changed) {
+		if (attach != atomic_read(&ddata->attach[idx]))
+			ddata->attach_gen++;
 		atomic_set(&ddata->attach[idx], attach);
+	}
 
 	active_idx = ddata->active_idx;
 	pre_active_idx = active_idx;
@@ -1250,6 +1273,7 @@ static void mt6375_chg_attach_pre_process(struct mt6375_chg_data *ddata,
 		dev_notice(ddata->dev, "%s bc12 work already queued\n", __func__);
 unlock:
 	mutex_unlock(&ddata->attach_lock);
+	return 0;
 }
 
 static void mt6375_chg_pwr_rdy_process(struct mt6375_chg_data *ddata)
@@ -1266,8 +1290,10 @@ static void mt6375_chg_pwr_rdy_process(struct mt6375_chg_data *ddata)
 	if (ret < 0)
 		dev_err(ddata->dev, "failed to set bleed discharge = %d\n",
 			!ddata->pwr_rdy);
-	mt6375_chg_attach_pre_process(ddata, ATTACH_TRIG_PWR_RDY,
+	ret = mt6375_chg_attach_pre_process(ddata, ATTACH_TRIG_PWR_RDY,
 				val ? ATTACH_TYPE_PWR_RDY : ATTACH_TYPE_NONE);
+	if (ret)
+		dev_err(ddata->dev, "failed to process power-ready attach: %d\n", ret);
 }
 
 static void mt6375_chg_pwr_rdy_dwork_func(struct work_struct *work)
@@ -1389,7 +1415,11 @@ static bool is_usb_rdy(struct device *dev)
 
 	node = of_parse_phandle(dev->of_node, "usb", 0);
 	if (node) {
-		ready = !of_property_read_bool(node, "cdp-block");
+		/*
+		 * cdp-block may be written with a value by the board DT, so
+		 * test for presence instead of using of_property_read_bool().
+		 */
+		ready = !of_property_present(node, "cdp-block");
 		of_node_put(node);
 		mt_dbg(dev, "usb ready = %d\n", ready);
 	} else
@@ -1397,7 +1427,7 @@ static bool is_usb_rdy(struct device *dev)
 	return ready;
 }
 
-static bool mt6375_usb_device_role(struct device *dev)
+static enum usb_role mt6375_get_usb_role(struct device *dev)
 {
 	struct device_node *usb;
 	struct usb_role_switch *sw;
@@ -1405,53 +1435,80 @@ static bool mt6375_usb_device_role(struct device *dev)
 
 	usb = of_parse_phandle(dev->of_node, "usb", 0);
 	if (!usb)
-		return false;
+		return USB_ROLE_NONE;
 
 	sw = usb_role_switch_find_by_fwnode(of_fwnode_handle(usb));
 	of_node_put(usb);
 	if (IS_ERR_OR_NULL(sw))
-		return false;
+		return USB_ROLE_NONE;
 
 	role = usb_role_switch_get_role(sw);
 	usb_role_switch_put(sw);
-	return role == USB_ROLE_DEVICE;
+	return role;
 }
 
-static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en)
+static bool mt6375_usb_device_role(struct device *dev)
 {
-	int i, ret, attach;
-	static const int max_wait_cnt = 250;
-	int active_idx = 0;
+	return mt6375_get_usb_role(dev) == USB_ROLE_DEVICE;
+}
 
-	active_idx = ddata->active_idx;
+static int mt6375_chg_wait_usb_ready(struct mt6375_chg_data *ddata)
+{
+	int active_idx = ddata->active_idx;
+	int attach = atomic_read(&ddata->attach[active_idx]);
+	u32 attach_gen = ddata->attach_gen;
+	int i;
+	static const int max_wait_cnt = 250;
+
+	dev_info(ddata->dev, "check CDP block\n");
+	for (i = 0; i < max_wait_cnt; i++) {
+		if (ddata->stopping)
+			return -ESHUTDOWN;
+		if (ddata->attach_gen != attach_gen ||
+		    ddata->active_idx != active_idx ||
+		    atomic_read(&ddata->attach[active_idx]) != attach)
+			return -EAGAIN;
+		if (is_usb_rdy(ddata->dev))
+			break;
+		if (attach != ATTACH_TYPE_PWR_RDY && attach != ATTACH_TYPE_TYPEC)
+			return -ENOTCONN;
+		mutex_unlock(&ddata->attach_lock);
+		msleep(100);
+		mutex_lock(&ddata->attach_lock);
+	}
+	if (ddata->stopping)
+		return -ESHUTDOWN;
+	if (ddata->attach_gen != attach_gen || ddata->active_idx != active_idx ||
+	    atomic_read(&ddata->attach[active_idx]) != attach)
+		return -EAGAIN;
+	if (i == max_wait_cnt)
+		dev_notice(ddata->dev, "%s: CDP timeout\n", __func__);
+	else
+		dev_info(ddata->dev, "%s: CDP free\n", __func__);
+	return 0;
+}
+
+static int mt6375_chg_enable_bc12_locked(struct mt6375_chg_data *ddata, bool en)
+{
+	int ret;
+#ifdef OPLUS_FEATURE_CHG_BASIC
+	int active_idx = ddata->active_idx;
+#endif
 
 	mt_dbg(ddata->dev, "en=%d\n", en);
 	if (en) {
-		/* CDP port specific process */
-		dev_info(ddata->dev, "check CDP block\n");
-		for (i = 0; i < max_wait_cnt; i++) {
-			if (READ_ONCE(ddata->stopping))
-				return -ESHUTDOWN;
-			if (is_usb_rdy(ddata->dev))
-				break;
-			attach = atomic_read(&ddata->attach[0]);
-			if (attach == ATTACH_TYPE_PWR_RDY ||
-			    attach == ATTACH_TYPE_TYPEC)
-				msleep(100);
-			else {
-				dev_notice(ddata->dev, "%s: change attach:%d, disable bc12\n",
-					   __func__, attach);
-				en = false;
-				break;
-			}
-		}
-		if (i == max_wait_cnt)
-			dev_notice(ddata->dev, "%s: CDP timeout\n", __func__);
-		else
-			dev_info(ddata->dev, "%s: CDP free\n", __func__);
+		enum usb_role role = mt6375_get_usb_role(ddata->dev);
 
-		/* Keep DP/DM with the gadget once USB data mode is selected. */
-		if (mt6375_usb_device_role(ddata->dev))
+		/*
+		 * BC1.2 and USB host/gadget share DP/DM. Never hijack DP/DM
+		 * while USB is in HOST or DEVICE role.
+		 */
+		if (role == USB_ROLE_HOST) {
+			mt6375_chg_field_set(ddata, F_BC12_EN, 0);
+			mt6375_chg_set_usbsw(ddata, USBSW_USB);
+			return -EBUSY;
+		}
+		if (role == USB_ROLE_DEVICE)
 			return -EBUSY;
 	}
 #ifdef OPLUS_FEATURE_CHG_BASIC
@@ -1468,9 +1525,54 @@ static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en)
 		return ret;
 	return mt6375_chg_field_set(ddata, F_BC12_EN, en);
 }
+
+#if defined(OPLUS_FEATURE_CHG_BASIC) || defined(CONFIG_OPLUS_HVDCP_SUPPORT)
+static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en)
+{
+	int ret = 0;
+
+	mutex_lock(&ddata->attach_lock);
+	if (ddata->stopping)
+		ret = -ESHUTDOWN;
+	else if (en)
+		ret = mt6375_chg_wait_usb_ready(ddata);
+	if (!ret)
+		ret = mt6375_chg_enable_bc12_locked(ddata, en);
+	mutex_unlock(&ddata->attach_lock);
+	return ret;
+}
+#endif
 #ifdef OPLUS_FEATURE_CHG_BASIC
 #define MT6375_BC12_RETRY_CNT	3
 #endif
+
+/*
+ * Once the gadget owns DP/DM, BC1.2 cannot run again without dropping the
+ * host link, and mt6375_chg_enable_bc12() refuses to do so. Keep reporting
+ * the data port instead of leaving the charger type unknown.
+ */
+static bool mt6375_chg_keep_usb_data(struct mt6375_chg_data *ddata, int idx,
+				     u32 port)
+{
+	bool cdp;
+
+	if (!mt6375_usb_device_role(ddata->dev))
+		return false;
+
+	cdp = port == PORT_STAT_CDP ||
+	      (port != PORT_STAT_SDP &&
+	       ddata->psy_usb_type[idx] == POWER_SUPPLY_USB_TYPE_CDP);
+	ddata->psy_desc.type = cdp ? POWER_SUPPLY_TYPE_USB_CDP : POWER_SUPPLY_TYPE_USB;
+	ddata->psy_type[idx] = ddata->psy_desc.type;
+	ddata->psy_usb_type[idx] = cdp ? POWER_SUPPLY_USB_TYPE_CDP :
+					 POWER_SUPPLY_USB_TYPE_SDP;
+#ifdef OPLUS_FEATURE_CHG_BASIC
+	ddata->bc12_retry = 0;
+#endif
+	dev_info(ddata->dev, "keep USB data port as %s\n", cdp ? "CDP" : "SDP");
+	return true;
+}
+
 static void mt6375_chg_bc12_work_func(struct work_struct *work)
 {
 	struct mt6375_chg_data *ddata = container_of(work,
@@ -1493,6 +1595,26 @@ static void mt6375_chg_bc12_work_func(struct work_struct *work)
 
 	active_idx = ddata->active_idx;
 	attach = atomic_read(&ddata->attach[active_idx]);
+
+	if (ddata->stopping) {
+		mutex_unlock(&ddata->attach_lock);
+		return;
+	}
+	if (mt6375_get_usb_role(ddata->dev) == USB_ROLE_HOST) {
+		mt6375_chg_field_set(ddata, F_BC12_EN, 0);
+		mt6375_chg_set_usbsw(ddata, USBSW_USB);
+		mutex_unlock(&ddata->attach_lock);
+		return;
+	}
+	if (bc12_ctrl && pdata->boot_mode != 5 &&
+	    (attach == ATTACH_TYPE_PWR_RDY || attach == ATTACH_TYPE_TYPEC) &&
+	    !ddata->bc12_dn[active_idx] && !mt6375_usb_device_role(ddata->dev)) {
+		ret = mt6375_chg_wait_usb_ready(ddata);
+		if (ret) {
+			mutex_unlock(&ddata->attach_lock);
+			return;
+		}
+	}
 
 	dev_info(ddata->dev, "attach=%d\n", attach);
 
@@ -1541,6 +1663,15 @@ static void mt6375_chg_bc12_work_func(struct work_struct *work)
 		fallthrough;
 	case ATTACH_TYPE_PWR_RDY:
 		if (!ddata->bc12_dn[active_idx]) {
+			if (mt6375_chg_keep_usb_data(ddata, active_idx, PORT_STAT_NOINFO)) {
+				rpt_psy = false;
+				power_supply_changed(ddata->psy);
+#ifdef OPLUS_FEATURE_CHG_BASIC
+				if (tcpc)
+					tcpci_notify_bc12_complete_state(tcpc, true);
+#endif
+				goto out;
+			}
 			bc12_en = true;
 			rpt_psy = false;
 #ifdef OPLUS_FEATURE_CHG_BASIC
@@ -1695,6 +1826,13 @@ static void mt6375_chg_bc12_work_func(struct work_struct *work)
 /* oplus add for qc bc1.2 retry */
 	if (oplus_ddata->oplus_hvdcp_detect == true)
 		ddata->bc12_retry = 0;
+	/*
+	 * A retry needs BC1.2 to take DP/DM again, which is refused while the
+	 * gadget is connected. Report the detected data port and finish.
+	 */
+	if (ddata->bc12_retry && (val == PORT_STAT_SDP || val == PORT_STAT_CDP) &&
+	    mt6375_chg_keep_usb_data(ddata, active_idx, val))
+		bc12_en = false;
 	if (ddata->bc12_retry && ddata->bc12_retry < MT6375_BC12_RETRY_CNT) {
 		dev_info(ddata->dev, "bc12_retry = %d\n", ddata->bc12_retry);
 		bc12_en = true;
@@ -1724,13 +1862,34 @@ out:
 			printk("%s: fail to write dpdm_ctrl\n", __func__);
 	}
 #endif
-	mutex_unlock(&ddata->attach_lock);
-
+	/*
+	 * attach_lock also covers the psy fields written below, because
+	 * mt6375_chg_get_property() reads them under the same lock.
+	 */
 	if (bc12_ctrl) {
-		mt6375_chg_check_dpdm_ov(ddata, attach);
-		if (mt6375_chg_enable_bc12(ddata, bc12_en) < 0)
+		ret = mt6375_chg_check_dpdm_ov(ddata, attach);
+		if (ret) {
+			int disable_ret = mt6375_chg_enable_bc12_locked(ddata, false);
+
+			if (disable_ret)
+				dev_err(ddata->dev, "failed to disable unsafe BC1.2: %d\n",
+					disable_ret);
+			mutex_unlock(&ddata->attach_lock);
+			return;
+		}
+		if (mt6375_chg_enable_bc12_locked(ddata, bc12_en) < 0) {
 			dev_notice(ddata->dev, "failed to set bc12 = %d\n",
 					       bc12_en);
+			/*
+			 * BC1.2 was refused because the gadget owns DP/DM.
+			 * Leaving psy_usb_type at UNKNOWN makes Android treat
+			 * the link as charge-only, so publish the data port
+			 * that the running gadget already represents.
+			 */
+			if (bc12_en && mt6375_chg_keep_usb_data(ddata,
+							       active_idx, val))
+				rpt_psy = true;
+		}
 	}
 #ifdef CONFIG_OPLUS_HVDCP_SUPPORT
 	if (rpt_psy && oplus_ddata->oplus_hvdcp_detect == false)
@@ -1739,6 +1898,7 @@ out:
 	if (rpt_psy)
 		power_supply_changed(ddata->psy);
 #endif
+	mutex_unlock(&ddata->attach_lock);
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
 /* oplus add for pd become usb port */
@@ -1952,8 +2112,8 @@ static int mt6375_chg_set_property(struct power_supply *psy,
 	mt_dbg(ddata->dev, "psp=%d\n", psp);
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		mt6375_chg_attach_pre_process(ddata, ATTACH_TRIG_TYPEC,
-					      val->intval);
+		ret = mt6375_chg_attach_pre_process(ddata, ATTACH_TRIG_TYPEC,
+					     val->intval);
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		ret = mt6375_chg_enable_charging(ddata, val->intval);
@@ -2553,7 +2713,6 @@ out:
 	return ret;
 }
 
-#ifdef OPLUS_FEATURE_CHG_BASIC
 static int mt6375_set_otg_cc(struct charger_device *chgdev, u32 uA)
 {
 	struct mt6375_chg_data *ddata = charger_get_data(chgdev);
@@ -2564,16 +2723,16 @@ static int mt6375_set_otg_cc(struct charger_device *chgdev, u32 uA)
 
 static int mt6375_enable_otg(struct charger_device *chgdev, bool en)
 {
-	int ret;
 	struct mt6375_chg_data *ddata = charger_get_data(chgdev);
 
 	mt_dbg(ddata->dev, "en=%d\n", en);
-	if (IS_ERR(ddata->otg_regu)) {
-		dev_err(ddata->dev, "failed to get otg regulator\n");
-		return PTR_ERR(ddata->otg_regu);
-	}
-	ret = en ? regulator_enable(ddata->otg_regu) : regulator_disable(ddata->otg_regu);
-	return ret;
+	if (ddata->otg_regu && !IS_ERR(ddata->otg_regu))
+		return en ? regulator_enable(ddata->otg_regu) :
+			    regulator_disable(ddata->otg_regu);
+	if (IS_ERR_OR_NULL(ddata->rdev))
+		return -ENODEV;
+	return en ? mt6375_chg_regulator_enable(ddata->rdev) :
+		    mt6375_chg_regulator_disable(ddata->rdev);
 }
 
 static int mt6375_set_otg_vol(struct charger_device *chgdev, u32 uv)
@@ -2583,7 +2742,6 @@ static int mt6375_set_otg_vol(struct charger_device *chgdev, u32 uv)
 	mt_dbg(ddata->dev, "otg_vol=%d\n", uv);
 	return mt6375_chg_field_set(ddata, F_OTG_CV, U_TO_M(uv));
 }
-#endif
 
 static int mt6375_enable_discharge(struct charger_device *chgdev, bool en)
 {
@@ -2630,8 +2788,7 @@ static int mt6375_enable_chg_type_det(struct charger_device *chgdev, bool en)
 	int attach = en ? ATTACH_TYPE_TYPEC : ATTACH_TYPE_NONE;
 
 	mt_dbg(ddata->dev, "en=%d\n", en);
-	mt6375_chg_attach_pre_process(ddata, ATTACH_TRIG_TYPEC, attach);
-	return 0;
+	return mt6375_chg_attach_pre_process(ddata, ATTACH_TRIG_TYPEC, attach);
 }
 
 #define DUMP_REG_BUF_SIZE	1024
@@ -3050,11 +3207,9 @@ static const struct charger_ops mt6375_chg_ops = {
 	.reset_ta = mt6375_reset_pe_ta,
 	.enable_cable_drop_comp = mt6375_enable_pe_cable_drop_comp,
 	/* OTG */
-#ifdef OPLUS_FEATURE_CHG_BASIC
 	.set_boost_current_limit = mt6375_set_otg_cc,
 	.enable_otg = mt6375_enable_otg,
 	.set_boost_voltage_limit = mt6375_set_otg_vol,
-#endif
 	.enable_discharge = mt6375_enable_discharge,
 	/* charger type detection */
 	.enable_chg_type_det = mt6375_enable_chg_type_det,
@@ -3681,6 +3836,7 @@ static int mt6375_chg_init_setting(struct mt6375_chg_data *ddata)
 		dev_err(ddata->dev, "failed to disable bc12\n");
 		return ret;
 	}
+	mt6375_chg_set_usbsw(ddata, USBSW_USB);
 
 	/* set aicr = 200mA in 1:META_BOOT 5:ADVMETA_BOOT */
 	if (pdata->boot_mode == 1 || pdata->boot_mode == 5) {
@@ -4594,7 +4750,7 @@ static int mt6375_chg_init_multi_ports(struct mt6375_chg_data *ddata)
 
 	mt_dbg(ddata->dev, "%s ++\n", __func__);
 
-	if (pdata->nr_port < 1)
+	if (pdata->nr_port < 1 || pdata->nr_port > 16)
 		return -EINVAL;
 
 	if (pdata->nr_port > 1 && pdata->attach_trig != ATTACH_TRIG_TYPEC)
@@ -4928,13 +5084,9 @@ static int mt6375_chg_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, mt6375_chg_stop_work, ddata);
 	if (ret)
 		goto out_managed;
-#ifdef OPLUS_FEATURE_CHG_BASIC
-/* get OTG regulator */
-	ddata->otg_regu = devm_regulator_get(ddata->dev, "usb-otg-vbus");
-	if (IS_ERR(ddata->otg_regu)) {
-		dev_err(ddata->dev, "failed to get otg regulator\n");
-	}
-#endif
+	ddata->otg_regu = devm_regulator_get_optional(ddata->dev, "usb-otg-vbus");
+	if (IS_ERR(ddata->otg_regu))
+		ddata->otg_regu = NULL;
 	ret = mt6375_chg_init_chgdev(ddata);
 	if (ret < 0) {
 		dev_err(dev, "failed to init chgdev\n");

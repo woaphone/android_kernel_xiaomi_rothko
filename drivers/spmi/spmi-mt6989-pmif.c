@@ -1282,7 +1282,8 @@ static irqreturn_t spmi_nack_irq_handler(int irq, void *data)
 		pr_notice("%s SPMI_MST_DBG m/p:0x%x/0x%x\n", __func__,
 			spmi_mst_nack, spmi_p_mst_nack);
 		mtk_spmi_writel(arb->spmimst_base[0], arb, 0x3, SPMI_REC_CTRL);
-		mtk_spmi_writel(arb->spmimst_base[1], arb, 0x3, SPMI_REC_CTRL);
+		if (!IS_ERR(arb->spmimst_base[1]))
+			mtk_spmi_writel(arb->spmimst_base[1], arb, 0x3, SPMI_REC_CTRL);
 		pr_notice("%s IRQ not cleared\n", __func__);
 	}
 

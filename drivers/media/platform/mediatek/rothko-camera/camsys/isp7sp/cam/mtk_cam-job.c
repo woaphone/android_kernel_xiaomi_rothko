@@ -611,6 +611,7 @@ mtk_cam_job_initialize_engines(struct mtk_cam_ctx *ctx,
 	int raw_master_id;
 	int i;
 
+	ctx->engines_stopped = false;
 	engines = ctx->used_engine;
 
 	/* raw */
@@ -1019,6 +1020,17 @@ static void toggle_raw_engines_db(struct mtk_cam_ctx *ctx)
 	}
 }
 
+static int stop_job_stream(struct mtk_cam_job *job)
+{
+	struct mtk_cam_ctx *ctx = job->src_ctx;
+
+	mtk_cam_ctx_engine_off(ctx);
+	if (job->stream_on_seninf || job->raw_switch)
+		return ctx_stop_seninf(ctx);
+
+	return 0;
+}
+
 static int
 _stream_on(struct mtk_cam_job *job, bool on)
 {
@@ -1027,11 +1039,15 @@ _stream_on(struct mtk_cam_job *job, bool on)
 	struct mtk_raw_device *raw_dev;
 	struct mtk_camsv_device *sv_dev;
 	struct mtk_mraw_device *mraw_dev;
-	int pad_bitmask = get_seninf_pad_bitmask(job);
+	int pad_bitmask, ret;
 	int raw_tg_idx = -1;
 	int i;
 	unsigned int mraw_idx;
 
+	if (!on)
+		return stop_job_stream(job);
+
+	pad_bitmask = get_seninf_pad_bitmask(job);
 	for (i = 0; i < ARRAY_SIZE(ctx->hw_raw); i++) {
 		if (ctx->hw_raw[i]) {
 			raw_dev = dev_get_drvdata(ctx->hw_raw[i]);
@@ -1050,12 +1066,19 @@ _stream_on(struct mtk_cam_job *job, bool on)
 		mtk_cam_tuning_init(&job->tuning_param);
 
 	/* TODO: separate seninf api to cammux setting and enable */
-	if (job->stream_on_seninf || job->raw_switch) {
-		ctx_stream_on_seninf_sensor(job, pad_bitmask, raw_tg_idx);
+	if (job->raw_switch || (job->stream_on_seninf &&
+				(ctx->seninf || ctx->sensor || job->enable_hsf_raw))) {
+		ret = ctx_stream_on_seninf_sensor(job, pad_bitmask, raw_tg_idx);
+		if (ret)
+			goto stop_tuning;
 
 		if (job->first_frm_switch) {
 			disable_seninf_cammux(job);
-			apply_cam_mux_switch(job);
+			ret = apply_cam_mux_switch(job);
+			if (ret) {
+				ctx_stop_seninf(ctx);
+				goto stop_tuning;
+			}
 		}
 	}
 
@@ -1095,8 +1118,10 @@ _stream_on(struct mtk_cam_job *job, bool on)
 			pr_info("%s: ois compensation sv id:%d\n", __func__, sv_dev->id);
 		}
 
-		mtk_cam_sv_dev_stream_on(sv_dev, on,
+		ret = mtk_cam_sv_dev_stream_on(sv_dev, on,
 			job->enabled_tags, job->used_tag_cnt);
+		if (ret)
+			goto stop_stream;
 	}
 
 	for (i = 0; i < ctx->num_mraw_subdevs; i++) {
@@ -1107,11 +1132,24 @@ _stream_on(struct mtk_cam_job *job, bool on)
 				bit_map_bit(MAP_HW_MRAW, ctx->mraw_subdev_idx[i]))
 				atomic_set(&mraw_dev->is_vf_on, 1);
 			mtk_cam_mraw_update_start_period(mraw_dev, job->scq_period);
-			mtk_cam_mraw_dev_stream_on(mraw_dev, on);
+			ret = mtk_cam_mraw_dev_stream_on(mraw_dev, on);
+			if (ret)
+				goto stop_stream;
 		}
 	}
 
 	return 0;
+
+stop_stream:
+	stop_job_stream(job);
+	return ret;
+
+stop_tuning:
+#ifdef OPLUS_FEATURE_CAMERA_COMMON
+	if (is_ois_compensation(job))
+		mtk_cam_tuning_uninit();
+#endif
+	return ret;
 }
 
 static int
@@ -1119,17 +1157,30 @@ _stream_on_only_sv(struct mtk_cam_job *job, bool on)
 {
 	struct mtk_cam_ctx *ctx = job->src_ctx;
 	struct mtk_camsv_device *sv_dev;
+	int ret;
+
+	if (!on)
+		return stop_job_stream(job);
 
 	if (ctx->hw_sv) {
 		sv_dev = dev_get_drvdata(ctx->hw_sv);
-		mtk_cam_sv_dev_stream_on(sv_dev, on,
+		ret = mtk_cam_sv_dev_stream_on(sv_dev, on,
 			job->enabled_tags, job->used_tag_cnt);
+		if (ret)
+			goto stop_sv;
 	}
 
-	if (job->stream_on_seninf)
-		ctx_stream_on_seninf_sensor(job, 0, -1);
+	if (job->stream_on_seninf && (ctx->seninf || ctx->sensor)) {
+		ret = ctx_stream_on_seninf_sensor(job, 0, -1);
+		if (ret)
+			goto stop_sv;
+	}
 
 	return 0;
+
+stop_sv:
+	mtk_cam_ctx_engine_off(ctx);
+	return ret;
 }
 
 static bool mtk_cam_fs_sync_frame(struct mtk_cam_job *job, int state)
@@ -5307,7 +5358,7 @@ int job_handle_done(struct mtk_cam_job *job)
 		debug_ts[0] = '\0';
 		debug_str_local_ts(job, debug_ts, sizeof(debug_ts));
 
-		dev_info(ctx->cam->dev, "%s: ctx-%d f_seq:0x%x req:%s(%d) pipe:0x%x ts:%lld%s%s\n",
+		dev_dbg(ctx->cam->dev, "%s: ctx-%d f_seq:0x%x req:%s(%d) pipe:0x%x ts:%lld%s%s\n",
 			 __func__, ctx->stream_id,
 			 job->frame_seq_no,
 			 job->req->debug_str, job->req_seq,
@@ -5330,7 +5381,7 @@ int job_handle_done(struct mtk_cam_job *job)
 int mtk_cam_job_manually_apply_sensor(struct mtk_cam_job *job)
 {
 	struct mtk_cam_ctx *ctx = job->src_ctx;
-	int sensor_state;
+	int sensor_state, ret;
 
 	sensor_state = mtk_cam_job_state_get(&job->job_state, SENSOR_STATE);
 	if (sensor_state == S_SENSOR_NONE) {
@@ -5343,8 +5394,10 @@ int mtk_cam_job_manually_apply_sensor(struct mtk_cam_job *job)
 	MTK_CAM_TRACE_BEGIN(BASIC, "manually_apply_sensor %s ctx=%d f=0x%x",
 			    job->sensor->name,
 			    ctx->stream_id, job->frame_seq_no);
-	call_jobop(job, apply_sensor);
+	ret = call_jobop(job, apply_sensor);
 	MTK_CAM_TRACE_END(BASIC);
+	if (ret)
+		return ret;
 
 	mtk_cam_job_state_set(&job->job_state, SENSOR_STATE, S_SENSOR_LATCHED);
 
@@ -5354,6 +5407,7 @@ int mtk_cam_job_manually_apply_sensor(struct mtk_cam_job *job)
 int mtk_cam_job_manually_apply_isp(struct mtk_cam_job *job, bool wait_completion)
 {
 	unsigned long timeout = msecs_to_jiffies(2000);
+	int ret;
 
 	if (!wait_for_completion_timeout(&job->compose_completion, timeout)) {
 		pr_info("[%s] error: wait for job composed timeout\n",
@@ -5364,7 +5418,9 @@ int mtk_cam_job_manually_apply_isp(struct mtk_cam_job *job, bool wait_completion
 		mtk_cam_job_state_set(&job->job_state, ISP_STATE, S_ISP_APPLYING_PROCRAW);
 	else
 		mtk_cam_job_state_set(&job->job_state, ISP_STATE, S_ISP_APPLYING);
-	call_jobop(job, apply_isp);
+	ret = call_jobop(job, apply_isp);
+	if (ret)
+		return ret;
 
 	if (!wait_completion)
 		return 0;

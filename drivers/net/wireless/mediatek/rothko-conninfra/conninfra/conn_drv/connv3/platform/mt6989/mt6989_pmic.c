@@ -54,6 +54,8 @@
 
 static struct connv3_dev_cb* g_dev_cb;
 static struct pinctrl *g_pinctrl_ptr;
+static struct pinctrl_state *g_vsel_low;
+static struct pinctrl_state *g_vsel_high;
 /* pmic for antenna */
 static struct regulator *g_reg_VANT18 = NULL;
 
@@ -204,6 +206,13 @@ int connv3_plt_pmic_initial_setting_mt6989(struct platform_device *pdev, struct 
 
 	_dump_pmic_gpio_state();
 
+	g_vsel_low = pinctrl_lookup_state(g_pinctrl_ptr, "connsys-pin-pmic-vsel-low");
+	if (IS_ERR(g_vsel_low))
+		g_vsel_low = NULL;
+	g_vsel_high = pinctrl_lookup_state(g_pinctrl_ptr, "connsys-pin-pmic-vsel-high");
+	if (IS_ERR(g_vsel_high))
+		g_vsel_high = NULL;
+
 	pinctrl_faultb_init = pinctrl_lookup_state(
 			g_pinctrl_ptr, "connsys-pin-pmic-faultb-default");
 	if (!IS_ERR(pinctrl_faultb_init)) {
@@ -330,29 +339,15 @@ int connv3_plt_pmic_common_power_ctrl_mt6989(u32 enable)
 int connv3_plt_pmic_vsel_ctrl_mt6989(u32 enable)
 {
 	int ret = 0;
-	struct pinctrl_state *vsel_set;
+	struct pinctrl_state *vsel_set = enable ? g_vsel_low : g_vsel_high;
 
-	if (enable) {
-		vsel_set = pinctrl_lookup_state(
-				g_pinctrl_ptr, "connsys-pin-pmic-vsel-low"); // vsel=L (3.85V)
-		if (!IS_ERR(vsel_set)) {
-			ret = pinctrl_select_state(g_pinctrl_ptr, vsel_set);
-			if (ret)
-				pr_err("[%s] vsel low fail, %d", __func__, ret);
-		} else {
-			pr_err("[%s] fail to get \"connsys-pin-pmic-vsel-low\"", __func__);
-		}
-	} else {
-		vsel_set = pinctrl_lookup_state(
-				g_pinctrl_ptr, "connsys-pin-pmic-vsel-high"); // vsel=H (3.45V)
-		if (!IS_ERR(vsel_set)) {
-			ret = pinctrl_select_state(g_pinctrl_ptr, vsel_set);
-			if (ret)
-				pr_err("[%s] vsel high fail, %d", __func__, ret);
-		} else {
-			pr_err("[%s] fail to get \"connsys-pin-pmic-vsel-high\"", __func__);
-		}
-	}
+	if (!vsel_set || IS_ERR_OR_NULL(g_pinctrl_ptr))
+		return 0;
+
+	ret = pinctrl_select_state(g_pinctrl_ptr, vsel_set);
+	if (ret)
+		pr_err("[%s] vsel %s fail, %d", __func__,
+		       enable ? "low" : "high", ret);
 
 	pr_info("[%s] enable=[%d]", __func__, enable);
 	return ret;

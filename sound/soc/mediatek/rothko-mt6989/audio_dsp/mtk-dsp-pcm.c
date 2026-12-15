@@ -158,7 +158,7 @@ static int dsp_pcm_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	for (core_id = 0; core_id < ADSP_CORE_TOTAL; core_id++) {
-		irq_id = platform_get_irq(pdev, core_id);
+		irq_id = platform_get_irq_optional(pdev, core_id);
 		if (irq_id > 0) {
 			dsp->irq_id[core_id] = irq_id;
 			pr_info("%s got irq%d for core%d", __func__, irq_id, core_id);

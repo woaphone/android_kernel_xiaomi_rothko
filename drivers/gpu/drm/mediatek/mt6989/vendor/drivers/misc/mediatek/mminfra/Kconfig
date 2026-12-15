@@ -13,7 +13,6 @@ config MTK_MMINFRA
 config MTK_MT6989_SMMU_SHARE_GROUP
 	bool "MediaTek MT6989 shared SMMU DMA devices"
 	depends on DEVICE_MODULES_ARM_SMMU_V3=y
-	depends on !MTK_MMINFRA
 	help
 	  Bind the MediaTek shared stream devices to the standard platform DMA
 	  and IOMMU setup without enabling the unrelated MMInfra debug drivers.

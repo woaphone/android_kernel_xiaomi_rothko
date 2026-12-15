@@ -1377,6 +1377,7 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                         str_mblock[id].size,
                         O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                        dma_heap_put(pdma_heap);
                         if (IS_ERR(str_mblock[id].d_buf)) {
                             pr_info("dma_heap_buffer_alloc fail :%ld\n",
                                     PTR_ERR(str_mblock[id].d_buf));
@@ -1389,23 +1390,41 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                         if (IS_ERR(attach)) {
                             pr_info("dma_buf_attach fail :%ld\n",
                             PTR_ERR(attach));
+                            dma_buf_put(str_mblock[id].d_buf);
+                            str_mblock[id].d_buf = NULL;
+                            str_mblock[id].attach = NULL;
+                            str_mblock[id].fd = -1;
                             return -1;
                         }
 
                         str_mblock[id].sgt =
-                        dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                        dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                         sgt = str_mblock[id].sgt;
                         if (IS_ERR(sgt)) {
                                 dma_buf_detach(str_mblock[id].d_buf, attach);
                             pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                             PTR_ERR(sgt));
+                                dma_buf_put(str_mblock[id].d_buf);
+                                str_mblock[id].d_buf = NULL;
+                                str_mblock[id].attach = NULL;
+                                str_mblock[id].sgt = NULL;
+                                str_mblock[id].fd = -1;
                             return -1;
                         }
                         str_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                         str_mblock[id].start_dma = str_mblock[id].start_phys;
-                        ret = dma_buf_vmap(str_mblock[id].d_buf, &map);
+                        ret = dma_buf_vmap_unlocked(str_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(str_mblock[id].d_buf, attach);
+				dma_buf_put(str_mblock[id].d_buf);
+				str_mblock[id].start_phys = 0;
+				str_mblock[id].start_dma = 0;
+				str_mblock[id].d_buf = NULL;
+				str_mblock[id].attach = NULL;
+				str_mblock[id].sgt = NULL;
+				str_mblock[id].fd = -1;
 				return ret;
 			}
                         str_mblock[id].start_virt = (void *)map.vaddr;
@@ -1413,6 +1432,22 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                         get_dma_buf(str_mblock[id].d_buf);
                         str_mblock[id].fd =
                             dma_buf_fd(str_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                        if (str_mblock[id].fd < 0) {
+				ret = str_mblock[id].fd;
+				dma_buf_put(str_mblock[id].d_buf);
+				dma_buf_vunmap_unlocked(str_mblock[id].d_buf, &map);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(str_mblock[id].d_buf, attach);
+				dma_buf_put(str_mblock[id].d_buf);
+				str_mblock[id].start_virt = NULL;
+				str_mblock[id].start_phys = 0;
+				str_mblock[id].start_dma = 0;
+				str_mblock[id].d_buf = NULL;
+				str_mblock[id].attach = NULL;
+				str_mblock[id].sgt = NULL;
+				str_mblock[id].fd = -1;
+				return ret;
+                        }
                         dma_buf_begin_cpu_access(str_mblock[id].d_buf, DMA_BIDIRECTIONAL);
                         kref_init(&str_mblock[id].kref);
                         if (hcp_dbg_enable()) {
@@ -1449,6 +1484,7 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                         pdma_heap,
                         str_mblock[id].size, O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                    dma_heap_put(pdma_heap);
                     if (IS_ERR(str_mblock[id].d_buf)) {
                         pr_info("dma_heap_buffer_alloc fail :%ld\n",
                         PTR_ERR(str_mblock[id].d_buf));
@@ -1461,22 +1497,40 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                     if (IS_ERR(attach)) {
                         pr_info("dma_buf_attach fail :%ld\n",
                         PTR_ERR(attach));
+                        dma_buf_put(str_mblock[id].d_buf);
+                        str_mblock[id].d_buf = NULL;
+                        str_mblock[id].attach = NULL;
+                        str_mblock[id].fd = -1;
                         return -1;
                     }
 
-                    str_mblock[id].sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                    str_mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                     sgt = str_mblock[id].sgt;
                     if (IS_ERR(sgt)) {
                         dma_buf_detach(str_mblock[id].d_buf, attach);
                         pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                         PTR_ERR(sgt));
+                        dma_buf_put(str_mblock[id].d_buf);
+                        str_mblock[id].d_buf = NULL;
+                        str_mblock[id].attach = NULL;
+                        str_mblock[id].sgt = NULL;
+                        str_mblock[id].fd = -1;
                         return -1;
                     }
                     str_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                     str_mblock[id].start_dma = str_mblock[id].start_phys;
-                    ret = dma_buf_vmap(str_mblock[id].d_buf, &map);
+                    ret = dma_buf_vmap_unlocked(str_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(str_mblock[id].d_buf, attach);
+				dma_buf_put(str_mblock[id].d_buf);
+				str_mblock[id].start_phys = 0;
+				str_mblock[id].start_dma = 0;
+				str_mblock[id].d_buf = NULL;
+				str_mblock[id].attach = NULL;
+				str_mblock[id].sgt = NULL;
+				str_mblock[id].fd = -1;
 				return ret;
 			}
                     str_mblock[id].start_virt = (void *)map.vaddr;
@@ -1484,6 +1538,22 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                     get_dma_buf(str_mblock[id].d_buf);
                     str_mblock[id].fd =
                     dma_buf_fd(str_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                    if (str_mblock[id].fd < 0) {
+			ret = str_mblock[id].fd;
+			dma_buf_put(str_mblock[id].d_buf);
+			dma_buf_vunmap_unlocked(str_mblock[id].d_buf, &map);
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+			dma_buf_detach(str_mblock[id].d_buf, attach);
+			dma_buf_put(str_mblock[id].d_buf);
+			str_mblock[id].start_virt = NULL;
+			str_mblock[id].start_phys = 0;
+			str_mblock[id].start_dma = 0;
+			str_mblock[id].d_buf = NULL;
+			str_mblock[id].attach = NULL;
+			str_mblock[id].sgt = NULL;
+			str_mblock[id].fd = -1;
+			return ret;
+                    }
                     if (hcp_dbg_enable()) {
                         pr_debug("%s:[HCP_WORKING][%s] phys:0x%llx, virt:0x%p,"
                                 " dma:0x%llx,size:0x%llx, is_dma_buf:%d, fd:%d, d_buf:0x%p\n",
@@ -1509,6 +1579,7 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                         pdma_heap,
                         str_mblock[id].size, O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                    dma_heap_put(pdma_heap);
                     if (IS_ERR(str_mblock[id].d_buf)) {
                         pr_info("dma_heap_buffer_alloc fail :%ld\n",
                         PTR_ERR(str_mblock[id].d_buf));
@@ -1521,22 +1592,40 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                     if (IS_ERR(attach)) {
                         pr_info("dma_buf_attach fail :%ld\n",
                         PTR_ERR(attach));
+                        dma_buf_put(str_mblock[id].d_buf);
+                        str_mblock[id].d_buf = NULL;
+                        str_mblock[id].attach = NULL;
+                        str_mblock[id].fd = -1;
                         return -1;
                     }
 
-                    str_mblock[id].sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                    str_mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                     sgt = str_mblock[id].sgt;
                     if (IS_ERR(sgt)) {
                         dma_buf_detach(str_mblock[id].d_buf, attach);
                         pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                         PTR_ERR(sgt));
+                        dma_buf_put(str_mblock[id].d_buf);
+                        str_mblock[id].d_buf = NULL;
+                        str_mblock[id].attach = NULL;
+                        str_mblock[id].sgt = NULL;
+                        str_mblock[id].fd = -1;
                         return -1;
                     }
                     str_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                     str_mblock[id].start_dma = str_mblock[id].start_phys;
-                    ret = dma_buf_vmap(str_mblock[id].d_buf, &map);
+                    ret = dma_buf_vmap_unlocked(str_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(str_mblock[id].d_buf, attach);
+				dma_buf_put(str_mblock[id].d_buf);
+				str_mblock[id].start_phys = 0;
+				str_mblock[id].start_dma = 0;
+				str_mblock[id].d_buf = NULL;
+				str_mblock[id].attach = NULL;
+				str_mblock[id].sgt = NULL;
+				str_mblock[id].fd = -1;
 				return ret;
 			}
                     str_mblock[id].start_virt = (void *)map.vaddr;
@@ -1544,6 +1633,22 @@ static int isp7sp_module_driver_allocate_working_buffer_streaming(struct mtk_hcp
                     get_dma_buf(str_mblock[id].d_buf);
                     str_mblock[id].fd =
                     dma_buf_fd(str_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                    if (str_mblock[id].fd < 0) {
+			ret = str_mblock[id].fd;
+			dma_buf_put(str_mblock[id].d_buf);
+			dma_buf_vunmap_unlocked(str_mblock[id].d_buf, &map);
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+			dma_buf_detach(str_mblock[id].d_buf, attach);
+			dma_buf_put(str_mblock[id].d_buf);
+			str_mblock[id].start_virt = NULL;
+			str_mblock[id].start_phys = 0;
+			str_mblock[id].start_dma = 0;
+			str_mblock[id].d_buf = NULL;
+			str_mblock[id].attach = NULL;
+			str_mblock[id].sgt = NULL;
+			str_mblock[id].fd = -1;
+			return ret;
+                    }
                     if (hcp_dbg_enable()) {
                         pr_debug("%s:[HCP_WORKING_DEFAULT][%s] phys:0x%llx,"
                             " virt:0x%p, dma:0x%llx, size:0x%llx, is_dma_buf:%d, fd:%d, d_buf:0x%p\n",
@@ -1612,6 +1717,7 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                         cap_mblock[id].size,
                         O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                        dma_heap_put(pdma_heap);
                         if (IS_ERR(cap_mblock[id].d_buf)) {
                             pr_info("dma_heap_buffer_alloc fail :%ld\n",
                                     PTR_ERR(cap_mblock[id].d_buf));
@@ -1624,23 +1730,41 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                         if (IS_ERR(attach)) {
                             pr_info("dma_buf_attach fail :%ld\n",
                             PTR_ERR(attach));
+                            dma_buf_put(cap_mblock[id].d_buf);
+                            cap_mblock[id].d_buf = NULL;
+                            cap_mblock[id].attach = NULL;
+                            cap_mblock[id].fd = -1;
                             return -1;
                         }
 
                         cap_mblock[id].sgt =
-                        dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                        dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                         sgt = cap_mblock[id].sgt;
                         if (IS_ERR(sgt)) {
                                 dma_buf_detach(cap_mblock[id].d_buf, attach);
                             pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                             PTR_ERR(sgt));
+                                dma_buf_put(cap_mblock[id].d_buf);
+                                cap_mblock[id].d_buf = NULL;
+                                cap_mblock[id].attach = NULL;
+                                cap_mblock[id].sgt = NULL;
+                                cap_mblock[id].fd = -1;
                             return -1;
                         }
                         cap_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                         cap_mblock[id].start_dma = cap_mblock[id].start_phys;
-                        ret = dma_buf_vmap(cap_mblock[id].d_buf, &map);
+                        ret = dma_buf_vmap_unlocked(cap_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(cap_mblock[id].d_buf, attach);
+				dma_buf_put(cap_mblock[id].d_buf);
+				cap_mblock[id].start_phys = 0;
+				cap_mblock[id].start_dma = 0;
+				cap_mblock[id].d_buf = NULL;
+				cap_mblock[id].attach = NULL;
+				cap_mblock[id].sgt = NULL;
+				cap_mblock[id].fd = -1;
 				return ret;
 			}
                         cap_mblock[id].start_virt = (void *)map.vaddr;
@@ -1648,6 +1772,22 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                         get_dma_buf(cap_mblock[id].d_buf);
                         cap_mblock[id].fd =
                             dma_buf_fd(cap_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                        if (cap_mblock[id].fd < 0) {
+				ret = cap_mblock[id].fd;
+				dma_buf_put(cap_mblock[id].d_buf);
+				dma_buf_vunmap_unlocked(cap_mblock[id].d_buf, &map);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(cap_mblock[id].d_buf, attach);
+				dma_buf_put(cap_mblock[id].d_buf);
+				cap_mblock[id].start_virt = NULL;
+				cap_mblock[id].start_phys = 0;
+				cap_mblock[id].start_dma = 0;
+				cap_mblock[id].d_buf = NULL;
+				cap_mblock[id].attach = NULL;
+				cap_mblock[id].sgt = NULL;
+				cap_mblock[id].fd = -1;
+				return ret;
+                        }
                         dma_buf_begin_cpu_access(cap_mblock[id].d_buf, DMA_BIDIRECTIONAL);
                         kref_init(&cap_mblock[id].kref);
                         if (hcp_dbg_enable()) {
@@ -1684,6 +1824,7 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                         pdma_heap,
                         cap_mblock[id].size, O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                    dma_heap_put(pdma_heap);
                     if (IS_ERR(cap_mblock[id].d_buf)) {
                         pr_info("dma_heap_buffer_alloc fail :%ld\n",
                         PTR_ERR(cap_mblock[id].d_buf));
@@ -1696,22 +1837,40 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                     if (IS_ERR(attach)) {
                         pr_info("dma_buf_attach fail :%ld\n",
                         PTR_ERR(attach));
+                        dma_buf_put(cap_mblock[id].d_buf);
+                        cap_mblock[id].d_buf = NULL;
+                        cap_mblock[id].attach = NULL;
+                        cap_mblock[id].fd = -1;
                         return -1;
                     }
 
-                    cap_mblock[id].sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                    cap_mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                     sgt = cap_mblock[id].sgt;
                     if (IS_ERR(sgt)) {
                         dma_buf_detach(cap_mblock[id].d_buf, attach);
                         pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                         PTR_ERR(sgt));
+                        dma_buf_put(cap_mblock[id].d_buf);
+                        cap_mblock[id].d_buf = NULL;
+                        cap_mblock[id].attach = NULL;
+                        cap_mblock[id].sgt = NULL;
+                        cap_mblock[id].fd = -1;
                         return -1;
                     }
                     cap_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                     cap_mblock[id].start_dma = cap_mblock[id].start_phys;
-                    ret = dma_buf_vmap(cap_mblock[id].d_buf, &map);
+                    ret = dma_buf_vmap_unlocked(cap_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(cap_mblock[id].d_buf, attach);
+				dma_buf_put(cap_mblock[id].d_buf);
+				cap_mblock[id].start_phys = 0;
+				cap_mblock[id].start_dma = 0;
+				cap_mblock[id].d_buf = NULL;
+				cap_mblock[id].attach = NULL;
+				cap_mblock[id].sgt = NULL;
+				cap_mblock[id].fd = -1;
 				return ret;
 			}
                     cap_mblock[id].start_virt = (void *)map.vaddr;
@@ -1719,6 +1878,22 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                     get_dma_buf(cap_mblock[id].d_buf);
                     cap_mblock[id].fd =
                     dma_buf_fd(cap_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                    if (cap_mblock[id].fd < 0) {
+			ret = cap_mblock[id].fd;
+			dma_buf_put(cap_mblock[id].d_buf);
+			dma_buf_vunmap_unlocked(cap_mblock[id].d_buf, &map);
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+			dma_buf_detach(cap_mblock[id].d_buf, attach);
+			dma_buf_put(cap_mblock[id].d_buf);
+			cap_mblock[id].start_virt = NULL;
+			cap_mblock[id].start_phys = 0;
+			cap_mblock[id].start_dma = 0;
+			cap_mblock[id].d_buf = NULL;
+			cap_mblock[id].attach = NULL;
+			cap_mblock[id].sgt = NULL;
+			cap_mblock[id].fd = -1;
+			return ret;
+                    }
                     if (hcp_dbg_enable()) {
                         pr_debug("%s:[HCP_WORKING][%s] phys:0x%llx, virt:0x%p,"
                             " dma:0x%llx,size:0x%llx, is_dma_buf:%d, fd:%d, d_buf:0x%p\n",
@@ -1744,6 +1919,7 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                         pdma_heap,
                         cap_mblock[id].size, O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                    dma_heap_put(pdma_heap);
                     if (IS_ERR(cap_mblock[id].d_buf)) {
                         pr_info("dma_heap_buffer_alloc fail :%ld\n",
                         PTR_ERR(cap_mblock[id].d_buf));
@@ -1756,22 +1932,40 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                     if (IS_ERR(attach)) {
                         pr_info("dma_buf_attach fail :%ld\n",
                         PTR_ERR(attach));
+                        dma_buf_put(cap_mblock[id].d_buf);
+                        cap_mblock[id].d_buf = NULL;
+                        cap_mblock[id].attach = NULL;
+                        cap_mblock[id].fd = -1;
                         return -1;
                     }
 
-                    cap_mblock[id].sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                    cap_mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                     sgt = cap_mblock[id].sgt;
                     if (IS_ERR(sgt)) {
                         dma_buf_detach(cap_mblock[id].d_buf, attach);
                         pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                         PTR_ERR(sgt));
+                        dma_buf_put(cap_mblock[id].d_buf);
+                        cap_mblock[id].d_buf = NULL;
+                        cap_mblock[id].attach = NULL;
+                        cap_mblock[id].sgt = NULL;
+                        cap_mblock[id].fd = -1;
                         return -1;
                     }
                     cap_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                     cap_mblock[id].start_dma = cap_mblock[id].start_phys;
-                    ret = dma_buf_vmap(cap_mblock[id].d_buf, &map);
+                    ret = dma_buf_vmap_unlocked(cap_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(cap_mblock[id].d_buf, attach);
+				dma_buf_put(cap_mblock[id].d_buf);
+				cap_mblock[id].start_phys = 0;
+				cap_mblock[id].start_dma = 0;
+				cap_mblock[id].d_buf = NULL;
+				cap_mblock[id].attach = NULL;
+				cap_mblock[id].sgt = NULL;
+				cap_mblock[id].fd = -1;
 				return ret;
 			}
                     cap_mblock[id].start_virt = (void *)map.vaddr;
@@ -1779,6 +1973,22 @@ static int isp7sp_module_driver_allocate_working_buffer_capture(struct mtk_hcp *
                     get_dma_buf(cap_mblock[id].d_buf);
                     cap_mblock[id].fd =
                     dma_buf_fd(cap_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                    if (cap_mblock[id].fd < 0) {
+			ret = cap_mblock[id].fd;
+			dma_buf_put(cap_mblock[id].d_buf);
+			dma_buf_vunmap_unlocked(cap_mblock[id].d_buf, &map);
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+			dma_buf_detach(cap_mblock[id].d_buf, attach);
+			dma_buf_put(cap_mblock[id].d_buf);
+			cap_mblock[id].start_virt = NULL;
+			cap_mblock[id].start_phys = 0;
+			cap_mblock[id].start_dma = 0;
+			cap_mblock[id].d_buf = NULL;
+			cap_mblock[id].attach = NULL;
+			cap_mblock[id].sgt = NULL;
+			cap_mblock[id].fd = -1;
+			return ret;
+                    }
                     if (hcp_dbg_enable()) {
                         pr_debug("%s:[HCP_WORKING_DEFAULT][%s] phys:0x%llx,"
                             " virt:0x%p, dma:0x%llx, size:0x%llx, is_dma_buf:%d, fd:%d, d_buf:0x%p\n",
@@ -1848,6 +2058,7 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                         smvr_mblock[id].size,
                         O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                        dma_heap_put(pdma_heap);
                         if (IS_ERR(smvr_mblock[id].d_buf)) {
                             pr_info("dma_heap_buffer_alloc fail :%ld\n",
                                     PTR_ERR(smvr_mblock[id].d_buf));
@@ -1860,23 +2071,41 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                         if (IS_ERR(attach)) {
                             pr_info("dma_buf_attach fail :%ld\n",
                             PTR_ERR(attach));
+                            dma_buf_put(smvr_mblock[id].d_buf);
+                            smvr_mblock[id].d_buf = NULL;
+                            smvr_mblock[id].attach = NULL;
+                            smvr_mblock[id].fd = -1;
                             return -1;
                         }
 
                         smvr_mblock[id].sgt =
-                        dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                        dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                         sgt = smvr_mblock[id].sgt;
                         if (IS_ERR(sgt)) {
                                 dma_buf_detach(smvr_mblock[id].d_buf, attach);
                             pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                             PTR_ERR(sgt));
+                                dma_buf_put(smvr_mblock[id].d_buf);
+                                smvr_mblock[id].d_buf = NULL;
+                                smvr_mblock[id].attach = NULL;
+                                smvr_mblock[id].sgt = NULL;
+                                smvr_mblock[id].fd = -1;
                             return -1;
                         }
                         smvr_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                         smvr_mblock[id].start_dma = smvr_mblock[id].start_phys;
-                        ret = dma_buf_vmap(smvr_mblock[id].d_buf, &map);
+                        ret = dma_buf_vmap_unlocked(smvr_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(smvr_mblock[id].d_buf, attach);
+				dma_buf_put(smvr_mblock[id].d_buf);
+				smvr_mblock[id].start_phys = 0;
+				smvr_mblock[id].start_dma = 0;
+				smvr_mblock[id].d_buf = NULL;
+				smvr_mblock[id].attach = NULL;
+				smvr_mblock[id].sgt = NULL;
+				smvr_mblock[id].fd = -1;
 				return ret;
 			}
                         smvr_mblock[id].start_virt = (void *)map.vaddr;
@@ -1884,6 +2113,22 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                         get_dma_buf(smvr_mblock[id].d_buf);
                         smvr_mblock[id].fd =
                             dma_buf_fd(smvr_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                        if (smvr_mblock[id].fd < 0) {
+				ret = smvr_mblock[id].fd;
+				dma_buf_put(smvr_mblock[id].d_buf);
+				dma_buf_vunmap_unlocked(smvr_mblock[id].d_buf, &map);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(smvr_mblock[id].d_buf, attach);
+				dma_buf_put(smvr_mblock[id].d_buf);
+				smvr_mblock[id].start_virt = NULL;
+				smvr_mblock[id].start_phys = 0;
+				smvr_mblock[id].start_dma = 0;
+				smvr_mblock[id].d_buf = NULL;
+				smvr_mblock[id].attach = NULL;
+				smvr_mblock[id].sgt = NULL;
+				smvr_mblock[id].fd = -1;
+				return ret;
+                        }
                         dma_buf_begin_cpu_access(smvr_mblock[id].d_buf, DMA_BIDIRECTIONAL);
                         kref_init(&smvr_mblock[id].kref);
                         if (hcp_dbg_enable()) {
@@ -1920,6 +2165,7 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                         pdma_heap,
                         smvr_mblock[id].size, O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                    dma_heap_put(pdma_heap);
                     if (IS_ERR(smvr_mblock[id].d_buf)) {
                         pr_info("dma_heap_buffer_alloc fail :%ld\n",
                         PTR_ERR(smvr_mblock[id].d_buf));
@@ -1932,22 +2178,40 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                     if (IS_ERR(attach)) {
                         pr_info("dma_buf_attach fail :%ld\n",
                         PTR_ERR(attach));
+                        dma_buf_put(smvr_mblock[id].d_buf);
+                        smvr_mblock[id].d_buf = NULL;
+                        smvr_mblock[id].attach = NULL;
+                        smvr_mblock[id].fd = -1;
                         return -1;
                     }
 
-                    smvr_mblock[id].sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                    smvr_mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                     sgt = smvr_mblock[id].sgt;
                     if (IS_ERR(sgt)) {
                         dma_buf_detach(smvr_mblock[id].d_buf, attach);
                         pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                         PTR_ERR(sgt));
+                        dma_buf_put(smvr_mblock[id].d_buf);
+                        smvr_mblock[id].d_buf = NULL;
+                        smvr_mblock[id].attach = NULL;
+                        smvr_mblock[id].sgt = NULL;
+                        smvr_mblock[id].fd = -1;
                         return -1;
                     }
                     smvr_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                     smvr_mblock[id].start_dma = smvr_mblock[id].start_phys;
-                    ret = dma_buf_vmap(smvr_mblock[id].d_buf, &map);
+                    ret = dma_buf_vmap_unlocked(smvr_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(smvr_mblock[id].d_buf, attach);
+				dma_buf_put(smvr_mblock[id].d_buf);
+				smvr_mblock[id].start_phys = 0;
+				smvr_mblock[id].start_dma = 0;
+				smvr_mblock[id].d_buf = NULL;
+				smvr_mblock[id].attach = NULL;
+				smvr_mblock[id].sgt = NULL;
+				smvr_mblock[id].fd = -1;
 				return ret;
 			}
                     smvr_mblock[id].start_virt = (void *)map.vaddr;
@@ -1955,6 +2219,22 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                     get_dma_buf(smvr_mblock[id].d_buf);
                     smvr_mblock[id].fd =
                     dma_buf_fd(smvr_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                    if (smvr_mblock[id].fd < 0) {
+			ret = smvr_mblock[id].fd;
+			dma_buf_put(smvr_mblock[id].d_buf);
+			dma_buf_vunmap_unlocked(smvr_mblock[id].d_buf, &map);
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+			dma_buf_detach(smvr_mblock[id].d_buf, attach);
+			dma_buf_put(smvr_mblock[id].d_buf);
+			smvr_mblock[id].start_virt = NULL;
+			smvr_mblock[id].start_phys = 0;
+			smvr_mblock[id].start_dma = 0;
+			smvr_mblock[id].d_buf = NULL;
+			smvr_mblock[id].attach = NULL;
+			smvr_mblock[id].sgt = NULL;
+			smvr_mblock[id].fd = -1;
+			return ret;
+                    }
                     if (hcp_dbg_enable()) {
                         pr_debug("%s:[HCP_WORKING][%s] phys:0x%llx, virt:0x%p,"
                             " dma:0x%llx,size:0x%llx, is_dma_buf:%d, fd:%d, d_buf:0x%p\n",
@@ -1980,6 +2260,7 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                         pdma_heap,
                         smvr_mblock[id].size, O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                    dma_heap_put(pdma_heap);
                     if (IS_ERR(smvr_mblock[id].d_buf)) {
                         pr_info("dma_heap_buffer_alloc fail :%ld\n",
                         PTR_ERR(smvr_mblock[id].d_buf));
@@ -1992,22 +2273,40 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                     if (IS_ERR(attach)) {
                         pr_info("dma_buf_attach fail :%ld\n",
                         PTR_ERR(attach));
+                        dma_buf_put(smvr_mblock[id].d_buf);
+                        smvr_mblock[id].d_buf = NULL;
+                        smvr_mblock[id].attach = NULL;
+                        smvr_mblock[id].fd = -1;
                         return -1;
                     }
 
-                    smvr_mblock[id].sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                    smvr_mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                     sgt = smvr_mblock[id].sgt;
                     if (IS_ERR(sgt)) {
                         dma_buf_detach(smvr_mblock[id].d_buf, attach);
                         pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                         PTR_ERR(sgt));
+                        dma_buf_put(smvr_mblock[id].d_buf);
+                        smvr_mblock[id].d_buf = NULL;
+                        smvr_mblock[id].attach = NULL;
+                        smvr_mblock[id].sgt = NULL;
+                        smvr_mblock[id].fd = -1;
                         return -1;
                     }
                     smvr_mblock[id].start_phys = sg_dma_address(sgt->sgl);
                     smvr_mblock[id].start_dma = smvr_mblock[id].start_phys;
-                    ret = dma_buf_vmap(smvr_mblock[id].d_buf, &map);
+                    ret = dma_buf_vmap_unlocked(smvr_mblock[id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(smvr_mblock[id].d_buf, attach);
+				dma_buf_put(smvr_mblock[id].d_buf);
+				smvr_mblock[id].start_phys = 0;
+				smvr_mblock[id].start_dma = 0;
+				smvr_mblock[id].d_buf = NULL;
+				smvr_mblock[id].attach = NULL;
+				smvr_mblock[id].sgt = NULL;
+				smvr_mblock[id].fd = -1;
 				return ret;
 			}
                     smvr_mblock[id].start_virt = (void *)map.vaddr;
@@ -2015,6 +2314,22 @@ static int isp7sp_module_driver_allocate_working_buffer_smvr(struct mtk_hcp *hcp
                     get_dma_buf(smvr_mblock[id].d_buf);
                     smvr_mblock[id].fd =
                     dma_buf_fd(smvr_mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+                    if (smvr_mblock[id].fd < 0) {
+			ret = smvr_mblock[id].fd;
+			dma_buf_put(smvr_mblock[id].d_buf);
+			dma_buf_vunmap_unlocked(smvr_mblock[id].d_buf, &map);
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+			dma_buf_detach(smvr_mblock[id].d_buf, attach);
+			dma_buf_put(smvr_mblock[id].d_buf);
+			smvr_mblock[id].start_virt = NULL;
+			smvr_mblock[id].start_phys = 0;
+			smvr_mblock[id].start_dma = 0;
+			smvr_mblock[id].d_buf = NULL;
+			smvr_mblock[id].attach = NULL;
+			smvr_mblock[id].sgt = NULL;
+			smvr_mblock[id].fd = -1;
+			return ret;
+                    }
                     if (hcp_dbg_enable()) {
                         pr_debug("%s:[HCP_WORKING_DEFAULT][%s] phys:0x%llx,"
                             " virt:0x%p, dma:0x%llx, size:0x%llx, is_dma_buf:%d, fd:%d, d_buf:0x%p\n",
@@ -2089,6 +2404,7 @@ int isp7sp_allocate_gce_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mod
                         gmblock[g_id].size,
                         O_RDWR | O_CLOEXEC,
                         DMA_HEAP_VALID_HEAP_FLAGS);
+                        dma_heap_put(pdma_heap);
                         if (IS_ERR(gmblock[g_id].d_buf)) {
                             pr_info("dma_heap_buffer_alloc fail :%ld\n",
                                 PTR_ERR(gmblock[g_id].d_buf));
@@ -2101,23 +2417,41 @@ int isp7sp_allocate_gce_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mod
                         if (IS_ERR(attach)) {
                             pr_info("dma_buf_attach fail :%ld\n",
                             PTR_ERR(attach));
+                            dma_buf_put(gmblock[g_id].d_buf);
+                            gmblock[g_id].d_buf = NULL;
+                            gmblock[g_id].attach = NULL;
+                            gmblock[g_id].fd = -1;
                             return -1;
                         }
 
                         gmblock[g_id].sgt =
-                        dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+                        dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
                             sgt = gmblock[g_id].sgt;
                         if (IS_ERR(sgt)) {
                                 dma_buf_detach(gmblock[g_id].d_buf, attach);
                             pr_info("dma_buf_map_attachment fail sgt:%ld\n",
                             PTR_ERR(sgt));
+                                dma_buf_put(gmblock[g_id].d_buf);
+                                gmblock[g_id].d_buf = NULL;
+                                gmblock[g_id].attach = NULL;
+                                gmblock[g_id].sgt = NULL;
+                                gmblock[g_id].fd = -1;
                             return -1;
                         }
                         gmblock[g_id].start_phys = sg_dma_address(sgt->sgl);
                         gmblock[g_id].start_dma = gmblock[g_id].start_phys;
-                        ret = dma_buf_vmap(gmblock[g_id].d_buf, &map);
+                        ret = dma_buf_vmap_unlocked(gmblock[g_id].d_buf, &map);
 			if (ret) {
 				pr_info("sg_dma_address fail(%d)\n", ret);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(gmblock[g_id].d_buf, attach);
+				dma_buf_put(gmblock[g_id].d_buf);
+				gmblock[g_id].start_phys = 0;
+				gmblock[g_id].start_dma = 0;
+				gmblock[g_id].d_buf = NULL;
+				gmblock[g_id].attach = NULL;
+				gmblock[g_id].sgt = NULL;
+				gmblock[g_id].fd = -1;
 				return ret;
 			}
                         gmblock[g_id].start_virt = (void *)map.vaddr;
@@ -2125,6 +2459,22 @@ int isp7sp_allocate_gce_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mod
                         get_dma_buf(gmblock[g_id].d_buf);
                         gmblock[g_id].fd =
                             dma_buf_fd(gmblock[g_id].d_buf, O_RDWR | O_CLOEXEC);
+                        if (gmblock[g_id].fd < 0) {
+				ret = gmblock[g_id].fd;
+				dma_buf_put(gmblock[g_id].d_buf);
+				dma_buf_vunmap_unlocked(gmblock[g_id].d_buf, &map);
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+				dma_buf_detach(gmblock[g_id].d_buf, attach);
+				dma_buf_put(gmblock[g_id].d_buf);
+				gmblock[g_id].start_virt = NULL;
+				gmblock[g_id].start_phys = 0;
+				gmblock[g_id].start_dma = 0;
+				gmblock[g_id].d_buf = NULL;
+				gmblock[g_id].attach = NULL;
+				gmblock[g_id].sgt = NULL;
+				gmblock[g_id].fd = -1;
+				return ret;
+                        }
                         dma_buf_begin_cpu_access(gmblock[g_id].d_buf, DMA_BIDIRECTIONAL);
                         kref_init(&gmblock[g_id].kref);
                         if (hcp_dbg_enable()) {
@@ -2225,7 +2575,7 @@ static void gce_release_streaming(struct kref *ref)
 	struct mtk_hcp_streaming_reserve_mblock *mblock =
 		container_of(ref, struct mtk_hcp_streaming_reserve_mblock, kref);
 
-    if (IS_ERR(mblock->d_buf)) {
+    if (IS_ERR_OR_NULL(mblock->d_buf)) {
         pr_info("streaming gce dma_heap_buffer_alloc fail :%ld\n",
                       PTR_ERR(mblock->d_buf));
         mblock->mem_priv = NULL;
@@ -2240,9 +2590,9 @@ static void gce_release_streaming(struct kref *ref)
 	    mblock->sgt = NULL;
         return;
     } else {
-    	dma_buf_vunmap(mblock->d_buf, &mblock->map);
+	dma_buf_vunmap_unlocked(mblock->d_buf, &mblock->map);
     	/* free iova */
-    	dma_buf_unmap_attachment(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
+	dma_buf_unmap_attachment_unlocked(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
     	dma_buf_detach(mblock->d_buf, mblock->attach);
     	dma_buf_end_cpu_access(mblock->d_buf, DMA_BIDIRECTIONAL);
     	dma_buf_put(mblock->d_buf);
@@ -2290,7 +2640,7 @@ static void gce_release_capture(struct kref *ref)
 	struct mtk_hcp_capture_reserve_mblock *mblock =
 		container_of(ref, struct mtk_hcp_capture_reserve_mblock, kref);
 
-    if (IS_ERR(mblock->d_buf)) {
+    if (IS_ERR_OR_NULL(mblock->d_buf)) {
         pr_info("capture gce dma_heap_buffer_alloc fail :%ld\n",
                       PTR_ERR(mblock->d_buf));
         mblock->mem_priv = NULL;
@@ -2305,9 +2655,9 @@ static void gce_release_capture(struct kref *ref)
 	    mblock->sgt = NULL;
         return;
     } else {
-    	dma_buf_vunmap(mblock->d_buf, &mblock->map);
+	dma_buf_vunmap_unlocked(mblock->d_buf, &mblock->map);
     	/* free iova */
-    	dma_buf_unmap_attachment(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
+	dma_buf_unmap_attachment_unlocked(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
     	dma_buf_detach(mblock->d_buf, mblock->attach);
     	dma_buf_end_cpu_access(mblock->d_buf, DMA_BIDIRECTIONAL);
     	dma_buf_put(mblock->d_buf);
@@ -2355,7 +2705,7 @@ static void gce_release_smvr(struct kref *ref)
 	struct mtk_hcp_smvr_reserve_mblock *mblock =
 		container_of(ref, struct mtk_hcp_smvr_reserve_mblock, kref);
 
-    if (IS_ERR(mblock->d_buf)) {
+    if (IS_ERR_OR_NULL(mblock->d_buf)) {
         pr_info("smvr gce dma_heap_buffer_alloc fail :%ld\n",
                       PTR_ERR(mblock->d_buf));
         mblock->mem_priv = NULL;
@@ -2370,9 +2720,9 @@ static void gce_release_smvr(struct kref *ref)
 	    mblock->sgt = NULL;
         return;
     } else {
-    	dma_buf_vunmap(mblock->d_buf, &mblock->map);
+	dma_buf_vunmap_unlocked(mblock->d_buf, &mblock->map);
     	/* free iova */
-    	dma_buf_unmap_attachment(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
+	dma_buf_unmap_attachment_unlocked(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
     	dma_buf_detach(mblock->d_buf, mblock->attach);
     	dma_buf_end_cpu_access(mblock->d_buf, DMA_BIDIRECTIONAL);
     	dma_buf_put(mblock->d_buf);
@@ -2421,14 +2771,14 @@ static void gce_release_token(struct kref *ref)
 	struct mtk_hcp_gce_token_reserve_mblock *mblock =
 		container_of(ref, struct mtk_hcp_gce_token_reserve_mblock, kref);
 
-    if (IS_ERR(mblock->d_buf)) {
+    if (IS_ERR_OR_NULL(mblock->d_buf)) {
         pr_info("dma_heap_buffer_alloc fail :%ld\n",
                       PTR_ERR(mblock->d_buf));
         return;
     } else {
-    	dma_buf_vunmap(mblock->d_buf, &mblock->map);
+	dma_buf_vunmap_unlocked(mblock->d_buf, &mblock->map);
     	/* free iova */
-    	dma_buf_unmap_attachment(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
+	dma_buf_unmap_attachment_unlocked(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
     	dma_buf_detach(mblock->d_buf, mblock->attach);
     	dma_buf_end_cpu_access(mblock->d_buf, DMA_BIDIRECTIONAL);
     	dma_buf_put(mblock->d_buf);
@@ -2635,6 +2985,7 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 					mblock[id].size,
 					O_RDWR | O_CLOEXEC,
 					DMA_HEAP_VALID_HEAP_FLAGS);
+				dma_heap_put(pdma_heap);
 				if (IS_ERR(mblock[id].d_buf)) {
 					pr_info("dma_heap_buffer_alloc fail :%ld\n",
 					PTR_ERR(mblock[id].d_buf));
@@ -2647,23 +2998,41 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 				if (IS_ERR(attach)) {
 					pr_info("dma_buf_attach fail :%ld\n",
 					PTR_ERR(attach));
+				    dma_buf_put(mblock[id].d_buf);
+				    mblock[id].d_buf = NULL;
+				    mblock[id].attach = NULL;
+				    mblock[id].fd = -1;
 					return -1;
 				}
 
 				mblock[id].sgt =
-					dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+					dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 				sgt = mblock[id].sgt;
 				if (IS_ERR(sgt)) {
 					dma_buf_detach(mblock[id].d_buf, attach);
 					pr_info("dma_buf_map_attachment fail sgt:%ld\n",
 					PTR_ERR(sgt));
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
 					return -1;
 				}
 				mblock[id].start_phys = sg_dma_address(sgt->sgl);
 				mblock[id].start_dma = mblock[id].start_phys;
-				ret = dma_buf_vmap(mblock[id].d_buf, &map);
+				ret = dma_buf_vmap_unlocked(mblock[id].d_buf, &map);
 				if (ret) {
 					pr_info("sg_dma_address fail\n");
+					dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].start_phys = 0;
+					mblock[id].start_dma = 0;
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
 					return ret;
 				}
 				mblock[id].start_virt = (void *)map.vaddr;
@@ -2671,6 +3040,22 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 				get_dma_buf(mblock[id].d_buf);
 				mblock[id].fd =
 					dma_buf_fd(mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+				if (mblock[id].fd < 0) {
+					ret = mblock[id].fd;
+					dma_buf_put(mblock[id].d_buf);
+					dma_buf_vunmap_unlocked(mblock[id].d_buf, &map);
+					dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].start_virt = NULL;
+					mblock[id].start_phys = 0;
+					mblock[id].start_dma = 0;
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
+					return ret;
+				}
 				dma_buf_begin_cpu_access(mblock[id].d_buf, DMA_BIDIRECTIONAL);
 				kref_init(&mblock[id].kref);
                 if (hcp_dbg_enable()) {
@@ -2705,6 +3090,7 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 					pdma_heap,
 					mblock[id].size, O_RDWR | O_CLOEXEC,
 					DMA_HEAP_VALID_HEAP_FLAGS);
+				dma_heap_put(pdma_heap);
 				if (IS_ERR(mblock[id].d_buf)) {
 					pr_info("dma_heap_buffer_alloc fail :%ld\n",
 					PTR_ERR(mblock[id].d_buf));
@@ -2717,22 +3103,40 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 				if (IS_ERR(attach)) {
 					pr_info("dma_buf_attach fail :%ld\n",
 					PTR_ERR(attach));
+				    dma_buf_put(mblock[id].d_buf);
+				    mblock[id].d_buf = NULL;
+				    mblock[id].attach = NULL;
+				    mblock[id].fd = -1;
 					return -1;
 				}
 
-				mblock[id].sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+				mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 				sgt = mblock[id].sgt;
 				if (IS_ERR(sgt)) {
 					dma_buf_detach(mblock[id].d_buf, attach);
 					pr_info("dma_buf_map_attachment fail sgt:%ld\n",
 					PTR_ERR(sgt));
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
 					return -1;
 				}
 				mblock[id].start_phys = sg_dma_address(sgt->sgl);
 				mblock[id].start_dma = mblock[id].start_phys;
-				ret = dma_buf_vmap(mblock[id].d_buf, &map);
+				ret = dma_buf_vmap_unlocked(mblock[id].d_buf, &map);
 				if (ret) {
 					pr_info("sg_dma_address fail\n");
+					dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].start_phys = 0;
+					mblock[id].start_dma = 0;
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
 					return ret;
 				}
 				mblock[id].start_virt = (void *)map.vaddr;
@@ -2740,6 +3144,22 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 				get_dma_buf(mblock[id].d_buf);
 				mblock[id].fd =
 					dma_buf_fd(mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+				if (mblock[id].fd < 0) {
+					ret = mblock[id].fd;
+					dma_buf_put(mblock[id].d_buf);
+					dma_buf_vunmap_unlocked(mblock[id].d_buf, &map);
+					dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].start_virt = NULL;
+					mblock[id].start_phys = 0;
+					mblock[id].start_dma = 0;
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
+					return ret;
+				}
 				break;
 			default:
 
@@ -2754,6 +3174,7 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 					pdma_heap,
 					mblock[id].size, O_RDWR | O_CLOEXEC,
 					DMA_HEAP_VALID_HEAP_FLAGS);
+				dma_heap_put(pdma_heap);
 				if (IS_ERR(mblock[id].d_buf)) {
 					pr_info("dma_heap_buffer_alloc fail :%ld\n",
 					PTR_ERR(mblock[id].d_buf));
@@ -2766,22 +3187,40 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 				if (IS_ERR(attach)) {
 					pr_info("dma_buf_attach fail :%ld\n",
 					PTR_ERR(attach));
+				    dma_buf_put(mblock[id].d_buf);
+				    mblock[id].d_buf = NULL;
+				    mblock[id].attach = NULL;
+				    mblock[id].fd = -1;
 					return -1;
 				}
 
-				mblock[id].sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+				mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 				sgt = mblock[id].sgt;
 				if (IS_ERR(sgt)) {
 					dma_buf_detach(mblock[id].d_buf, attach);
 					pr_info("dma_buf_map_attachment fail sgt:%ld\n",
 					PTR_ERR(sgt));
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
 					return -1;
 				}
 				mblock[id].start_phys = sg_dma_address(sgt->sgl);
 				mblock[id].start_dma = mblock[id].start_phys;
-				ret = dma_buf_vmap(mblock[id].d_buf, &map);
+				ret = dma_buf_vmap_unlocked(mblock[id].d_buf, &map);
 				if (ret) {
 					pr_info("sg_dma_address fail\n");
+					dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].start_phys = 0;
+					mblock[id].start_dma = 0;
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
 					return ret;
 				}
 				mblock[id].start_virt = (void *)map.vaddr;
@@ -2789,6 +3228,22 @@ int isp7sp_allocate_working_buffer(struct mtk_hcp *hcp_dev, unsigned int mode)
 				get_dma_buf(mblock[id].d_buf);
 				mblock[id].fd =
 					dma_buf_fd(mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+				if (mblock[id].fd < 0) {
+					ret = mblock[id].fd;
+					dma_buf_put(mblock[id].d_buf);
+					dma_buf_vunmap_unlocked(mblock[id].d_buf, &map);
+					dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].start_virt = NULL;
+					mblock[id].start_phys = 0;
+					mblock[id].start_dma = 0;
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					mblock[id].fd = -1;
+					return ret;
+				}
 				//dma_buf_begin_cpu_access(mblock[id].d_buf, DMA_BIDIRECTIONAL);
 				break;
 			}
@@ -2825,9 +3280,12 @@ static void gce_release(struct kref *ref)
 	struct mtk_hcp_reserve_mblock *mblock =
 		container_of(ref, struct mtk_hcp_reserve_mblock, kref);
 
-	dma_buf_vunmap(mblock->d_buf, &mblock->map);
+	if (IS_ERR_OR_NULL(mblock->d_buf))
+		return;
+
+	dma_buf_vunmap_unlocked(mblock->d_buf, &mblock->map);
 	/* free iova */
-	dma_buf_unmap_attachment(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
+	dma_buf_unmap_attachment_unlocked(mblock->attach, mblock->sgt, DMA_BIDIRECTIONAL);
 	dma_buf_detach(mblock->d_buf, mblock->attach);
 	dma_buf_end_cpu_access(mblock->d_buf, DMA_BIDIRECTIONAL);
 	dma_buf_put(mblock->d_buf);
@@ -2914,11 +3372,11 @@ static int isp7sp_module_driver_release_working_buffer_streaming(struct mtk_hcp 
 				str_mblock[id].sgt = NULL;
 				return -1;
 			}
-			if (str_mblock[id].fd != -1) {
+			if (!IS_ERR_OR_NULL(str_mblock[id].d_buf) && str_mblock[id].fd >= 0) {
 				/* free va */
-				dma_buf_vunmap(str_mblock[id].d_buf, &str_mblock[id].map);
+				dma_buf_vunmap_unlocked(str_mblock[id].d_buf, &str_mblock[id].map);
 				/* free iova */
-				dma_buf_unmap_attachment(str_mblock[id].attach,
+				dma_buf_unmap_attachment_unlocked(str_mblock[id].attach,
 				str_mblock[id].sgt, DMA_BIDIRECTIONAL);
 				dma_buf_detach(str_mblock[id].d_buf,
 				str_mblock[id].attach);
@@ -2997,11 +3455,11 @@ static int isp7sp_module_driver_release_working_buffer_capture(struct mtk_hcp *h
 					cap_mblock[id].sgt = NULL;
 					return -1;
 				}
-				if (cap_mblock[id].fd != -1) {
+				if (!IS_ERR_OR_NULL(cap_mblock[id].d_buf) && cap_mblock[id].fd >= 0) {
 					/* free va */
-					dma_buf_vunmap(cap_mblock[id].d_buf, &cap_mblock[id].map);
+					dma_buf_vunmap_unlocked(cap_mblock[id].d_buf, &cap_mblock[id].map);
 					/* free iova */
-					dma_buf_unmap_attachment(cap_mblock[id].attach,
+					dma_buf_unmap_attachment_unlocked(cap_mblock[id].attach,
 						cap_mblock[id].sgt, DMA_BIDIRECTIONAL);
 					dma_buf_detach(cap_mblock[id].d_buf,
 						cap_mblock[id].attach);
@@ -3086,11 +3544,11 @@ static int isp7sp_module_driver_release_working_buffer_smvr(struct mtk_hcp *hcp_
 					smvr_mblock[id].sgt = NULL;
 					return -1;
 				}
-				if (smvr_mblock[id].fd != -1) {
+				if (!IS_ERR_OR_NULL(smvr_mblock[id].d_buf) && smvr_mblock[id].fd >= 0) {
 					/* free va */
-					dma_buf_vunmap(smvr_mblock[id].d_buf, &smvr_mblock[id].map);
+					dma_buf_vunmap_unlocked(smvr_mblock[id].d_buf, &smvr_mblock[id].map);
 					/* free iova */
-					dma_buf_unmap_attachment(smvr_mblock[id].attach,
+					dma_buf_unmap_attachment_unlocked(smvr_mblock[id].attach,
 						smvr_mblock[id].sgt, DMA_BIDIRECTIONAL);
 					dma_buf_detach(smvr_mblock[id].d_buf,
 						smvr_mblock[id].attach);
@@ -3165,11 +3623,11 @@ int isp7sp_release_gce_working_buffer(struct mtk_hcp *hcp_dev)
 						gmblock[gid].sgt = NULL;
 						return -1;
 					}
-					if (gmblock[gid].fd != -1) {
+					if (!IS_ERR_OR_NULL(gmblock[gid].d_buf) && gmblock[gid].fd >= 0) {
 						/* free va */
-						dma_buf_vunmap(gmblock[gid].d_buf, &gmblock[gid].map);
+						dma_buf_vunmap_unlocked(gmblock[gid].d_buf, &gmblock[gid].map);
 						/* free iova */
-						dma_buf_unmap_attachment(gmblock[gid].attach,
+						dma_buf_unmap_attachment_unlocked(gmblock[gid].attach,
 						    gmblock[gid].sgt, DMA_BIDIRECTIONAL);
 						dma_buf_detach(gmblock[gid].d_buf,
 							gmblock[gid].attach);
@@ -3714,14 +4172,16 @@ int isp7sp_release_working_buffer(struct mtk_hcp *hcp_dev)
 				kref_put(&mblock[id].kref, gce_release);
 				break;
 			default:
-				/* free va */
-				dma_buf_vunmap(mblock[id].d_buf, &mblock[id].map);
-				/* free iova */
-				dma_buf_unmap_attachment(mblock[id].attach,
-				mblock[id].sgt, DMA_BIDIRECTIONAL);
-				dma_buf_detach(mblock[id].d_buf,
-				mblock[id].attach);
-				dma_buf_put(mblock[id].d_buf);
+				if (!IS_ERR_OR_NULL(mblock[id].d_buf) && mblock[id].fd >= 0) {
+					/* free va */
+					dma_buf_vunmap_unlocked(mblock[id].d_buf, &mblock[id].map);
+					/* free iova */
+					dma_buf_unmap_attachment_unlocked(mblock[id].attach,
+					mblock[id].sgt, DMA_BIDIRECTIONAL);
+					dma_buf_detach(mblock[id].d_buf,
+					mblock[id].attach);
+					dma_buf_put(mblock[id].d_buf);
+				}
 				// close fd in user space driver, you can't close fd in kernel site
 				// dma_heap_buffer_free(mblock[id].d_buf);
 				//dma_buf_put(my_dma_buf);

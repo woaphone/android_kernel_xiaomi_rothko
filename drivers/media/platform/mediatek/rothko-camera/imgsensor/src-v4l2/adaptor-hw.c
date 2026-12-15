@@ -122,6 +122,7 @@ static int set_mclk(struct adaptor_ctx *ctx, void *data, int val)
 			"mclk(%s) clk_set_parent (%s),ret(%d)(fail)\n",
 			__clk_get_name(mclk), __clk_get_name(mclk_src), ret);
 		WRAP_AEE_EXCEPTION("clk_set_parent", "Err");
+		clk_disable_unprepare(mclk);
 		return ret;
 	}
 	adaptor_logd(ctx,
@@ -187,6 +188,8 @@ static int set_reg(struct adaptor_ctx *ctx, void *data, int val)
 		dev_dbg(ctx->dev,
 			"[%s] regulator_enable(%s),ret(%llu)(fail)\n",
 			__func__, reg_names[idx], ret);
+		devm_regulator_put(reg);
+		ctx->regulator[idx] = NULL;
 		return ret;
 	}
 	adaptor_logd(ctx,
@@ -203,6 +206,10 @@ static int unset_reg(struct adaptor_ctx *ctx, void *data, int val)
 
 	idx = (unsigned long long)data;
 	reg = ctx->regulator[idx];
+	if (IS_ERR_OR_NULL(reg)) {
+		ctx->regulator[idx] = NULL;
+		return -EINVAL;
+	}
 
 	adaptor_logd(ctx, "E! idx(%llu),val(%d)\n", idx, val);
 
@@ -215,6 +222,7 @@ static int unset_reg(struct adaptor_ctx *ctx, void *data, int val)
 	}
 	// always put reg due to pmic limitation
 	devm_regulator_put(ctx->regulator[idx]);
+	ctx->regulator[idx] = NULL;
 
 	adaptor_logd(ctx,
 		"X! disable(%s),ret(%llu)(correct)\n", reg_names[idx], ret);
@@ -384,9 +392,30 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 
 		ADAPTOR_PROFILE_BEGIN(&tv);
 		/* A pinctrl-backed rail still receives its original ON value. */
-		op->set(ctx, op->data,
-			ent->val == ADAPTOR_RAIL_ENABLE_ONLY &&
-			op->set != set_reg ? 1 : ent->val);
+		if (op->set(ctx, op->data,
+			    ent->val == ADAPTOR_RAIL_ENABLE_ONLY &&
+			    op->set != set_reg ? 1 : ent->val)) {
+			int j;
+
+			ADAPTOR_PROFILE_END(&tv);
+			dev_err(ctx->dev, "[%s] failed to set comp:%d val:%d, rolling back\n",
+				__func__, ent->id, ent->val);
+			for (j = i - 1; j >= 0; j--) {
+				const struct subdrv_pw_seq_entry *rent =
+					ctx->ctx_pw_seq ? &ctx->ctx_pw_seq[j] : &ctx->subdrv->pw_seq[j];
+				struct adaptor_hw_ops *rop = &ctx->hw_ops[rent->id];
+
+				if (rop->unset)
+					rop->unset(ctx, rop->data, rent->val);
+			}
+			op = &ctx->hw_ops[HW_ID_MIPI_SWITCH];
+			if (op->unset)
+				op->unset(ctx, op->data, 0);
+			adaptor_set_wakeup(ctx, false);
+			adaptor_log_buf_flush(ctx, __func__, &buf);
+			adaptor_log_buf_deinit(&buf);
+			return -EINVAL;
+		}
 		ADAPTOR_PROFILE_END(&tv);
 
 		{

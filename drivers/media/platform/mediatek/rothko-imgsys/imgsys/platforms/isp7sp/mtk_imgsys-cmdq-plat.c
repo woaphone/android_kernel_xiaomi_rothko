@@ -129,15 +129,17 @@ void imgsys_cmdq_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev, const int nr_im
 			imgsys_clt[idx] = cmdq_mbox_create(dev, idx);
 			pr_info("%s: cmdq_mbox_create(%d, 0x%lx)\n", __func__, idx, (unsigned long)imgsys_clt[idx]);
 		}
-		#if IMGSYS_SECURE_ENABLE
-		/* request for imgsys secure gce thread */
-		for (idx = IMGSYS_NOR_THD + IMGSYS_PWR_THD; idx < (IMGSYS_NOR_THD + IMGSYS_PWR_THD + IMGSYS_SEC_THD); idx++) {
-			imgsys_sec_clt[idx-IMGSYS_NOR_THD - IMGSYS_PWR_THD] = cmdq_mbox_create(dev, idx);
-			pr_info(
-				"%s: cmdq_mbox_create sec_thd(%d, 0x%lx)\n",
-				__func__, idx, (unsigned long)imgsys_sec_clt[idx-IMGSYS_NOR_THD - IMGSYS_PWR_THD]);
+#if IMGSYS_SECURE_ENABLE
+		if (!IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST)) {
+			for (idx = 0; idx < IMGSYS_SEC_THD; idx++) {
+				u32 channel = IMGSYS_NOR_THD + IMGSYS_PWR_THD + idx;
+
+				imgsys_sec_clt[idx] = cmdq_mbox_create(dev, channel);
+				pr_info("%s: cmdq_mbox_create sec_thd(%u, %p)\n",
+					__func__, channel, imgsys_sec_clt[idx]);
+			}
 		}
-		#endif
+#endif
 		/* parse hardware event */
 		for (idx = 0; idx < IMGSYS_CMDQ_EVENT_MAX; idx++) {
 			of_property_read_u16(dev->of_node,
@@ -383,6 +385,25 @@ static void imgsys_cmdq_cmd_dump_plat7sp(struct swfrm_info_t *frm_info, u32 frm_
 	}
 }
 
+static int imgsys_cmdq_check_event_plat7sp(u32 event)
+{
+	u32 token;
+
+	if (event >= ARRAY_SIZE(imgsys_event))
+		return -EINVAL;
+	if (!IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST))
+		return 0;
+
+	/* Reject the secure event IDs as well as aliases of their HW tokens. */
+	for (token = IMGSYS_CMDQ_SYNC_TOKEN_TZMP_ISP_WAIT;
+	     token <= IMGSYS_CMDQ_SYNC_TOKEN_TZMP_ADL_SET; token++) {
+		if (event == token ||
+		    imgsys_event[event].event == imgsys_event[token].event)
+			return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
 static void imgsys_cmdq_fence_done_plat7sp(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 
@@ -392,6 +413,10 @@ static void imgsys_cmdq_fence_done_plat7sp(struct dma_fence *fence, struct dma_f
 	imgsys_fence = container_of(cb, struct mtk_imgsys_fence, cb);
 	thd_idx = imgsys_fence->thd_idx;
 	event_id = imgsys_fence->event_id;
+	if (imgsys_cmdq_check_event_plat7sp(event_id)) {
+		pr_err_ratelimited("imgsys: blocked invalid or secure fence event %u\n", event_id);
+		return;
+	}
 
 	if (is_stream_off == 1) {
 		pr_info("%s: [ERROR] pipe had been turned off(%d)! with fence:0x%lx,fencefd:%d,gthrd:%d,event:%d\n",
@@ -439,6 +464,7 @@ static void imgsys_cmdq_fence_set_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 		fence_evt = &(frm_info->user_info[frm_idx].notify_fence_list[f_lop_idx]);
 		imgsys_fence = &(cb_param->notifence[f_lop_idx]);
 		imgsys_fence->kfence = (struct dma_fence *)fence_evt->dma_fence;
+		fence_evt->dma_fence = NULL;
 		if (imgsys_fence->kfence == NULL) {
 			dev_info(imgsys_dev->dev,
 				"%s: [ERROR] Own:%s MWFrame:#%d MWReq:#%d ReqFd:%d,[notify-#%d/%d] null fence, fd:%d\n",
@@ -476,6 +502,7 @@ CHECK_WAIT_FENCE:
 		fence_evt = &(frm_info->user_info[frm_idx].wait_fence_list[f_lop_idx]);
 		imgsys_fence = &(cb_param->waitfence[f_lop_idx]);
 		imgsys_fence->kfence = (struct dma_fence *)fence_evt->dma_fence;
+		fence_evt->dma_fence = NULL;
 		if (imgsys_fence->kfence == NULL) {
 			dev_info(imgsys_dev->dev,
 				"%s: [ERROR] Own:%s MWFrame:#%d MWReq:#%d ReqFd:%d:[wait-#%d/%d]null fence, fd:%d\n",
@@ -513,7 +540,9 @@ CHECK_WAIT_FENCE:
 				__func__, (char *)(&(frm_info->frm_owner)),
 				frm_info->frame_no, frm_info->request_no,
 				frm_info->request_fd, frm_idx, f_lop_idx, ret_f);
-				return;
+			dma_fence_put(imgsys_fence->kfence);
+			imgsys_fence->kfence = NULL;
+			continue;
 		} else {
 			if (imgsys_fence_dbg_enable_plat7sp()) {
 				dev_info(imgsys_dev->dev,
@@ -537,13 +566,12 @@ static void imgsys_cmdq_fence_notify_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	u32 f_lop_idx = 0, notif_num = 0;
 	struct mtk_imgsys_fence *imgsys_fence = NULL;
 
-	if (cb_param->err != 0)
-		return;
-
 	frm_idx = cb_param->frm_idx;
 	notif_num = cb_param->frm_info->user_info[frm_idx].notify_fence_num;
 	if (notif_num <= 0)
 		return;
+	if (notif_num > KFENCE_MAX)
+		notif_num = KFENCE_MAX;
 
 	for (f_lop_idx = 0; f_lop_idx < notif_num; f_lop_idx++) {
 		imgsys_fence = &(cb_param->notifence[f_lop_idx]);
@@ -567,6 +595,8 @@ static void imgsys_cmdq_fence_notify_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				atomic_read(&imgsys_fence->kfence->refcount.refcount.refs));
 		}
 
+		if (cb_param->err != 0)
+			dma_fence_set_error(imgsys_fence->kfence, cb_param->err);
 		dma_fence_signal(imgsys_fence->kfence);
 		if (imgsys_fence_dbg_enable_plat7sp()) {
 			dev_info(imgsys_dev->dev,
@@ -577,7 +607,8 @@ static void imgsys_cmdq_fence_notify_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				(unsigned long)imgsys_fence->kfence, imgsys_fence->fence_fd, imgsys_fence->thd_idx,
 				atomic_read(&imgsys_fence->kfence->refcount.refcount.refs));
 		}
-
+		dma_fence_put(imgsys_fence->kfence);
+		imgsys_fence->kfence = NULL;
 	}
 }
 
@@ -592,6 +623,8 @@ static void imgsys_cmdq_fence_rmcb_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	waitf_num = cb_param->frm_info->user_info[frm_idx].wait_fence_num;
 	if (waitf_num <= 0)
 		return;
+	if (waitf_num > KFENCE_MAX)
+		waitf_num = KFENCE_MAX;
 
 	for (f_lop_idx = 0; f_lop_idx < waitf_num; f_lop_idx++) {
 		imgsys_fence = &(cb_param->waitfence[f_lop_idx]);
@@ -602,13 +635,14 @@ static void imgsys_cmdq_fence_rmcb_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				cb_param->frm_info->frame_no, cb_param->frm_info->request_no,
 				cb_param->frm_info->request_fd, frm_idx, f_lop_idx,
 				imgsys_fence->fence_fd);
-			return;
+			continue;
 		}
 
 		dma_fence_remove_callback(
 							imgsys_fence->kfence,
 							&(imgsys_fence->cb));
 		dma_fence_put(imgsys_fence->kfence);
+		imgsys_fence->kfence = NULL;
 
 		if (imgsys_fence_dbg_enable_plat7sp()) {
 			dev_info(imgsys_dev->dev,
@@ -1665,6 +1699,7 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	bool isPack = 0;
 	u32 task_idx = 0;
 	u32 task_id = 0;
+	u32 flushed_tasks = 0;
 	u32 task_num = 0;
 	u32 task_cnt = 0;
 	bool qof_need_sub[ISP7SP_PWR_NUM] = {0};
@@ -1674,6 +1709,19 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	bool isTimeShared = 0;
 	u32 log_sz = 0;
 	u32 cb_param_cnt = 0;
+
+	/* NoGZ has no secure GCE backend. Reject protected work before queuing. */
+	frm_num = READ_ONCE(frm_info->total_frmnum);
+	if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST)) {
+		if (READ_ONCE(frm_info->is_secReq))
+			return -EOPNOTSUPP;
+		if (frm_num > ARRAY_SIZE(frm_info->user_info))
+			return -EINVAL;
+		for (frm_idx = 0; frm_idx < frm_num; frm_idx++) {
+			if (READ_ONCE(frm_info->user_info[frm_idx].is_secFrm))
+				return -EOPNOTSUPP;
+		}
+	}
 
 	/* PMQOS API */
 	tsDvfsQosStart = ktime_get_boottime_ns()/1000;
@@ -1691,7 +1739,8 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	tsDvfsQosEnd = ktime_get_boottime_ns()/1000;
 
 	/* is_stream_off = 0; */
-	frm_num = frm_info->total_frmnum;
+	if (!IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST))
+		frm_num = frm_info->total_frmnum;
 	frm_info->cb_frmcnt = 0;
 	frm_info->total_taskcnt = 0;
 	cmd_ofst = sizeof(struct GCERecoder);
@@ -1718,8 +1767,11 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 		/* if (imgsys_cmdq_ts_dbg_enable_plat7sp()) { */
 			log_sz = ((frm_num / 10) + 1) * 4;
 			frm_info->hw_ts_log = vzalloc(sizeof(char)*MTK_IMGSYS_LOG_LENGTH*log_sz);
-			if (frm_info->hw_ts_log == NULL)
+			if (frm_info->hw_ts_log == NULL) {
+				if (pkt_ts_va)
+					cmdq_mbox_buf_free(imgsys_clt[0], pkt_ts_va, pkt_ts_pa);
 				return -ENOMEM;
+			}
 			memset((char *)frm_info->hw_ts_log, 0x0, MTK_IMGSYS_LOG_LENGTH*log_sz);
 			frm_info->hw_ts_log[strlen(frm_info->hw_ts_log)] = '\0';
 			memset((char *)logBuf_temp, 0x0, MTK_IMGSYS_LOG_LENGTH);
@@ -1748,7 +1800,8 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 			pr_info("%s: Incorrect guard word: %08x/%08x/%08x/%08x", __func__,
 				cmd_buf->header_code, cmd_buf->check_pre, cmd_buf->check_post,
 				cmd_buf->footer_code);
-			return -1;
+			ret = -EINVAL;
+			goto sendtask_done;
 		}
 
 		cmd_num = cmd_buf->curr_length / sizeof(struct Command);
@@ -1871,6 +1924,15 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 			IMGSYS_CMDQ_SYSTRACE_END();
 
 			/* Check for packing gce task */
+			if (task_cnt >= MAX_FRAME_IN_TASK) {
+				pr_info("%s: [ERROR] task_cnt(%u) >= MAX_FRAME_IN_TASK(%d)\n",
+					__func__, task_cnt, MAX_FRAME_IN_TASK);
+				cmdq_pkt_destroy(pkt);
+				if (isTimeShared)
+					mutex_unlock(&(imgsys_dev->vss_blk_lock));
+				ret = -EINVAL;
+				goto sendtask_done;
+			}
 			pkt_ofst[task_cnt] = pkt->cmd_buf_size - CMDQ_INST_SIZE;
 			task_cnt++;
 			if ((frm_info->user_info[frm_idx].is_time_shared)
@@ -2062,6 +2124,7 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 						__func__, ret_flush, frm_idx, frm_num,
 						tsFlushEnd - tsflushStart);
 				else {
+					flushed_tasks++;
                     if (imgsys_cmdq_dbg_enable_plat7sp()) {
 					pr_debug(
 					"%s: cmdq_pkt_flush_async success(%d), blk(%d), frm(%d/%d), ts(%lld)!\n",
@@ -2079,20 +2142,36 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	}
 
 sendtask_done:
+	if (ret < 0) {
+		if (flushed_tasks == 0) {
+			if (pkt_ts_va)
+				cmdq_mbox_buf_free(imgsys_clt[0], pkt_ts_va, pkt_ts_pa);
+			if (frm_info->hw_ts_log) {
+				vfree(frm_info->hw_ts_log);
+				frm_info->hw_ts_log = NULL;
+			}
+		} else {
+			/* At least one GCE task was already flushed; signal caller
+			 * not to destroy req/working_buf/gce_buffer prematurely. */
+			ret = -EINPROGRESS;
+		}
+	}
 	return ret;
 }
 
 int imgsys_cmdq_parser_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 					struct swfrm_info_t *frm_info, struct cmdq_pkt *pkt,
-					struct Command *cmd, u32 hw_comb,
+					struct Command *commands, u32 hw_comb,
 					dma_addr_t dma_pa, uint32_t *num, u32 thd_idx,
 					u64 (*imgsys_get_iova)(struct dma_buf *dma_buf, s32 ionFd,
 						struct mtk_imgsys_dev *imgsys_dev,
 						struct mtk_imgsys_dev_buffer *dev_buf),
 					int (*is_singledev_mode)(struct mtk_imgsys_request *req))
 {
+	struct Command snapshot, *cmd = commands;
 	bool stop = 0;
 	int count = 0;
+	int ret;
 	int req_fd = 0, req_no = 0, frm_no = 0;
 	u32 event = 0;
 #ifdef MTK_IOVA_SINK2KERNEL
@@ -2116,6 +2195,19 @@ int imgsys_cmdq_parser_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
     }
 
 	do {
+		cmd = &commands[count];
+		if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST)) {
+			/* Check and consume the same command from the shared HCP buffer. */
+			memcpy(&snapshot, cmd, sizeof(snapshot));
+			barrier_data(&snapshot);
+			cmd = &snapshot;
+		}
+		if (cmd->opcode == IMGSYS_CMD_WAIT || cmd->opcode == IMGSYS_CMD_UPDATE ||
+		    cmd->opcode == IMGSYS_CMD_ACQUIRE) {
+			ret = imgsys_cmdq_check_event_plat7sp(cmd->u.event);
+			if (ret)
+				return ret;
+		}
 		switch (cmd->opcode) {
 		case IMGSYS_CMD_READ:
             if (imgsys_cmdq_dbg_enable_plat7sp()) {
@@ -2434,7 +2526,6 @@ int imgsys_cmdq_parser_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 			pr_info("%s: [ERROR]Not Support Cmd(%d)!\n", __func__, cmd->opcode);
 			return -1;
 		}
-		cmd++;
 		count++;
 	} while (stop == 0);
 
@@ -2539,7 +2630,7 @@ void mtk_imgsys_mmdvfs_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 	}
 	dvfs_info->reg = devm_regulator_get_optional(dvfs_info->dev, "dvfsrc-vmm");
 	if (IS_ERR_OR_NULL(dvfs_info->reg)) {
-		dev_info(dvfs_info->dev,
+		dev_dbg(dvfs_info->dev,
 			"%s: [ERROR] Failed to get dvfsrc-vmm\n", __func__);
 		dvfs_info->reg = NULL;
 		if (!mmdvfs_get_version())

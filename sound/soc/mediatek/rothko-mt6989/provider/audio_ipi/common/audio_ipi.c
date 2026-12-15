@@ -217,7 +217,8 @@ static int parsing_ipi_msg_from_user_space(
 	if (data_type == AUDIO_IPI_DMA) {
 		/* check DMA & Write-Back size */
 		hal_data_size = dma_info->hal_buf.data_size;
-		if (hal_data_size > MAX_DSP_DMA_WRITE_SIZE) {
+		if (hal_data_size == 0 ||
+		    hal_data_size > MAX_DSP_DMA_WRITE_SIZE) {
 			DUMP_IPI_MSG("hal_data_size error!!", &ipi_msg);
 			retval = -1;
 			goto parsing_exit;

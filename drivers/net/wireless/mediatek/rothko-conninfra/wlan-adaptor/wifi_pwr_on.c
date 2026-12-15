@@ -18,6 +18,8 @@
 #include <linux/uaccess.h>
 #include <linux/time.h>
 #include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/mutex.h>
 #include <linux/string.h>
 #include <linux/kthread.h>
 #include "wifi_pwr_on.h"
@@ -89,6 +91,7 @@ wait_queue_head_t g_waitq_onoff;
 unsigned long g_ulOnoffFlag;
 bool g_fgIsWiFiOn;
 struct task_struct *wland_thread;
+static DEFINE_MUTEX(wlan_func_ctrl_lock);
 
 static int mtk_wland_thread_main(void *data);
 
@@ -101,6 +104,12 @@ int wifi_pwr_on_init(void)
 
 	wland_thread = kthread_run(mtk_wland_thread_main,
 				NULL, "mtk_wland_thread");
+	if (IS_ERR(wland_thread)) {
+		result = PTR_ERR(wland_thread);
+		wland_thread = NULL;
+		WIFI_ERR_FUNC("Failed to start mtk_wland_thread: %d\n", result);
+		return result;
+	}
 	WIFI_INFO_FUNC("Do wifi_pwr_on_init.\n");
 	return result;
 }
@@ -221,6 +230,11 @@ int mtk_wcn_wlan_func_ctrl(enum ENUM_WLAN_OPID opId)
 {
 	bool bRet = MTK_WCN_BOOL_TRUE;
 	uint32_t waitRet = 0;
+
+	if (!wland_thread)
+		return MTK_WCN_BOOL_FALSE;
+
+	mutex_lock(&wlan_func_ctrl_lock);
 	reinit_completion(&wlan_pendComp);
 
 	kalSetOnoffEvent(opId);
@@ -234,6 +248,7 @@ int mtk_wcn_wlan_func_ctrl(enum ENUM_WLAN_OPID opId)
 		WIFI_ERR_FUNC("WiFi on/off takes more than %d seconds\n", WIFI_PWR_ON_TIMEOUT/1000);
 		bRet = MTK_WCN_BOOL_FALSE;
 	}
+	mutex_unlock(&wlan_func_ctrl_lock);
 	return bRet;
 }
 EXPORT_SYMBOL(mtk_wcn_wlan_func_ctrl);

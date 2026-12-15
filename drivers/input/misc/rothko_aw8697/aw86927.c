@@ -47,8 +47,10 @@
 #define AW86927_SYSINT_OCDI			BIT(2)
 #define AW86927_SYSINT_OTI			BIT(1)
 #define AW86927_SYSINT_DONEI			BIT(0)
+/* BST_OVPI is a transient boost over-voltage blip on RAM/RTP starts;
+ * it must not kill RTP playback. SCP/OCD/UVLO/OT remain fatal. */
 #define AW86927_SYSINT_RTP_FAULTS		(AW86927_SYSINT_BST_SCPI | \
-	AW86927_SYSINT_BST_OVPI | AW86927_SYSINT_UVLI | \
+	AW86927_SYSINT_UVLI | \
 	AW86927_SYSINT_OCDI | AW86927_SYSINT_OTI)
 
 #define AW86927_SYSINTM_REG			0x03
@@ -66,6 +68,9 @@
 #define AW86927_MAX_EFFECTS		32
 #define AW86927_RTP_QUEUE_SIZE		8192
 #define AW86927_RTP_CHUNK_SIZE		128
+/* Safety cap for looping effects with replay.length == 0 (FF_CONSTANT
+ * otherwise sets SEQ1LOOP_INFINITELY with no stop work armed). */
+#define AW86927_CONSTANT_MAX_MS		30000
 #define AW86927_RAM_FIRMWARE		"aw8697_haptic.bin"
 
 #define AW86927_PLAYCFG2_REG			0x07
@@ -73,6 +78,7 @@
 #define AW86927_PLAYCFG3_REG			0x08
 #define AW86927_PLAYCFG3_AUTO_BST_MASK		GENMASK(4, 4)
 #define AW86927_PLAYCFG3_AUTO_BST_DISABLE	0
+#define AW86927_PLAYCFG3_AUTO_BST_ENABLE	1
 #define AW86927_PLAYCFG3_BRK_EN			BIT(2)
 #define AW86927_PLAYCFG3_PLAY_MODE_MASK		GENMASK(1, 0)
 #define AW86927_PLAYCFG3_PLAY_MODE_RAM		0
@@ -433,8 +439,11 @@ static int aw86927_rtp_kick(struct aw86927_data *haptics)
 				       AW86927_PLAYCFG1_BST_MODE_BOOST);
 	if (!ret)
 		ret = regmap_update_bits(map, AW86927_PLAYCFG3_REG,
-					 AW86927_PLAYCFG3_PLAY_MODE_MASK,
-					 AW86927_PLAYCFG3_PLAY_MODE_RTP);
+					 AW86927_PLAYCFG3_PLAY_MODE_MASK |
+					 AW86927_PLAYCFG3_AUTO_BST_MASK,
+					 AW86927_PLAYCFG3_PLAY_MODE_RTP |
+					 FIELD_PREP(AW86927_PLAYCFG3_AUTO_BST_MASK,
+						    AW86927_PLAYCFG3_AUTO_BST_DISABLE));
 	if (!ret)
 		ret = regmap_write(map, AW86927_PLAYCFG2_REG, haptics->rtp_gain);
 	if (ret)
@@ -752,8 +761,17 @@ static int aw86927_erase(struct input_dev *dev, int id)
 
 	wave = READ_ONCE(haptics->waveform[id]);
 	WRITE_ONCE(haptics->waveform[id], 0);
-	if (was_playing)
+	if (was_playing) {
+		/*
+		 * Cancel outside effect_lock (released above) and io_lock
+		 * (taken below): play_work takes effect_lock briefly then
+		 * io_lock, so cancelling while holding either can deadlock
+		 * against it. play_work itself cancels stop_work, so cancel
+		 * play_work first, then the delayed stop.
+		 */
+		cancel_work_sync(&haptics->play_work);
 		cancel_delayed_work_sync(&haptics->stop_work);
+	}
 
 	mutex_lock(&haptics->io_lock);
 	if (was_playing || wave == haptics->custom_wave_id + 1)
@@ -774,6 +792,15 @@ static int aw86927_play_wave(struct aw86927_data *haptics, u8 wave, u8 gain,
 		return err;
 
 	err = aw86927_play_mode(haptics, loop ? AW86927_RAM_LOOP_MODE : AW86927_RAM_MODE);
+	if (err)
+		return err;
+
+	/* Mirror upstream play_sine: auto-boost engages on RAM playback
+	 * (haptic_init leaves AUTO_BST disabled for standby/idle). */
+	err = regmap_update_bits(haptics->regmap, AW86927_PLAYCFG3_REG,
+			 AW86927_PLAYCFG3_AUTO_BST_MASK,
+			 FIELD_PREP(AW86927_PLAYCFG3_AUTO_BST_MASK,
+			    AW86927_PLAYCFG3_AUTO_BST_ENABLE));
 	if (err)
 		return err;
 
@@ -909,9 +936,18 @@ static void aw86927_haptics_play_work(struct work_struct *work)
 		err = aw86927_rtp_clear(haptics);
 		if (!err && running && wave) {
 			err = aw86927_play_wave(haptics, wave, gain, loop);
-			if (!err && duration)
-				mod_delayed_work(system_wq, &haptics->stop_work,
-						 msecs_to_jiffies(duration));
+			if (!err) {
+				u16 stop_ms = duration;
+
+				/* FF_CONSTANT replay.length==0 loops forever;
+				 * arm the safety cap so a lost stop can never
+				 * vibrate indefinitely. */
+				if (loop && !stop_ms)
+					stop_ms = AW86927_CONSTANT_MAX_MS;
+				if (stop_ms)
+					mod_delayed_work(system_wq, &haptics->stop_work,
+						 msecs_to_jiffies(stop_ms));
+			}
 		} else if (!err) {
 			err = aw86927_stop(haptics);
 		}
@@ -1192,7 +1228,7 @@ static irqreturn_t aw86927_irq(int irq, void *data)
 	if (reg_val & AW86927_SYSINT_BST_SCPI)
 		dev_err(dev, "Received a Short Circuit Protection interrupt\n");
 	if (reg_val & AW86927_SYSINT_BST_OVPI)
-		dev_err(dev, "Received an Over Voltage Protection interrupt\n");
+		dev_warn_ratelimited(dev, "Received an Over Voltage Protection interrupt (transient, ignored)\n");
 	if (reg_val & AW86927_SYSINT_UVLI)
 		dev_err(dev, "Received an Under Voltage Lock Out interrupt\n");
 	if (reg_val & AW86927_SYSINT_OCDI)
@@ -1344,10 +1380,6 @@ static int aw86927_probe(struct i2c_client *client)
 	if (err)
 		return dev_err_probe(haptics->dev, err, "Failed to configure interrupt masks\n");
 
-	err = devm_request_threaded_irq(haptics->dev, irq, NULL, aw86927_irq,
-					IRQF_ONESHOT | IRQF_TRIGGER_FALLING, NULL, haptics);
-	if (err)
-		return dev_err_probe(haptics->dev, err, "Failed to request threaded irq\n");
 
 	INIT_WORK(&haptics->play_work, aw86927_haptics_play_work);
 	INIT_DELAYED_WORK(&haptics->stop_work, aw86927_stop_work);
@@ -1385,6 +1417,25 @@ static int aw86927_probe(struct i2c_client *client)
 	err = aw86927_init_f0(haptics);
 	if (err)
 		return dev_err_probe(haptics->dev, err, "F0 initialization failed\n");
+
+	/*
+	 * Request IRQ only after haptic/F0 init, whose standby/GO
+	 * sequences can latch SYSINT. Drain stale status first so
+	 * boot-time edges are not reported as spurious SCP/OCP.
+	 */
+	{
+		unsigned int status;
+
+		if (!regmap_read(haptics->regmap, AW86927_SYSINT_REG, &status))
+			dev_dbg(haptics->dev,
+				"discarded stale SYSINT 0x%02x before IRQ enable",
+				status);
+	}
+
+	err = devm_request_threaded_irq(haptics->dev, irq, NULL, aw86927_irq,
+			IRQF_ONESHOT | IRQF_TRIGGER_FALLING, NULL, haptics);
+	if (err)
+		return dev_err_probe(haptics->dev, err, "Failed to request threaded irq");
 	err = devm_device_add_group(haptics->dev, &aw86927_group);
 	if (err)
 		return dev_err_probe(haptics->dev, err, "Cannot expose F0 to vibrator HAL\n");
@@ -1403,10 +1454,39 @@ static const struct of_device_id aw86927_of_id[] = {
 
 MODULE_DEVICE_TABLE(of, aw86927_of_id);
 
+static int aw86927_pm_suspend(struct device *dev)
+{
+	struct aw86927_data *haptics =
+		i2c_get_clientdata(to_i2c_client(dev));
+
+	cancel_work_sync(&haptics->play_work);
+	cancel_delayed_work_sync(&haptics->stop_work);
+	mutex_lock(&haptics->io_lock);
+	aw86927_rtp_clear(haptics);
+	if (haptics->rtp_firmware) {
+		release_firmware(haptics->rtp_firmware);
+		haptics->rtp_firmware = NULL;
+	}
+	regmap_set_bits(haptics->regmap, AW86927_SYSINTM_REG,
+			AW86927_SYSINTM_FF_AEM | AW86927_SYSINTM_DONEM);
+	aw86927_stop(haptics);
+	mutex_unlock(&haptics->io_lock);
+	return 0;
+}
+
+static int aw86927_pm_resume(struct device *dev)
+{
+	return 0;
+}
+
+static SIMPLE_DEV_PM_OPS(aw86927_pm_ops, aw86927_pm_suspend,
+			 aw86927_pm_resume);
+
 static struct i2c_driver aw86927_driver = {
 	.driver = {
 		.name = "awinic_haptic",
 		.of_match_table = aw86927_of_id,
+		.pm = &aw86927_pm_ops,
 	},
 	.probe = aw86927_probe,
 };

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0
+
+config MTK_DRAM_LOG_STORE
+	tristate "MediaTek DRAM log store"
+	depends on ARCH_MEDIATEK && PROC_FS
+	help
+	  DRAM log store feature is used to store preloader and LK logs in
+	  DRAM, exposed to userspace via /proc/pl_lk.
+
+config MTK_DRAM_LOG_STORE_ADDR
+	hex "DRAM log store SRAM header fallback address"
+	default 0x0011DF00
+	depends on MTK_DRAM_LOG_STORE
+	help
+	  Fallback SRAM physical address of the log_store header when
+	  /chosen/log_store is absent or zero in the device tree.
+
+config MTK_DRAM_LOG_STORE_SIZE
+	hex "DRAM log store SRAM header fallback size"
+	default 0x100
+	depends on MTK_DRAM_LOG_STORE
+	help
+	  Fallback SRAM size of the log_store header when /chosen/log_store
+	  is absent or zero in the device tree.

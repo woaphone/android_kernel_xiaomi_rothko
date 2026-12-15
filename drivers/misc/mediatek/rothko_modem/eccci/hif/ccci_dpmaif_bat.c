@@ -92,10 +92,8 @@ static atomic_t g_bat_alloc_thread_wakeup_cnt;
 static inline void ccci_dpmaif_skb_wakeup_thread(void)
 {
 	if (dpmaif_ctl->skb_alloc_thread &&
-			dpmaif_ctl->skb_start_alloc == 0) {
-		dpmaif_ctl->skb_start_alloc = 1;
+			atomic_xchg(&dpmaif_ctl->skb_start_alloc, 1) == 0)
 		wake_up(&dpmaif_ctl->skb_alloc_wq);
-	}
 }
 
 static inline int skb_alloc(
@@ -810,6 +808,8 @@ static int dpmaif_rx_bat_alloc_thread(void *arg)
 			break;
 		}
 
+		atomic_xchg(&dpmaif_ctl->bat_need_alloc, 0);
+
 		ret_req = dpmaif_alloc_bat_req(1, &dpmaif_ctl->bat_paused_alloc, 0);
 		ret_frg = dpmaif_alloc_bat_frg(1, &dpmaif_ctl->bat_paused_alloc, 0);
 
@@ -824,11 +824,6 @@ static int dpmaif_rx_bat_alloc_thread(void *arg)
 			ccci_dpmaif_debug_add(&hdr, sizeof(hdr));
 			est_cnt = 0;
 		}
-
-		if (atomic_read(&dpmaif_ctl->bat_need_alloc) > 1)
-			atomic_set(&dpmaif_ctl->bat_need_alloc, 1);
-		else
-			atomic_set(&dpmaif_ctl->bat_need_alloc, 0);
 	}
 
 	dpmaif_ctl->bat_alloc_running = 0;
@@ -871,7 +866,7 @@ static int dpmaif_rx_skb_alloc_thread(void *arg)
 
 	while (1) {
 		ret = wait_event_interruptible(dpmaif_ctl->skb_alloc_wq,
-				dpmaif_ctl->skb_start_alloc);
+				atomic_read(&dpmaif_ctl->skb_start_alloc));
 
 		if (ret == -ERESTARTSYS)
 			continue;
@@ -882,6 +877,8 @@ static int dpmaif_rx_skb_alloc_thread(void *arg)
 				__func__);
 			break;
 		}
+
+		atomic_xchg(&dpmaif_ctl->skb_start_alloc, 0);
 
 #ifdef RX_PAGE_POOL
 		if (g_page_pool_is_on && atomic_read(&g_create_another_pp) && !g_page_pool_arr[1]) {
@@ -894,8 +891,6 @@ static int dpmaif_rx_skb_alloc_thread(void *arg)
 
 		if (g_use_page_tbl)
 			alloc_page_to_tbl(g_alloc_frg_tbl_threshold);
-
-		dpmaif_ctl->skb_start_alloc = 0;
 	}
 
 	CCCI_NORMAL_LOG(-1, TAG, "[%s] run end.\n", __func__);
@@ -916,7 +911,7 @@ static int ccci_dpmaif_create_skb_thread(void)
 	}
 
 	init_waitqueue_head(&dpmaif_ctl->skb_alloc_wq);
-	dpmaif_ctl->skb_start_alloc = 0;
+	atomic_set(&dpmaif_ctl->skb_start_alloc, 0);
 
 	dpmaif_ctl->skb_alloc_thread = kthread_run(
 				dpmaif_rx_skb_alloc_thread,

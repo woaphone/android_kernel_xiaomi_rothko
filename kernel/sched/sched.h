@@ -3408,6 +3408,18 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags)
 static inline void cpufreq_update_util(struct rq *rq, unsigned int flags) { }
 #endif /* !CONFIG_CPU_FREQ */
 
+#ifdef CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT
+void cpufreq_update_blocked_util(struct rq *rq);
+void sugov_ext_idle_transition(struct rq *rq, bool entering);
+#else
+static inline void sugov_ext_idle_transition(struct rq *rq, bool entering) { }
+
+static inline void cpufreq_update_blocked_util(struct rq *rq)
+{
+	cpufreq_update_util(rq, 0);
+}
+#endif
+
 #ifdef arch_scale_freq_capacity
 # ifndef arch_scale_freq_invariant
 #  define arch_scale_freq_invariant()	true

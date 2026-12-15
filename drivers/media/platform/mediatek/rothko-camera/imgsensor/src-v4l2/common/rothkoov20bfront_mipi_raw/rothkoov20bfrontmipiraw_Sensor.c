@@ -640,9 +640,8 @@ static struct subdrv_pw_seq_entry pw_seq[] = {
 	{HW_ID_RST, 0, 1},
 	{HW_ID_MCLK1_DRIVING_CURRENT, 6, 1},
 	{HW_ID_DOVDD, 1800000, 0},
-	/* The TW207 board supplies both voltages through LDO init-voltage. */
-	{HW_ID_AVDD, ADAPTOR_RAIL_ENABLE_ONLY, 0},
-	{HW_ID_DVDD, ADAPTOR_RAIL_ENABLE_ONLY, 5},
+	{HW_ID_AVDD, 2800000, 0},
+	{HW_ID_DVDD, 1200000, 5},
 	{HW_ID_RST, 1, 4}
 };
 
@@ -669,7 +668,7 @@ static int vsync_notify(struct subdrv_ctx *ctx,	unsigned int sof_cnt)
 	kal_uint16 sensor_output_cnt;
 
 	sensor_output_cnt = subdrv_i2c_rd_u8(ctx, ctx->s_ctx.reg_addr_frame_count);
-	DRV_LOG_MUST(ctx, "sensormode(%d) sof_cnt(%d) sensor_output_cnt(%d)\n",
+	DRV_LOG(ctx, "sensormode(%d) sof_cnt(%d) sensor_output_cnt(%d)\n",
 		ctx->current_scenario_id, sof_cnt, sensor_output_cnt);
 
 	if (ctx->fast_mode_on && (sof_cnt > ctx->ref_sof_cnt)) {

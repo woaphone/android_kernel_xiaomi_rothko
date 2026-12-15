@@ -765,14 +765,10 @@ static int vow_service_GetParameter(unsigned long arg)
 		VOWDRV_DEBUG("vow get parameter fail\n");
 		return -EFAULT;
 	}
-	if (VENDOR_ID_BREENO == vow_info_ap[5]) {
-		//ignore breeno model size
-		VOWDRV_DEBUG("ignore vow Modle size check in case of breeno %d\n",
-			     (unsigned int)vow_info_ap[3]);
-	} else if (vow_info_ap[3] > VOW_MODEL_SIZE ||
+	if (vow_info_ap[3] > VOW_MODEL_SIZE ||
 	    vow_info_ap[3] < VOW_MODEL_SIZE_THRES) {
-		VOWDRV_DEBUG("vow Modle Size is incorrect %d\n",
-			     (unsigned int)vow_info_ap[3]);
+		VOWDRV_DEBUG("vow Model Size is incorrect %lu\n",
+			     vow_info_ap[3]);
 		return -EFAULT;
 	}
 	memcpy(vowserv.vow_info_apuser, vow_info_ap,
@@ -795,13 +791,29 @@ static int vow_service_GetParameter(unsigned long arg)
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
 static int vow_service_CopyModel(int slot)
 {
+	size_t model_size;
+	size_t offset;
+	size_t rsv_size;
+
 	if (slot >= MAX_VOW_SPEAKER_MODEL || slot < 0) {
 		VOWDRV_DEBUG("%s(), slot id=%d, over range\n", __func__, slot);
 		return -EDOM;
 	}
+	model_size = vowserv.vow_info_apuser[3];
+	offset = (size_t)VOW_MODEL_SIZE * slot;
+	rsv_size = (size_t)scp_get_reserve_mem_size(VOW_MEM_ID);
+	if (model_size > VOW_MODEL_SIZE ||
+	    model_size < VOW_MODEL_SIZE_THRES ||
+	    !vowserv.vow_speaker_model[slot].model_ptr ||
+	    offset > rsv_size ||
+	    model_size > rsv_size - offset) {
+		VOWDRV_DEBUG("%s(), invalid model size %zu (slot %d, rsv %zu)\n",
+			     __func__, model_size, slot, rsv_size);
+		return -EINVAL;
+	}
 	if (copy_from_user((void *)(vowserv.vow_speaker_model[slot].model_ptr),
 			   (const void __user *)(vowserv.vow_info_apuser[2]),
-			   vowserv.vow_info_apuser[3])) {
+			   model_size)) {
 		VOWDRV_DEBUG("vow Copy Speaker Model Fail\n");
 		return -EFAULT;
 	}

@@ -47,13 +47,7 @@
 #define HEADSET_ERR_FB_VERSION    "1.0.0"
 #endif
 
-#ifndef OPLUS_ARCH_EXTENDS
-#define OPLUS_ARCH_EXTENDS
-#endif
 
-#ifndef OPLUS_BUG_COMPATIBILITY
-#define OPLUS_BUG_COMPATIBILITY
-#endif
 
 /* 2024/12/10, add for supporting mic and ground switch to fix headset detect bug */
 #if IS_ENABLED(CONFIG_SND_SOC_OPLUS_TYPEC_SWITCH)
@@ -1838,6 +1832,7 @@ static void eint_work_callback(struct work_struct *work)
 		enable_irq(accdet->gpioirq);
 }
 
+#ifdef OPLUS_BUG_COMPATIBILITY
 #ifdef CONFIG_HSKEY_BLOCK
 static void disable_hskey_block_callback(struct work_struct *work)
 {
@@ -1845,6 +1840,7 @@ static void disable_hskey_block_callback(struct work_struct *work)
 	accdet->g_hskey_block_flag = false;
 }
 #endif /* CONFIG_HSKEY_BLOCK */
+#endif /* OPLUS_BUG_COMPATIBILITY */
 
 void accdet_set_debounce(int state, unsigned int debounce)
 {
@@ -3468,11 +3464,31 @@ err_chrdevregion:
 
 static void accdet_remove(struct platform_device *pdev)
 {
-	destroy_workqueue(accdet->ipi_workqueue);
-	destroy_workqueue(accdet->eint_workqueue);
-	destroy_workqueue(accdet->dis_micbias_workqueue);
-	destroy_workqueue(accdet->accdet_workqueue);
-	destroy_workqueue(accdet->delay_init_workqueue);
+	timer_delete_sync(&accdet_init_timer);
+	timer_delete_sync(&micbias_timer);
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
+	cancel_delayed_work_sync(&accdet->fb_delaywork);
+	if (accdet->fb_workqueue)
+		destroy_workqueue(accdet->fb_workqueue);
+#endif
+#if IS_ENABLED(CONFIG_SND_SOC_OPLUS_TYPEC_SWITCH)
+	cancel_delayed_work_sync(&accdet->accdet_delaywork);
+#endif
+	cancel_work_sync(&accdet->ipi_work);
+	cancel_work_sync(&accdet->eint_work);
+	cancel_work_sync(&accdet->dis_micbias_work);
+	cancel_work_sync(&accdet->accdet_work);
+	cancel_work_sync(&accdet->delay_init_work);
+	if (accdet->ipi_workqueue)
+		destroy_workqueue(accdet->ipi_workqueue);
+	if (accdet->eint_workqueue)
+		destroy_workqueue(accdet->eint_workqueue);
+	if (accdet->dis_micbias_workqueue)
+		destroy_workqueue(accdet->dis_micbias_workqueue);
+	if (accdet->accdet_workqueue)
+		destroy_workqueue(accdet->accdet_workqueue);
+	if (accdet->delay_init_workqueue)
+		destroy_workqueue(accdet->delay_init_workqueue);
 	class_destroy(accdet->accdet_class);
 	unregister_chrdev_region(accdet->accdet_devno, 1);
 	devm_kfree(&pdev->dev, accdet);

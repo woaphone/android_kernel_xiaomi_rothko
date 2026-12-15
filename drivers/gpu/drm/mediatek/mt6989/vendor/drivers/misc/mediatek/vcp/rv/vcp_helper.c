@@ -1287,6 +1287,8 @@ int vcp_disable_pm_clk(enum feature_id id)
 }
 EXPORT_SYMBOL_GPL(vcp_disable_pm_clk);
 
+static bool vcp_ao_irqs_disabled;
+
 static int vcp_pm_event(struct notifier_block *notifier
 			, unsigned long pm_event, void *unused)
 {
@@ -1359,6 +1361,10 @@ static int vcp_pm_event(struct notifier_block *notifier
 #endif
 
 				vcp_wait_awake_count();
+				if (!vcp_ao_irqs_disabled) {
+					vcp_disable_irqs();
+					vcp_ao_irqs_disabled = true;
+				}
 				vcp_turn_mminfra_off();
 			}
 		}
@@ -1413,6 +1419,10 @@ static int vcp_pm_event(struct notifier_block *notifier
 					mutex_unlock(&vcp_pw_clk_mutex);
 					/* Other PM notifiers still need to complete resume. */
 					return NOTIFY_DONE;
+				}
+				if (vcp_ao_irqs_disabled) {
+					vcp_enable_irqs();
+					vcp_ao_irqs_disabled = false;
 				}
 #if VCP_RECOVERY_SUPPORT
 				cpuidle_pause_and_lock();
@@ -2213,16 +2223,18 @@ static int vcp_alloc_iova(struct device *dev, __u32 size, __u64 *start_phys, __u
 
 	dbuf = dma_heap_buffer_alloc(dma_heap, size,
 		O_RDWR | O_CLOEXEC, DMA_HEAP_VALID_HEAP_FLAGS);
+	dma_heap_put(dma_heap);
 	if (IS_ERR_OR_NULL(dbuf)) {
 		pr_notice("[VCP] buffer alloc fail\n");
-		return PTR_ERR(dbuf);
+		return dbuf ? PTR_ERR(dbuf) : -ENOMEM;
 	}
 
 	mtk_dma_buf_set_name(dbuf, "vcp_uncache");
 
 	memset(&map, 0, sizeof(struct iosys_map));
-	if (dma_buf_vmap(dbuf, &map)) {
+	if (dma_buf_vmap_unlocked(dbuf, &map)) {
 		pr_notice("[VCP] vmap fail\n");
+		dma_heap_buffer_free(dbuf);
 		return -ENOMEM;
 	}
 
@@ -2231,16 +2243,20 @@ static int vcp_alloc_iova(struct device *dev, __u32 size, __u64 *start_phys, __u
 	attach = dma_buf_attach(dbuf, dev);
 	if (IS_ERR_OR_NULL(attach)) {
 		pr_notice("[VCP] buffer attach fail, return\n");
+		dma_buf_vunmap_unlocked(dbuf, &map);
+		*start_virt = 0;
 		dma_heap_buffer_free(dbuf);
-		return PTR_ERR(attach);
+		return attach ? PTR_ERR(attach) : -ENOMEM;
 	}
 
-	sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 	if (IS_ERR_OR_NULL(sgt)) {
 		pr_notice("[VCP] buffer map failed, detach and return\n");
 		dma_buf_detach(dbuf, attach);
+		dma_buf_vunmap_unlocked(dbuf, &map);
+		*start_virt = 0;
 		dma_heap_buffer_free(dbuf);
-		return PTR_ERR(sgt);
+		return sgt ? PTR_ERR(sgt) : -ENOMEM;
 	}
 
 	*start_phys = (__u64)sg_dma_address(sgt->sgl);
@@ -2248,6 +2264,12 @@ static int vcp_alloc_iova(struct device *dev, __u32 size, __u64 *start_phys, __u
 	if (*start_phys == (__u64)NULL || *start_virt == (__u64)NULL) {
 		pr_notice("[VCP] allocate failed, va 0x%llx iova 0x%llx len %d\n",
 			*start_virt, *start_phys, size);
+		dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+		dma_buf_detach(dbuf, attach);
+		dma_buf_vunmap_unlocked(dbuf, &map);
+		*start_virt = 0;
+		*start_phys = 0;
+		dma_heap_buffer_free(dbuf);
 		return -EPERM;
 	}
 

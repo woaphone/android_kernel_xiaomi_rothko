@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* FOD request/event subset of the Rothko MI display ABI. */
+#include <linux/build_bug.h>
 #include <linux/cdev.h>
 #include <linux/delay.h>
 #include <linux/compat.h>
@@ -14,6 +15,7 @@
 #include <linux/workqueue.h>
 #include <drm/drm_device.h>
 #include <drm/drm_vblank.h>
+#include <video/mipi_display.h>
 
 #include "mtk_drm_drv.h"
 #include "mtk_dsi.h"
@@ -25,6 +27,13 @@ struct fod_request {
 	u32 value;
 };
 
+struct disp_brightness_req {
+	u32 flags;
+	u32 display;
+	u32 brightness;
+	u32 reserved;
+};
+
 struct fod_event {
 	u32 display;
 	u32 type;
@@ -32,13 +41,47 @@ struct fod_event {
 	u32 value;
 };
 
+struct disp_feature_req {
+	u32 flag;
+	u32 disp_id;
+	u32 feature_id;
+	s32 feature_val;
+	u32 tx_len;
+	u32 pad_14;
+	u64 tx_ptr;
+	u32 rx_len;
+	u32 pad_24;
+	u64 rx_ptr;
+};
+
 #define FOD_GET_VERSION	_IOR('D', 0, struct fod_request)
+#define FOD_SET_FEATURE	_IOWR('D', 1, struct disp_feature_req)
 #define FOD_SET_DOZE	_IOW('D', 2, struct fod_request)
 #define FOD_GET_DOZE	_IOR('D', 3, struct fod_request)
 #define FOD_SUBSCRIBE	_IOW('D', 7, struct fod_request)
 #define FOD_UNSUBSCRIBE	_IOW('D', 8, struct fod_request)
+#define FOD_GET_BRIGHTNESS	_IOR('D', 11, struct disp_brightness_req)
 #define FOD_SET_LHBM	_IOW('D', 14, struct fod_request)
+
+static_assert(FOD_GET_BRIGHTNESS == 0x8010440bU);
+static_assert(offsetof(struct disp_brightness_req, brightness) == 8);
+static_assert(sizeof(struct disp_feature_req) == 48);
+static_assert(FOD_SET_FEATURE == 0xc0304401U);
+
+#define FOD_DISP_FEATURE_DOZE_BRIGHTNESS	3U
+#define FOD_DISP_FEATURE_LOCAL_HBM		9U
+#define FOD_DISP_FEATURE_SENSOR_LUX		10U
+#define FOD_DISP_FEATURE_LOW_BRIGHTNESS_FOD	11U
+#define FOD_DISP_FEATURE_FP_STATUS		12U
+#define FOD_DISP_FEATURE_DBI			20U
+#define FOD_DISP_FEATURE_COLORMODE_NOTIFY	33U
+#define FOD_DISP_FEATURE_DOLBY_STATUS		34U
+#define FOD_DISP_FEATURE_LAYER_HAS_AOD		39U
+#define FOD_DISP_FEATURE_EARLY_SCREEN_STATUS	40U
+#define FOD_DISP_FEATURE_MAX			64U
+#define FOD_DISP_FEATURE_BUF_MAX		4096U
 #define FOD_ABI_VERSION	0x100
+#define FOD_EVENT_BACKLIGHT	1
 #define FOD_EVENT_READY	2
 #define FOD_EVENT_DBV	5
 
@@ -60,10 +103,26 @@ static LIST_HEAD(fod_clients);
 static DECLARE_WAIT_QUEUE_HEAD(fod_wait);
 static struct fod_endpoint *fod_endpoint;
 static struct drm_device *fod_drm;
+static atomic_t fod_dbv = ATOMIC_INIT(-1);
 static bool fod_lhbm_supported;
 static struct fod_client *fod_pending_client;
 static u32 fod_pending_request;
 static unsigned long fod_send_deadline;
+struct fod_feature_state {
+	s32 gray_level;
+	s32 colormode_notify;
+	s32 dolby_status;
+	s32 fp_status;
+	s32 low_brightness_fod;
+	s32 sensor_lux;
+	s32 layer_has_aod;
+	s32 early_screen_status;
+	s32 values[FOD_DISP_FEATURE_MAX];
+};
+
+static struct fod_feature_state fod_features = {
+	.gray_level = 1,
+};
 static void fod_apply_pending(struct work_struct *work);
 static DECLARE_DELAYED_WORK(fod_pending_work, fod_apply_pending);
 
@@ -82,6 +141,8 @@ static void fod_notify(struct drm_device *drm, u32 type, u32 value)
 		mutex_unlock(&fod_event_lock);
 		return;
 	}
+	if (type == FOD_EVENT_DBV)
+		atomic_set(&fod_dbv, value);
 	list_for_each_entry(client, &fod_clients, node) {
 		if (client->disconnected || !(client->subscriptions & BIT(type)))
 			continue;
@@ -96,6 +157,63 @@ static void fod_notify(struct drm_device *drm, u32 type, u32 value)
 void rothko_fod_backlight_done(struct drm_crtc *crtc, unsigned int dbv)
 {
 	fod_notify(crtc->dev, FOD_EVENT_DBV, dbv);
+}
+
+void rothko_fod_pq_backlight(struct drm_crtc *crtc, unsigned int level)
+{
+	if (drm_crtc_index(crtc) == 0)
+		fod_notify(crtc->dev, FOD_EVENT_BACKLIGHT, level);
+}
+
+static int fod_get_brightness(struct drm_device *drm, u32 *level)
+{
+	struct mtk_drm_private *priv = drm->dev_private;
+	struct drm_crtc *crtc = priv->crtc[0];
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_ddp_comp *output;
+	u8 command = MIPI_DCS_GET_DISPLAY_BRIGHTNESS;
+	__be16 dbv = cpu_to_be16(0xffff);
+	struct mtk_ddic_dsi_msg msg = {
+		.type = { MIPI_DSI_DCS_READ },
+		.tx_buf = { &command }, .tx_len = { sizeof(command) }, .tx_cmd_num = 1,
+		.rx_buf = { &dbv }, .rx_len = { sizeof(dbv) }, .rx_cmd_num = 1,
+	};
+	int cached = atomic_read(&fod_dbv);
+	int ret;
+
+	if (cached >= 0) {
+		*level = cached;
+		return 0;
+	}
+	if (!crtc)
+		return -ENODEV;
+
+	/* LK can light the panel before Android has submitted a backlight command. */
+	mtk_crtc = to_mtk_crtc(crtc);
+	mutex_lock(&mtk_crtc->lock);
+	ret = -EAGAIN;
+	if (atomic_read(&priv->kernel_pm.status) != KERNEL_PM_RESUME ||
+	    !mtk_crtc->enabled || mtk_crtc->ddp_mode == DDP_NO_USE)
+		goto out;
+	output = mtk_ddp_comp_request_output(mtk_crtc);
+	ret = -ENODEV;
+	if (!output || output->id != DDP_COMPONENT_DSI0)
+		goto out;
+	mtk_drm_idlemgr_kick(__func__, crtc, 0);
+	ret = mtk_ddp_comp_io_cmd(output, NULL, DSI_READ_DDIC_CMD, &msg);
+	if (ret < 0)
+		goto out;
+	if (msg.rx_len[0] != sizeof(dbv) || be16_to_cpu(dbv) > 0x3fff) {
+		ret = -EIO;
+		goto out;
+	}
+	/* A completed Android command takes precedence over the handoff sample. */
+	cached = atomic_cmpxchg(&fod_dbv, -1, be16_to_cpu(dbv));
+	*level = cached < 0 ? be16_to_cpu(dbv) : cached;
+	ret = 0;
+out:
+	mutex_unlock(&mtk_crtc->lock);
+	return ret;
 }
 
 static int fod_doze_brightness(struct drm_device *drm, bool set, u32 *level)
@@ -200,7 +318,7 @@ static int fod_apply(struct drm_device *drm, u32 request)
 			fod_notify(drm, FOD_EVENT_READY, 0);
 		ret = ext->funcs->set_local_hbm(dsi->panel, mode);
 		if (!ret && on) {
-			/* Stock 0A waits seven 120 Hz periods after the LP batch. */
+			/* Stock 0A/0B wait seven 120 Hz periods after the LP batch. */
 			usleep_range(58331, 58341);
 			fod_notify(drm, FOD_EVENT_READY, request == 3 ? 12 : 8);
 		}
@@ -359,6 +477,121 @@ static ssize_t fod_read(struct file *file, char __user *buf, size_t size, loff_t
 	}
 }
 
+static int fod_set_feature(struct file *file, struct fod_client *client,
+			   void __user *user)
+{
+	struct disp_feature_req freq = {};
+	int ret = 0;
+
+	if (copy_from_user(&freq, user, sizeof(freq)))
+		return -EFAULT;
+	if (freq.disp_id > 1 || freq.feature_id >= FOD_DISP_FEATURE_MAX)
+		return -EINVAL;
+	if (freq.tx_len > FOD_DISP_FEATURE_BUF_MAX ||
+	    freq.rx_len > FOD_DISP_FEATURE_BUF_MAX)
+		return -EINVAL;
+	if ((freq.tx_len && !freq.tx_ptr) || (freq.rx_len && !freq.rx_ptr))
+		return -EINVAL;
+
+	mutex_lock(&fod_lock);
+	if (!fod_drm || client->disconnected) {
+		mutex_unlock(&fod_lock);
+		return -ENODEV;
+	}
+
+	switch (freq.feature_id) {
+	case FOD_DISP_FEATURE_DOZE_BRIGHTNESS: {
+		u32 level;
+
+		if (!(file->f_mode & FMODE_WRITE)) {
+			ret = -EBADF;
+			break;
+		}
+		if (freq.disp_id) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		if (freq.feature_val < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		level = (u32)freq.feature_val;
+		ret = fod_doze_brightness(fod_drm, true, &level);
+		if (!ret)
+			fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	}
+	case FOD_DISP_FEATURE_LOCAL_HBM: {
+		struct fod_request lhbm_req = {
+			.flags = freq.flag,
+			.display = freq.disp_id,
+		};
+
+		if (!(file->f_mode & FMODE_WRITE)) {
+			ret = -EBADF;
+			break;
+		}
+		if (freq.disp_id) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		if (freq.feature_val < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		lhbm_req.value = (u32)freq.feature_val;
+		ret = fod_submit(client, &lhbm_req);
+		if (!ret)
+			fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	}
+	case FOD_DISP_FEATURE_DBI:
+		fod_features.gray_level = freq.feature_val;
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	case FOD_DISP_FEATURE_COLORMODE_NOTIFY:
+		fod_features.colormode_notify = freq.feature_val;
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	case FOD_DISP_FEATURE_DOLBY_STATUS:
+		fod_features.dolby_status = freq.feature_val;
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	case FOD_DISP_FEATURE_FP_STATUS:
+		fod_features.fp_status = freq.feature_val;
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	case FOD_DISP_FEATURE_LOW_BRIGHTNESS_FOD:
+		fod_features.low_brightness_fod = freq.feature_val;
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	case FOD_DISP_FEATURE_SENSOR_LUX:
+		fod_features.sensor_lux = freq.feature_val;
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	case FOD_DISP_FEATURE_LAYER_HAS_AOD:
+		fod_features.layer_has_aod = freq.feature_val;
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	case FOD_DISP_FEATURE_EARLY_SCREEN_STATUS:
+		fod_features.early_screen_status = freq.feature_val;
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	default:
+		fod_features.values[freq.feature_id] = freq.feature_val;
+		break;
+	}
+	mutex_unlock(&fod_lock);
+
+	if (!ret && freq.rx_len) {
+		if (clear_user((void __user *)(uintptr_t)freq.rx_ptr, freq.rx_len))
+			return -EFAULT;
+	}
+	if (!ret && copy_to_user(user, &freq, sizeof(freq)))
+		return -EFAULT;
+	return ret;
+}
+
 static long fod_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct fod_client *client = file->private_data;
@@ -370,6 +603,25 @@ static long fod_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case FOD_GET_VERSION:
 		req.value = FOD_ABI_VERSION;
 		return copy_to_user(user, &req, sizeof(req)) ? -EFAULT : 0;
+	case FOD_SET_FEATURE:
+		return fod_set_feature(file, client, user);
+	case FOD_GET_BRIGHTNESS: {
+		struct disp_brightness_req brightness;
+
+		if (copy_from_user(&brightness, user, sizeof(brightness)))
+			return -EFAULT;
+		if (brightness.display)
+			return -EINVAL;
+		mutex_lock(&fod_lock);
+		if (!fod_drm || client->disconnected)
+			ret = -ENODEV;
+		else
+			ret = fod_get_brightness(fod_drm, &brightness.brightness);
+		mutex_unlock(&fod_lock);
+		if (!ret && copy_to_user(user, &brightness, sizeof(brightness)))
+			return -EFAULT;
+		return ret;
+	}
 	case FOD_GET_DOZE:
 		/* OEM request selects a display even though the ioctl is _IOR. */
 		if (get_user(req.display, &((struct fod_request __user *)user)->display))
@@ -403,9 +655,11 @@ static long fod_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return ret;
 	}
 
-	/* mfp-daemon subscribes for both displays and to DBV as well as ready. */
-	if (req.display > 1 || (req.value != FOD_EVENT_READY && req.value != FOD_EVENT_DBV))
+	/* Accept all Xiaomi mi_disp event IDs representable in the subscription mask. */
+	if (req.display > 1)
 		return -EOPNOTSUPP;
+	if (req.value >= BITS_PER_TYPE(client->subscriptions))
+		return -EINVAL;
 	mutex_lock(&fod_event_lock);
 	ret = client->disconnected ? -ENODEV : 0;
 	if (!ret && !req.display) {
@@ -532,14 +786,16 @@ int rothko_fod_register(struct drm_device *drm)
 	if (!dsi->panel)
 		return 0;
 	node = dsi->panel->dev->of_node;
-	lhbm = of_device_is_compatible(node, "n12_42_02_0a_dsc_cmd,lcm");
-	if (!lhbm && !of_device_is_compatible(node, "n12_36_02_0b_dsc_cmd,lcm"))
+	lhbm = of_device_is_compatible(node, "n12_42_02_0a_dsc_cmd,lcm") ||
+	       of_device_is_compatible(node, "n12_36_02_0b_dsc_cmd,lcm");
+	if (!lhbm)
 		return 0;
 
 	mutex_lock(&fod_lock);
 	if (!fod_endpoint) {
 		ret = -ENODEV;
 	} else if (!fod_drm) {
+		atomic_set(&fod_dbv, -1);
 		fod_lhbm_supported = lhbm;
 		WRITE_ONCE(fod_drm, drm);
 	}

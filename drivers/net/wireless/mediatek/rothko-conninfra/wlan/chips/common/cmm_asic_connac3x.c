@@ -990,17 +990,14 @@ void asicConnac3xLowPowerOwnClear(
 		if (prChipInfo->bus_info->hwControlVote)
 			prChipInfo->bus_info->hwControlVote(prAdapter,
 				FALSE, PCIE_VOTE_USER_DRVOWN);
-#endif
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-		/* The power vote returning does not establish data-link readiness. */
-		if (fgIsBusAccessFailed || kalIsCardRemoved(prAdapter->prGlueInfo) ||
-		    mtk_pcie_wait_link_ready(0)) {
-			DBGLOG(HAL, ERROR, "PCIe not ready for driver own\n");
-			fgIsBusAccessFailed = TRUE;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+		if (READ_ONCE(fgIsBusAccessFailed)) {
 			*pfgResult = FALSE;
 			return;
 		}
-#elif IS_ENABLED(CFG_MTK_WIFI_PCIE_SUPPORT)
+#endif
+#endif
+#if IS_ENABLED(CFG_MTK_WIFI_PCIE_SUPPORT)
 		mtk_pcie_dump_link_info(0);
 #endif
 		DBGLOG(HAL, TRACE, "setCrypto\n");
@@ -1011,9 +1008,9 @@ void asicConnac3xLowPowerOwnClear(
 			&prAdapter->prGlueInfo->ulFlag);
 
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-		if (!kalDevRegWrite(prAdapter->prGlueInfo, CONNAC3X_BN0_LPCTL_ADDR,
-				    PCIE_LPCR_HOST_CLR_OWN)) {
-			fgIsBusAccessFailed = TRUE;
+		/* Preserve a failed request instead of reporting an unconditional ACK. */
+		if (!kalDevRegWrite(prAdapter->prGlueInfo,
+			CONNAC3X_BN0_LPCTL_ADDR, PCIE_LPCR_HOST_CLR_OWN)) {
 			*pfgResult = FALSE;
 			return;
 		}
@@ -1111,6 +1108,7 @@ void asicConnac3xProcessSoftwareInterrupt(
 	struct ERR_RECOVERY_CTRL_T *prErrRecoveryCtrl;
 	uint32_t u4Status = 0, u4Addr = 0;
 	uint32_t u4HostWpdamBase = 0;
+	u_int8_t fgUsedEmiRead = FALSE;
 
 	if (prAdapter->prGlueInfo == NULL) {
 		DBGLOG(HAL, ERROR, "prGlueInfo is NULL\n");
@@ -1137,11 +1135,38 @@ void asicConnac3xProcessSoftwareInterrupt(
 	    prSwEmiRingInfo->rOps.read) {
 		fgRet = prSwEmiRingInfo->rOps.read(
 			prGlueInfo, u4Addr, &u4Status);
+		if (fgRet)
+			fgUsedEmiRead = TRUE;
 	}
 
 	if (!fgRet)
 #endif
-		kalDevRegRead(prGlueInfo, u4Addr, &u4Status);
+		fgRet = kalDevRegRead(prGlueInfo, u4Addr, &u4Status);
+
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	/*
+	 * The host clears this register below, so two consecutive reads must
+	 * agree.  When endpoint MMIO stops returning real data the value changes
+	 * on every read; acting on such a value either parks the SER state
+	 * machine or walks it through a bogus L1 reset.
+	 */
+	/* Cross-channel re-reads (EMI vs MMIO) legitimately disagree
+	 * while FW updates the register; only judge stability when the
+	 * first read came over MMIO, matching the second read below. */
+	if (fgRet && !fgUsedEmiRead) {
+		u_int8_t fgRet2;
+		uint32_t u4Status2 = ~u4Status;
+
+		fgRet2 = kalDevRegRead(prGlueInfo, u4Addr, &u4Status2);
+		if (!fgRet2 || u4Status2 != u4Status) {
+			DBGLOG(HAL, ERROR,
+			       "SER status unstable (0x%08x/0x%08x), stop SER state machine\n",
+			       u4Status, u4Status2);
+			glRothkoMmioFault(prAdapter, u4Status, u4Status2);
+			u4Status = 0;
+		}
+	}
+#endif
 
 	prErrRecoveryCtrl->u4BackupStatus = u4Status;
 	if (u4Status & ERROR_DETECT_SUBSYS_BUS_TIMEOUT) {

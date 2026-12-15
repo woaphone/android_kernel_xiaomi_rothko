@@ -39,6 +39,7 @@ static struct dma_buf *mtk_cam_buffer_alloc_from_heap(const char *heap_name,
 	dmabuf = dma_heap_buffer_alloc(dma_heap, size,
 				       O_RDWR | O_CLOEXEC,
 				       DMA_HEAP_VALID_HEAP_FLAGS);
+	dma_heap_put(dma_heap);
 	if (IS_ERR(dmabuf))  {
 		pr_info("dma_heap_buffer_alloc failed\n");
 		return NULL;
@@ -89,7 +90,7 @@ int mtk_cam_device_buf_init(struct mtk_cam_device_buf *buf,
 		return -1;
 	}
 
-	buf->dma_sgt = dma_buf_map_attachment(buf->db_attach,
+	buf->dma_sgt = dma_buf_map_attachment_unlocked(buf->db_attach,
 					      DMA_BIDIRECTIONAL);
 	if (IS_ERR(buf->dma_sgt)) {
 		pr_info("failed to map attachment\n");
@@ -113,7 +114,7 @@ int mtk_cam_device_buf_init(struct mtk_cam_device_buf *buf,
 	return 0;
 
 fail_attach_unmap:
-	dma_buf_unmap_attachment(buf->db_attach, buf->dma_sgt,
+	dma_buf_unmap_attachment_unlocked(buf->db_attach, buf->dma_sgt,
 				 DMA_BIDIRECTIONAL);
 	buf->dma_sgt = NULL;
 fail_detach:
@@ -130,7 +131,7 @@ void mtk_cam_device_buf_uninit(struct mtk_cam_device_buf *buf)
 	WARN_ON(!buf->dbuf || !buf->size);
 
 	if (buf->dma_sgt) {
-		dma_buf_unmap_attachment(buf->db_attach, buf->dma_sgt,
+		dma_buf_unmap_attachment_unlocked(buf->db_attach, buf->dma_sgt,
 					 DMA_BIDIRECTIONAL);
 		buf->dma_sgt = NULL;
 		buf->daddr = 0;
@@ -138,7 +139,7 @@ void mtk_cam_device_buf_uninit(struct mtk_cam_device_buf *buf)
 	}
 
 	if (buf->vaddr) {
-		dma_buf_vunmap(buf->dbuf, &map);
+		dma_buf_vunmap_unlocked(buf->dbuf, &map);
 		buf->vaddr = NULL;
 	}
 
@@ -158,7 +159,7 @@ int mtk_cam_device_buf_vmap(struct mtk_cam_device_buf *buf)
 
 	WARN_ON(buf->vaddr);
 
-	ret = dma_buf_vmap(buf->dbuf, &map);
+	ret = dma_buf_vmap_unlocked(buf->dbuf, &map);
 	if (!ret)
 		buf->vaddr = map.vaddr;
 

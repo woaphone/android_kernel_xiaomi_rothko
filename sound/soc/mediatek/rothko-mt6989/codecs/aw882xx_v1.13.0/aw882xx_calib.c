@@ -2270,9 +2270,9 @@ static int aw_cali_misc_read_dsp(struct aw_device *aw_dev, aw_ioctl_msg_t *msg)
 	int data_len = msg->data_len;
 	char *data_ptr = NULL;
 
-	if (!data_len) {
+	if (data_len <= 0 || data_len > PAGE_SIZE) {
 		aw_dev_err(aw_dev->dev, "malloc len is err!\n");
-		return -ENOMEM;
+		return -EINVAL;
 	}
 
 	data_ptr = kzalloc(data_len, GFP_KERNEL);
@@ -2303,9 +2303,9 @@ static int aw_cali_misc_write_dsp(struct aw_device *aw_dev, aw_ioctl_msg_t *msg)
 	int data_len = msg->data_len;
 	char *data_ptr = NULL;
 
-	if (!data_len) {
+	if (data_len <= 0 || data_len > PAGE_SIZE) {
 		aw_dev_err(aw_dev->dev, "malloc len is err!\n");
-		return -ENOMEM;
+		return -EINVAL;
 	}
 
 	data_ptr = kzalloc(data_len, GFP_KERNEL);
@@ -2459,10 +2459,10 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 			return ret;
 		}
 		for (i = 0; i < ret; i++)
-			len += snprintf(local_buf+len, sizeof(local_buf)-len,
-						"%s:%d mOhms ", ch_name[i], temp_data[i]);
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+					 "%s:%d mOhms ", ch_name[i], temp_data[i]);
 
-		len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
+		len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 
 	} break;
 	case CALI_STR_SHOW_CALI_F0: {
@@ -2472,10 +2472,10 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 			return ret;
 		}
 		for (i = 0; i < ret; i++)
-			len += snprintf(local_buf+len, sizeof(local_buf)-len,
-						"%s:%d ", ch_name[i], temp_data[i]);
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+					 "%s:%d ", ch_name[i], temp_data[i]);
 
-		len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
+		len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 
 	} break;
 	case CALI_STR_SHOW_R0: {
@@ -2485,9 +2485,9 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 			return ret;
 		}
 		for (i = 0; i < ret; i++)
-			len += snprintf(local_buf+len, sizeof(local_buf)-len,
-						"%s:%d mOhms ", ch_name[i], temp_data[i]);
-		len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+					 "%s:%d mOhms ", ch_name[i], temp_data[i]);
+		len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 
 	} break;
 	case CALI_STR_SHOW_TE: {
@@ -2497,9 +2497,9 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 			return ret;
 		}
 		for (i = 0; i < ret; i++)
-			len += snprintf(local_buf+len, sizeof(local_buf)-len,
-						"%s:%d ", ch_name[i], temp_data[i]);
-		len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+					 "%s:%d ", ch_name[i], temp_data[i]);
+		len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 
 	} break;
 	case CALI_STR_SHOW_ST: {
@@ -2509,11 +2509,11 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 			return ret;
 		}
 		for (i = 0; i < ret; i++) {
-			len += snprintf(local_buf+len, sizeof(local_buf)-len,
-						"%s:R0 %d mOhms Te %d ",
-					ch_name[i], temp_data[i << 1], temp_data[(i << 1) + 1]);
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+					 "%s:R0 %d mOhms Te %d ",
+					 ch_name[i], temp_data[i << 1], temp_data[(i << 1) + 1]);
 		}
-		len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
+		len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 
 	} break;
 	case CALI_STR_SHOW_F0: {
@@ -2523,10 +2523,10 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 			return ret;
 		}
 		for (i = 0; i < ret; i++)
-			len += snprintf(local_buf+len, sizeof(local_buf)-len,
-						"%s:%d ", ch_name[i], temp_data[i]);
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+					 "%s:%d ", ch_name[i], temp_data[i]);
 
-		len += snprintf(local_buf+len, sizeof(local_buf) - len, "\n");
+		len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 
 	} break;
 	case CALI_STR_VER: {
@@ -2536,7 +2536,9 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 				aw_dev_err(aw_dev->dev, "get version failed");
 				return -EINVAL;
 			}
-			len += snprintf(local_buf+len, sizeof(local_buf) - len, "\n");
+			if (len >= sizeof(local_buf))
+				len = sizeof(local_buf) - 1;
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 		} else {
 			aw_dev_err(aw_dev->dev, "get version is NULL");
 			return -EINVAL;
@@ -2545,7 +2547,7 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 	case CALI_STR_DEV_NUM: {
 		if (aw_dev->ops.aw_get_dev_num) {
 			dev_num = aw_dev->ops.aw_get_dev_num();
-			len += snprintf(local_buf + len, sizeof(local_buf) - len, "dev_num:%d\n", dev_num);
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "dev_num:%d\n", dev_num);
 		} else {
 			aw_dev_err(aw_dev->dev, "get dev num is NULL");
 			return -EINVAL;
@@ -2560,10 +2562,10 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 			return ret;
 		}
 		for (i = 0; i < ret; i++)
-			len += snprintf(local_buf + len, sizeof(local_buf)-len,
-					"%s:f0:%d q:%d", ch_name[i], temp_data[i], temp_data1[i]);
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+					 "%s:f0:%d q:%d", ch_name[i], temp_data[i], temp_data1[i]);
 
-		len += snprintf(local_buf+len, sizeof(local_buf) - len, "\n");
+		len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 
 	} break;
 	case CALI_STR_SHOW_RE_RANGE: {
@@ -2573,12 +2575,12 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 			return -EINVAL;
 		}
 		for (i = 0; i < ret; i++)
-			len += snprintf(local_buf + len, sizeof(local_buf) - len,
-				"%s:re_min:%d re_max:%d ",
-				ch_name[i], re_value[RE_MIN_FLAG + i * RE_RANGE_NUM],
-				re_value[RE_MAX_FLAG + i * RE_RANGE_NUM]);
+			len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+					 "%s:re_min:%d re_max:%d ",
+					 ch_name[i], re_value[RE_MIN_FLAG + i * RE_RANGE_NUM],
+					 re_value[RE_MAX_FLAG + i * RE_RANGE_NUM]);
 
-		len += snprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+		len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
 
 	} break;
 	default: {
@@ -2593,15 +2595,8 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
 	} break;
 	}
 
-	if (copy_to_user((void __user *)buf, local_buf, len)) {
-		aw_dev_err(aw_dev->dev, "copy_to_user error");
-		g_msic_wr_flag = CALI_STR_NONE;
-		return -EFAULT;
-	}
-
 	g_msic_wr_flag = CALI_STR_NONE;
-	*pos += len;
-	return len;
+	return simple_read_from_buffer(buf, size, pos, local_buf, len);
 }
 
 static int aw_cali_misc_switch_dev(struct file *filp, struct aw_device *aw_dev, char *cmd_buf)
@@ -2614,7 +2609,7 @@ static int aw_cali_misc_switch_dev(struct file *filp, struct aw_device *aw_dev, 
 	struct aw_device *local_dev = NULL;
 
 	/* get sel dev str */
-	ret = sscanf(cmd_buf, "dev_sel:%s", dev_select);
+	ret = sscanf(cmd_buf, "dev_sel:%49s", dev_select);
 	if (ret <= 0)
 		return -EINVAL;
 
@@ -2656,6 +2651,9 @@ static ssize_t aw_cali_misc_write(struct file *filp, const char __user *buf, siz
 	struct aw_device *aw_dev = (struct aw_device *)filp->private_data;
 
 	aw_dev_info(aw_dev->dev, "enter, write size:%d", (int)size);
+
+	if (size == 0 || size > PAGE_SIZE)
+		return -EINVAL;
 
 	kernel_buf = kzalloc(size + 1, GFP_KERNEL);
 	if (kernel_buf == NULL) {

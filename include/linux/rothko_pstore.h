@@ -33,8 +33,10 @@ static inline void rothko_pstore_suspend_stage(unsigned int attempt, const char 
 #if defined(CONFIG_SUSPEND) && defined(CONFIG_DRM_ROTHKO_N12) && \
     defined(CONFIG_PSTORE_CONSOLE) && defined(CONFIG_PSTORE_RAM)
 unsigned int rothko_s2idle_attempt(void);
+bool rothko_s2idle_force_sync_noirq(void);
 #else
 static inline unsigned int rothko_s2idle_attempt(void) { return 0; }
+static inline bool rothko_s2idle_force_sync_noirq(void) { return false; }
 #endif
 
 #ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC

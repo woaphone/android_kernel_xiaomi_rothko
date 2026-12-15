@@ -42,6 +42,9 @@
 
 #include "mtk_cm_mgr_common.h"
 #include "mtk_cm_ipi.h"
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_MT6989)
+#include "../../../gpu/drm/mediatek/mt6989/mediatek_v2/mtk_disp_notify.h"
+#endif
 
 
 /*****************************************************************************
@@ -564,32 +567,32 @@ static ssize_t dbg_cm_mgr_store(struct kobject *kobj,
 		ret = cm_mgr_to_sspm_command(IPI_CM_MGR_DEBOUNCE_TIMES_RESET_ADB,
 				       debounce_times_reset_adb);
 	} else if (!strcmp(cmd, "cpu_power_bcpu_weight_max")) {
-		if (cpu_power_bcpu_weight_max < cpu_power_bcpu_weight_min) {
-			ret = -1;
+		if (val_1 < cpu_power_bcpu_weight_min) {
+			ret = -EINVAL;
 		} else {
 			cpu_power_bcpu_weight_max = val_1;
 			ret = cm_mgr_to_sspm_command(IPI_CM_MGR_BCPU_WEIGHT_MAX_SET,
 					       val_1);
 		}
 	} else if (!strcmp(cmd, "cpu_power_bcpu_weight_min")) {
-		if (cpu_power_bcpu_weight_max < cpu_power_bcpu_weight_min) {
-			ret = -1;
+		if (cpu_power_bcpu_weight_max < val_1) {
+			ret = -EINVAL;
 		} else {
 			cpu_power_bcpu_weight_min = val_1;
 			ret = cm_mgr_to_sspm_command(IPI_CM_MGR_BCPU_WEIGHT_MIN_SET,
 					       val_1);
 		}
 	} else if (!strcmp(cmd, "cpu_power_bbcpu_weight_max")) {
-		if (cpu_power_bbcpu_weight_max < cpu_power_bbcpu_weight_min) {
-			ret = -1;
+		if (val_1 < cpu_power_bbcpu_weight_min) {
+			ret = -EINVAL;
 		} else {
 			cpu_power_bbcpu_weight_max = val_1;
 			ret = cm_mgr_to_sspm_command(IPI_CM_MGR_BBCPU_WEIGHT_MAX_SET,
 					       val_1);
 		}
 	} else if (!strcmp(cmd, "cpu_power_bbcpu_weight_min")) {
-		if (cpu_power_bbcpu_weight_max < cpu_power_bbcpu_weight_min) {
-			ret = -1;
+		if (cpu_power_bbcpu_weight_max < val_1) {
+			ret = -EINVAL;
 		} else {
 			cpu_power_bbcpu_weight_min = val_1;
 			ret = cm_mgr_to_sspm_command(IPI_CM_MGR_BBCPU_WEIGHT_MIN_SET,
@@ -909,6 +912,35 @@ static struct attribute_group attr_group = {
 	.attrs = attrs,
 };
 
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_MT6989)
+static bool cm_mgr_fb_registered;
+
+static int cm_mgr_fb_notifier_callback(struct notifier_block *nb,
+				       unsigned long value, void *v)
+{
+	int *data = (int *)v;
+
+	if (value == MTK_DISP_EVENT_BLANK && data) {
+		if (*data == MTK_DISP_BLANK_UNBLANK) {
+			WRITE_ONCE(cm_mgr_blank_status, 0);
+			cm_mgr_to_sspm_command(IPI_CM_MGR_BLANK, 0);
+		} else if (*data == MTK_DISP_BLANK_POWERDOWN) {
+			WRITE_ONCE(cm_mgr_blank_status, 1);
+			WRITE_ONCE(cm_mgr_dram_opp_base, -1);
+			if (hk.cm_mgr_perf_platform_set_status)
+				hk.cm_mgr_perf_platform_set_status(0);
+			cm_mgr_to_sspm_command(IPI_CM_MGR_BLANK, 1);
+		}
+	}
+
+	return 0;
+}
+
+static struct notifier_block cm_mgr_fb_notifier = {
+	.notifier_call = cm_mgr_fb_notifier_callback,
+};
+#endif
+
 int cm_mgr_common_init(struct device *dev)
 {
 	struct of_phandle_args args;
@@ -944,6 +976,13 @@ int cm_mgr_common_init(struct device *dev)
 		goto err_trace;
 	}
 	WRITE_ONCE(cm_work_flag, 1);
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_MT6989)
+	ret = mtk_disp_notifier_register("cm_mgr", &cm_mgr_fb_notifier);
+	if (ret)
+		dev_warn(dev, "cm_mgr: failed to register disp notifier: %d\n", ret);
+	else
+		cm_mgr_fb_registered = true;
+#endif
 	/*
 	 * The Rothko boot setup has no client enabling the DT policy.
 	 * Start it only if the firmware accepts the request.
@@ -969,6 +1008,12 @@ EXPORT_SYMBOL_GPL(cm_mgr_common_init);
 void cm_mgr_common_exit(void)
 {
 	WRITE_ONCE(cm_work_flag, 0);
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_MT6989)
+	if (cm_mgr_fb_registered) {
+		mtk_disp_notifier_unregister(&cm_mgr_fb_notifier);
+		cm_mgr_fb_registered = false;
+	}
+#endif
 	sysfs_remove_group(cm_mgr_kobj, &attr_group);
 	kobject_put(cm_mgr_kobj);
 	tracepoint_cleanup();

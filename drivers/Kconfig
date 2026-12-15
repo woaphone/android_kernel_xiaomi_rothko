@@ -219,6 +219,7 @@ source "drivers/thunderbolt/Kconfig"
 
 source "drivers/android/Kconfig"
 source "drivers/rekernel_x/Kconfig"
+source "drivers/millet/Kconfig"
 
 source "drivers/nvdimm/Kconfig"
 

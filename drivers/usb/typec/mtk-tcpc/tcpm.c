@@ -349,6 +349,26 @@ int tcpm_typec_change_role_postpone(
 }
 EXPORT_SYMBOL(tcpm_typec_change_role_postpone);
 
+/* A manual CC request must never disrupt an existing partner. */
+int tcpm_typec_set_unattached_role(struct tcpc_device *tcpc, u8 role)
+{
+	int ret;
+
+	tcpci_lock_typec(tcpc);
+	if (tcpc->typec_role == TYPEC_ROLE_UNKNOWN)
+		ret = -EAGAIN;
+	else if (tcpc->typec_attach_old != TYPEC_UNATTACHED ||
+		 tcpc->typec_attach_new != TYPEC_UNATTACHED)
+		ret = -EBUSY;
+	else
+		ret = tcpc_typec_change_role(tcpc, role, true);
+	tcpci_unlock_typec(tcpc);
+	return ret;
+}
+#if IS_MODULE(CONFIG_TCPC_CLASS)
+EXPORT_SYMBOL_GPL(tcpm_typec_set_unattached_role);
+#endif
+
 int tcpm_typec_error_recovery(struct tcpc_device *tcpc)
 {
 	int ret = 0;
@@ -673,6 +693,7 @@ int tcpm_inquire_pd_source_cap(
 {
 	int ret;
 	struct pd_port *pd_port = &tcpc->pd_port;
+	struct pd_port_power_caps *src_cap = &pd_port->pe_data.remote_src_cap;
 
 	ret = tcpm_check_pd_attached(tcpc);
 	if (ret != TCPM_SUCCESS)
@@ -682,12 +703,16 @@ int tcpm_inquire_pd_source_cap(
 		return TCPM_ERROR_PARAMETER;
 
 	mutex_lock(&pd_port->pd_lock);
-	if (pd_port->pe_data.remote_src_cap.nr) {
-		cap->cnt = pd_port->pe_data.remote_src_cap.nr;
-		memcpy(cap->pdos, pd_port->pe_data.remote_src_cap.pdos,
-			sizeof(uint32_t) * cap->cnt);
-	} else
+	memset(cap, 0, sizeof(*cap));
+	if (!src_cap->nr)
 		ret = TCPM_ERROR_NO_SOURCE_CAP;
+	else if (!dpm_is_valid_source_cap(src_cap->pdos, src_cap->nr))
+		ret = TCPM_ERROR_PARAMETER;
+	else {
+		cap->cnt = src_cap->nr;
+		memcpy(cap->pdos, src_cap->pdos,
+			sizeof(uint32_t) * cap->cnt);
+	}
 	mutex_unlock(&pd_port->pd_lock);
 
 	return ret;
@@ -724,7 +749,12 @@ bool tcpm_extract_power_cap_val(uint32_t pdo, struct tcpm_power_cap_val *cap)
 {
 	struct dpm_pdo_info_t info;
 
-	dpm_extract_pdo_info(pdo, &info);
+	if (!cap)
+		return false;
+	memset(cap, 0, sizeof(*cap));
+	cap->type = TCPM_POWER_CAP_VAL_TYPE_UNKNOWN;
+	if (!dpm_extract_pdo_info(pdo, &info))
+		return false;
 
 	cap->type = info.type;
 	cap->min_mv = info.vmin;
@@ -751,15 +781,38 @@ int tcpm_get_remote_power_cap(struct tcpc_device *tcpc,
 {
 	struct pd_port *pd_port = &tcpc->pd_port;
 	struct tcpm_power_cap_val cap;
-	int i;
+	struct pd_port_power_caps *src_cap = &pd_port->pe_data.remote_src_cap;
+	int i, ret = TCPM_SUCCESS;
+
+	if (!remote_cap)
+		return TCPM_ERROR_PARAMETER;
 
 	mutex_lock(&pd_port->pd_lock);
+	memset(remote_cap, 0, sizeof(*remote_cap));
+	if (!src_cap->nr) {
+		ret = TCPM_ERROR_NO_SOURCE_CAP;
+		goto out;
+	}
+	if (!dpm_is_valid_source_cap(src_cap->pdos, src_cap->nr)) {
+		ret = TCPM_ERROR_PARAMETER;
+		goto out;
+	}
 	remote_cap->attach_gen = pd_port->attach_gen;
 	remote_cap->selected_cap_idx = pd_port->pe_data.selected_cap;
-	remote_cap->nr = pd_port->pe_data.remote_src_cap.nr;
+	remote_cap->nr = src_cap->nr;
 	for (i = 0; i < remote_cap->nr; i++) {
-		tcpm_extract_power_cap_val(
-			pd_port->pe_data.remote_src_cap.pdos[i], &cap);
+		uint32_t pdo = src_cap->pdos[i];
+
+		if (!tcpm_extract_power_cap_val(pdo, &cap)) {
+			if (PDO_TYPE(pdo) == PDO_TYPE_APDO &&
+			    APDO_TYPE(pdo) != APDO_TYPE_PPS) {
+				remote_cap->type[i] = TCPM_POWER_CAP_VAL_TYPE_UNKNOWN;
+				continue;
+			}
+			memset(remote_cap, 0, sizeof(*remote_cap));
+			ret = TCPM_ERROR_PARAMETER;
+			goto out;
+		}
 		remote_cap->max_mv[i] = cap.max_mv;
 		remote_cap->min_mv[i] = cap.min_mv;
 		if (cap.type == TCPM_POWER_CAP_VAL_TYPE_BATTERY)
@@ -768,9 +821,10 @@ int tcpm_get_remote_power_cap(struct tcpc_device *tcpc,
 			remote_cap->ma[i] = cap.ma;
 		remote_cap->type[i] = cap.type;
 	}
+out:
 	mutex_unlock(&pd_port->pd_lock);
 
-	return TCPM_SUCCESS;
+	return ret;
 }
 EXPORT_SYMBOL(tcpm_get_remote_power_cap);
 
@@ -837,15 +891,8 @@ int tcpm_set_pd_local_source_cap(
 	struct tcpc_device *tcpc, struct tcpm_power_cap *cap)
 {
 	struct pd_port *pd_port = &tcpc->pd_port;
-	struct tcpm_power_cap_val cap_val;
 
-	if (cap == NULL)
-		return TCPM_ERROR_PARAMETER;
-	else if (!tcpm_extract_power_cap_val(cap->pdos[0], &cap_val))
-		return TCPM_ERROR_PARAMETER;
-	else if (cap->cnt == 0 || cap->cnt > 7 ||
-		 cap_val.type != TCPM_POWER_CAP_VAL_TYPE_FIXED ||
-		 cap_val.max_mv != 5000 || cap_val.min_mv != 5000)
+	if (!cap || !dpm_is_valid_source_cap(cap->pdos, cap->cnt))
 		return TCPM_ERROR_PARAMETER;
 
 	mutex_lock(&pd_port->pd_lock);

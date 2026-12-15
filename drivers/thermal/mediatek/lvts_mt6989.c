@@ -28,10 +28,11 @@
 #define MT6989_LVTS_MONINTSTS		0x010
 #define MT6989_LVTS_MSR(slot)		(0x090 + 4 * (slot))
 #define MT6989_LVTS_STAGE3		BIT(31)
-#define MT6989_LVTS_MSR_VALID		BIT(16)
 #define MT6989_LVTS_MSR_RAW		GENMASK(15, 0)
-#define MT6989_LVTS_MSR_WAIT_US		200
-#define MT6989_LVTS_MSR_TIMEOUT_US	400
+#define MT6989_LVTS_MSR_WAIT_US		20
+#define MT6989_LVTS_MSR_TIMEOUT_US	100
+#define MT6989_LVTS_MIN_TEMP_MC		(-40000)
+#define MT6989_LVTS_MAX_TEMP_MC		150000
 #define MT6989_LVTS_NUM_SENSORS		32
 #define MT6989_LVTS_SENSORS_PER_CTRL	4
 #define MT6989_LVTS_EFUSE_WORDS		32
@@ -176,14 +177,14 @@ static int mt6989_lvts_decode_temp(const struct mt6989_lvts_sensor *sensor,
 	u32 raw = FIELD_GET(MT6989_LVTS_MSR_RAW, value);
 	s64 mc;
 
-	if (value == U32_MAX || !(value & MT6989_LVTS_MSR_VALID) || !raw)
+	if (value == U32_MAX || !raw)
 		return -EAGAIN;
 
 	mc = div_s64((s64)sensor->slope << 14, raw) + sensor->offset;
-	if (mc > INT_MAX)
+	if (mc < MT6989_LVTS_MIN_TEMP_MC || mc > MT6989_LVTS_MAX_TEMP_MC)
 		return -EAGAIN;
 
-	*temp = mc;
+	*temp = (int)mc;
 	return 0;
 }
 
@@ -193,15 +194,16 @@ static int mt6989_lvts_get_temp(struct thermal_zone_device *tz, int *temp)
 	u32 value;
 	int ret;
 
-	/* A hand-off channel may be between valid samples. */
+	/* A hand-off channel may be unpowered or between valid samples. */
 	ret = readl_poll_timeout(sensor->msr, value, value != U32_MAX &&
-				 (value & MT6989_LVTS_MSR_VALID) &&
-				 (value & MT6989_LVTS_MSR_RAW),
+				 (value & MT6989_LVTS_MSR_RAW) != 0,
 				 MT6989_LVTS_MSR_WAIT_US, MT6989_LVTS_MSR_TIMEOUT_US);
-	if (ret)
-		return -EAGAIN;
+	if (ret || mt6989_lvts_decode_temp(sensor, value, temp)) {
+		*temp = THERMAL_TEMP_INVALID;
+		return 0;
+	}
 
-	return mt6989_lvts_decode_temp(sensor, value, temp);
+	return 0;
 }
 
 static int mt6989_lvts_get_max_temp(struct thermal_zone_device *tz, int *temp)

@@ -1892,16 +1892,20 @@ static void imgsys_runner_func(void *data)
 			frm_info->frame_no, frm_info->request_no, req->tstate.req_fd,
 		((char *)&frm_info->frm_owner), frm_info->user_info[0].subfrm_idx);
 
+	{
+		u32 is_capture = frm_info->is_capture;
+		u32 batchnum = frm_info->batchnum;
+
 	#if SMVR_DECOUPLE
-	if (frm_info->is_capture) {
+	if (is_capture) {
 	    mtk_hcp_get_gce_buffer(imgsys_dev->scp_pdev, imgsys_capture);
-    } else {
-        if (frm_info->batchnum) {
-            mtk_hcp_get_gce_buffer(imgsys_dev->scp_pdev, imgsys_smvr);
-        } else {
-            mtk_hcp_get_gce_buffer(imgsys_dev->scp_pdev, imgsys_streaming);
-        }
-    }
+	} else {
+	    if (batchnum) {
+	        mtk_hcp_get_gce_buffer(imgsys_dev->scp_pdev, imgsys_smvr);
+	    } else {
+	        mtk_hcp_get_gce_buffer(imgsys_dev->scp_pdev, imgsys_streaming);
+	    }
+	}
 	#else
 	mtk_hcp_get_gce_buffer(imgsys_dev->scp_pdev);
 	#endif
@@ -1913,7 +1917,7 @@ static void imgsys_runner_func(void *data)
 	req->tstate.time_sendtask +=
 		(req->tstate.time_cmqret - stime);
 #endif
-    if (imgsys_dbg_enable())
+	if (imgsys_dbg_enable())
 	dev_info(imgsys_dev->dev,
 		"req track-%s:(reqfd-%d) send2GCE tfnum/fidx(%d/%d) MWFrame:#%d MWReq:#%d owner:%s\n",
 		__func__, req->tstate.req_fd,
@@ -1921,22 +1925,95 @@ static void imgsys_runner_func(void *data)
 		frm_info->user_info[0].subfrm_idx,
 		frm_info->frame_no, frm_info->request_no,
 		((char *)&frm_info->frm_owner));
-	if (ret < 0) {
+	if (ret == -EINPROGRESS) {
+		dev_info(imgsys_dev->dev,
+			"%s: imgsys_cmdq_sendtask partial fail(%d), deferring cleanup to GCE cb\n",
+			__func__, ret);
+	} else if (ret < 0) {
+		unsigned int f_idx, f_max, k, f_num;
+		struct fence_event *fevt;
+		struct list_head *cb_head, *cb_temp;
+		struct reqfd_cbinfo_t *reqfdcb_info;
+
 		dev_info(imgsys_dev->dev,
 			"%s: imgsys_cmdq_sendtask fail(%d)\n", __func__, ret);
-        #if SMVR_DECOUPLE
-        	if (frm_info->is_capture) {
-        	    mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_capture);
-            } else {
-                if (frm_info->batchnum) {
-                    mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_smvr);
-                } else {
-                    mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_streaming);
-                }
-            }
-        #else
-        	mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev);
-        #endif
+
+		f_max = min_t(unsigned int, frm_info->total_frmnum,
+			      ARRAY_SIZE(frm_info->user_info));
+		for (f_idx = 0; f_idx < f_max; f_idx++) {
+			f_num = min_t(unsigned int,
+				      frm_info->user_info[f_idx].notify_fence_num,
+				      ARRAY_SIZE(frm_info->user_info[f_idx].notify_fence_list));
+			for (k = 0; k < f_num; k++) {
+				fevt = &frm_info->user_info[f_idx].notify_fence_list[k];
+				if (fevt->dma_fence) {
+					struct dma_fence *f = (struct dma_fence *)fevt->dma_fence;
+
+					dma_fence_set_error(f, ret);
+					dma_fence_signal(f);
+					dma_fence_put(f);
+					fevt->dma_fence = NULL;
+				}
+			}
+			f_num = min_t(unsigned int,
+				      frm_info->user_info[f_idx].wait_fence_num,
+				      ARRAY_SIZE(frm_info->user_info[f_idx].wait_fence_list));
+			for (k = 0; k < f_num; k++) {
+				fevt = &frm_info->user_info[f_idx].wait_fence_list[k];
+				if (fevt->dma_fence) {
+					dma_fence_put((struct dma_fence *)fevt->dma_fence);
+					fevt->dma_fence = NULL;
+				}
+			}
+		}
+
+		mutex_lock(&(reqfd_cbinfo_list.mymutex));
+		list_for_each_safe(cb_head, cb_temp, &(reqfd_cbinfo_list.mylist)) {
+			reqfdcb_info = vlist_node_of(cb_head, struct reqfd_cbinfo_t);
+			if ((reqfdcb_info->req_fd == frm_info->request_fd) &&
+			    (reqfdcb_info->req_no == frm_info->request_no) &&
+			    (reqfdcb_info->frm_no == frm_info->frame_no) &&
+			    (reqfdcb_info->frm_owner == frm_info->frm_owner)) {
+				list_del(cb_head);
+#ifdef REQFD_CBINFO
+				vfree(reqfdcb_info);
+#else
+				reqfd_cbinfo_put_work(reqfdcb_info);
+#endif
+			}
+		}
+		mutex_unlock(&(reqfd_cbinfo_list.mymutex));
+
+	#if SMVR_DECOUPLE
+		if (is_capture) {
+		    mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_capture);
+		} else {
+		    if (batchnum) {
+		        mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_smvr);
+		    } else {
+		        mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_streaming);
+		    }
+		}
+	#else
+		mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev);
+	#endif
+
+		if (frm_info->is_lastfrm) {
+			if (req->imgsys_pipe->streaming) {
+				if (is_singledev_mode(req))
+					mtk_imgsys_iova_map_tbl_unmap_sd(req);
+				else if (is_desc_mode(req))
+					mtk_imgsys_iova_map_tbl_unmap(req);
+			}
+			mtk_imgsys_hw_working_buf_free(imgsys_dev, req->working_buf, true);
+			req->working_buf = NULL;
+			if (mtk_imgsys_pipe_get_running_job(req->imgsys_pipe, req->id)) {
+				mtk_imgsys_pipe_remove_job(req);
+				mtk_imgsys_pipe_job_finish(req, VB2_BUF_STATE_ERROR);
+			}
+			atomic_dec(&imgsys_dev->num_composing);
+			wake_up(&imgsys_dev->flushing_waitq);
+		}
 	}
 
 	if (req_track)
@@ -1944,18 +2021,19 @@ static void imgsys_runner_func(void *data)
 
 	gce_put_work(work);
 	#if SMVR_DECOUPLE
-	if (frm_info->is_capture) {
-        mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_capture);
-    } else {
-        if (frm_info->batchnum) {
-            mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_smvr);
-        } else {
-            mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_streaming);
-        }
-    }
+	if (is_capture) {
+	    mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_capture);
+	} else {
+	    if (batchnum) {
+	        mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_smvr);
+	    } else {
+	        mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev, imgsys_streaming);
+	    }
+	}
 	#else
 	mtk_hcp_put_gce_buffer(imgsys_dev->scp_pdev);
 	#endif
+	}
 }
 
 static void imgsys_scp_handler(void *data, unsigned int len, void *priv)
@@ -2986,7 +3064,7 @@ static int mtk_imgsys_worker_hcp_init(struct mtk_imgsys_dev *imgsys_dev)
 
 	imgsys_queue_init(&imgsys_dev->runnerque, imgsys_dev->dev, "imgsys-cmdq");
 	imgsys_queue_enable(&imgsys_dev->runnerque);
-	//mtk_hcp_init_KernelFence();
+	mtk_hcp_init_KernelFence();
 
 	mtk_hcp_register(imgsys_dev->scp_pdev, HCP_IMGSYS_INIT_ID,
 		imgsys_init_handler, "imgsys_init_handler", imgsys_dev);

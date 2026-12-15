@@ -356,6 +356,9 @@ static int mtk_pcie_phy_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(provider),
 				     "PCIe phy probe failed\n");
 
+	if (pcie_phy->data->has_clocks)
+		device_init_wakeup(dev, true);
+
 	return 0;
 }
 

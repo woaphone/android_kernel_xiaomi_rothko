@@ -364,6 +364,9 @@ int mtk_mbox_set_base_reg(struct mtk_mbox_device *mbdev, unsigned int mbox,
 		return MBOX_PARA_ERR;
 
 	minfo = &(mbdev->info_table[mbox]);
+	if (!minfo->init_base_reg)
+		return MBOX_PLT_ERR;
+
 	writel(addr, minfo->init_base_reg);
 
 
@@ -753,17 +756,19 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
 		minfo->base = devm_ioremap_resource(dev, res);
 
-		if (IS_ERR((void const *) minfo->base))
+		if (!res || IS_ERR((void const *) minfo->base)) {
 			pr_err("MBOX %d can't remap base\n", mbox);
+			goto mtk_mbox_probe_fail;
+		}
 
 		minfo->slot = (unsigned int)resource_size(res)/MBOX_SLOT_SIZE;
 
 		/*init reg*/
 		snprintf(name, sizeof(name), "mbox%d_init", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
-		minfo->init_base_reg = devm_ioremap_resource(dev, res);
-		if (IS_ERR((void const *) minfo->init_base_reg))
-			pr_err("MBOX %d can't find init reg\n", mbox);
+		minfo->init_base_reg = res ? devm_ioremap_resource(dev, res) : NULL;
+		if (IS_ERR(minfo->init_base_reg))
+			goto mtk_mbox_probe_fail;
 		/*set irq reg*/
 		snprintf(name, sizeof(name), "mbox%d_set", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
@@ -783,19 +788,15 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 		/*send status reg*/
 		snprintf(name, sizeof(name), "mbox%d_send", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
-		minfo->send_status_reg = devm_ioremap_resource(dev, res);
-		if (IS_ERR((void const *) minfo->send_status_reg)) {
-			pr_notice("MBOX %d can't find send status reg\n", mbox);
-			minfo->send_status_reg = NULL;
-		}
+		minfo->send_status_reg = res ? devm_ioremap_resource(dev, res) : NULL;
+		if (IS_ERR(minfo->send_status_reg))
+			goto mtk_mbox_probe_fail;
 		/*recv status reg*/
 		snprintf(name, sizeof(name), "mbox%d_recv", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
-		minfo->recv_status_reg = devm_ioremap_resource(dev, res);
-		if (IS_ERR((void const *) minfo->recv_status_reg)) {
-			pr_notice("MBOX %d can't find recv status reg\n", mbox);
-			minfo->recv_status_reg = NULL;
-		}
+		minfo->recv_status_reg = res ? devm_ioremap_resource(dev, res) : NULL;
+		if (IS_ERR(minfo->recv_status_reg))
+			goto mtk_mbox_probe_fail;
 
 		snprintf(name, sizeof(name), "mbox%d", mbox);
 		minfo->irq_num = platform_get_irq_byname(pdev, name);

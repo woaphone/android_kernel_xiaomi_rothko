@@ -442,7 +442,11 @@ static int __used decide_and_throttle(enum LOW_BATTERY_USER_TAG user, unsigned i
 			mutex_unlock(&exe_thr_lock);
 		}
 	} else if (user == UT) {
-		lbat_data->lbat_thl_stop = 1;
+		/* Forcing a throttle level stops HW interrupts overriding
+		 * it; releasing to level 0 must re-enable HW throttling,
+		 * otherwise low-battery protection stayed off forever. */
+		lbat_data->lbat_thl_stop =
+			(input != LOW_BATTERY_LEVEL_0) ? 1 : 0;
 		exec_throttle(input, user, thd_volt, input);
 		mutex_unlock(&exe_thr_lock);
 	} else {
@@ -753,10 +757,14 @@ static DEVICE_ATTR_RW(low_battery_modify_threshold);
 
 static int lbat_psy_event(struct notifier_block *nb, unsigned long event, void *v)
 {
-	if (!lbat_data)
+	struct power_supply *psy = v;
+
+	if (!lbat_data || !psy || !psy->desc || !psy->desc->name)
+		return NOTIFY_DONE;
+	if (strcmp(psy->desc->name, "battery") != 0)
 		return NOTIFY_DONE;
 
-	lbat_data->psy = v;
+	lbat_data->psy = psy;
 	schedule_work(&lbat_data->psy_work);
 	return NOTIFY_DONE;
 }

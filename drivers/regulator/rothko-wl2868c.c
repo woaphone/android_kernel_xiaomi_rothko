@@ -22,6 +22,14 @@
 #define WL2868C_LDO_COUNT	7
 #define WL2868C_STEP_UV		8000
 
+#define ET5907MV_PRODUCT_ID	0x00
+#define ET5907MV_ENABLE		0x03
+#define ET5907MV_VSEL_BASE	0x04
+#define ET5907MV_LDO12_MIN_UV	600000
+#define ET5907MV_LDO12_STEP_UV	6000
+#define ET5907MV_LDO37_MIN_UV	1200000
+#define ET5907MV_LDO37_STEP_UV	10000
+
 static const struct regmap_config wl2868c_regmap = {
 	.reg_bits = 8,
 	.val_bits = 8,
@@ -43,8 +51,9 @@ static int wl2868c_probe(struct i2c_client *client)
 	struct device *dev = &client->dev;
 	struct i2c_client *wl_client;
 	struct regulator_desc *descs;
-	struct regmap *regmap;
-	unsigned int id, seen = 0;
+	struct regmap *regmap = NULL;
+	unsigned int id = 0, seen = 0;
+	bool is_et5907mv = false;
 	int ret;
 
 	{
@@ -56,24 +65,34 @@ static int wl2868c_probe(struct i2c_client *client)
 		}
 	}
 	/*
-	 * The factory DT uses 0x35 for the shared LDO binding, but the
-	 * factory WL2868C driver transfers at 0x2f. Keep the DT client for
-	 * the regulator phandles and reserve the actual address.
+	 * The factory DT uses 0x35 for the shared LDO binding. Probe primary
+	 * WL2868C at 0x2f (ID 0x82) first, and fall back to second-source
+	 * ET5907MV at the DT client address (0x35).
 	 */
 	wl_client = devm_i2c_new_dummy_device(dev, client->adapter, WL2868C_I2C_ADDR);
-	if (IS_ERR(wl_client))
-		return dev_err_probe(dev, PTR_ERR(wl_client), "Failed to reserve WL2868C address\n");
+	if (!IS_ERR(wl_client)) {
+		struct regmap *wl_regmap = devm_regmap_init_i2c(wl_client, &wl2868c_regmap);
 
-	regmap = devm_regmap_init_i2c(wl_client, &wl2868c_regmap);
-	if (IS_ERR(regmap))
-		return PTR_ERR(regmap);
+		if (!IS_ERR(wl_regmap) &&
+		    !regmap_read(wl_regmap, WL2868C_PRODUCT_ID, &id) &&
+		    id == WL2868C_ID)
+			regmap = wl_regmap;
+	}
 
-	ret = regmap_read(regmap, WL2868C_PRODUCT_ID, &id);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to read WL2868C product ID at %#x\n",
-				     wl_client->addr);
-	if (id != WL2868C_ID)
-		return dev_err_probe(dev, -ENODEV, "Unexpected WL2868C product ID %#x\n", id);
+	if (!regmap) {
+		regmap = devm_regmap_init_i2c(client, &wl2868c_regmap);
+		if (IS_ERR(regmap))
+			return PTR_ERR(regmap);
+
+		ret = regmap_read(regmap, ET5907MV_PRODUCT_ID, &id);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "Failed to detect WL2868C (%#x) or ET5907MV (%#x)\n",
+					     WL2868C_I2C_ADDR, client->addr);
+		is_et5907mv = true;
+		dev_info(dev, "Detected second-source ET5907MV at %#x (PID %#x)\n",
+			 client->addr, id);
+	}
 
 	descs = devm_kcalloc(dev, WL2868C_LDO_COUNT, sizeof(*descs), GFP_KERNEL);
 	if (!descs)
@@ -98,13 +117,20 @@ static int wl2868c_probe(struct i2c_client *client)
 		desc->type = REGULATOR_VOLTAGE;
 		desc->owner = THIS_MODULE;
 		desc->ops = &wl2868c_ops;
-		desc->min_uV = offset < 2 ? 496000 : 1504000;
-		desc->uV_step = WL2868C_STEP_UV;
+		if (is_et5907mv) {
+			desc->min_uV = offset < 2 ? ET5907MV_LDO12_MIN_UV : ET5907MV_LDO37_MIN_UV;
+			desc->uV_step = offset < 2 ? ET5907MV_LDO12_STEP_UV : ET5907MV_LDO37_STEP_UV;
+			desc->enable_reg = ET5907MV_ENABLE;
+			desc->vsel_reg = ET5907MV_VSEL_BASE + offset;
+		} else {
+			desc->min_uV = offset < 2 ? 496000 : 1504000;
+			desc->uV_step = WL2868C_STEP_UV;
+			desc->enable_reg = WL2868C_ENABLE;
+			desc->vsel_reg = WL2868C_VSEL_BASE + offset;
+		}
 		desc->n_voltages = 256;
 		desc->enable_time = 150;
-		desc->enable_reg = WL2868C_ENABLE;
 		desc->enable_mask = BIT(offset);
-		desc->vsel_reg = WL2868C_VSEL_BASE + offset;
 		desc->vsel_mask = 0xff;
 
 		config.of_node = child;
@@ -114,18 +140,21 @@ static int wl2868c_probe(struct i2c_client *client)
 
 		if (!of_property_read_u32(child, "init-voltage", &initial_uv)) {
 			const struct regulation_constraints *c = &config.init_data->constraints;
+			unsigned int sel;
 
 			if (initial_uv < c->min_uV || initial_uv > c->max_uV ||
-			    initial_uv < desc->min_uV ||
-			    (initial_uv - desc->min_uV) / WL2868C_STEP_UV >= desc->n_voltages)
+			    initial_uv < desc->min_uV)
 				return dev_err_probe(dev, -EINVAL, "Invalid initial voltage for %pOF\n", child);
-			ret = regmap_write(regmap, desc->vsel_reg,
-					   (initial_uv - desc->min_uV) / WL2868C_STEP_UV);
+			sel = DIV_ROUND_UP(initial_uv - desc->min_uV, desc->uV_step);
+			if (sel >= desc->n_voltages)
+				return dev_err_probe(dev, -EINVAL, "Invalid initial voltage for %pOF\n", child);
+			ret = regmap_write(regmap, desc->vsel_reg, sel);
 			if (ret)
 				return ret;
 		}
 
-		if (offset == 3 && !of_property_read_u32(child, "mi_adjust_reg", &trim) &&
+		if (!is_et5907mv && offset == 3 &&
+		    !of_property_read_u32(child, "mi_adjust_reg", &trim) &&
 		    trim == WL2868C_LDO4_TRIM) {
 			ret = regmap_write(regmap, trim, WL2868C_LDO4_TRIM_VALUE);
 			if (ret)

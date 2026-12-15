@@ -647,6 +647,7 @@ static int imgsensor_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	if (ctx->open_refcnt <= 0) {
 		for (i = 0; ctx->power_refcnt; i++)
 			adaptor_hw_power_off(ctx);
+		adaptor_set_wakeup(ctx, false);
 		ctx->open_refcnt = 0;
 	}
 
@@ -970,7 +971,7 @@ static int imgsensor_get_frame_interval(struct v4l2_subdev *sd,
 	mutex_lock(&ctx->mutex);
 	fi->interval.numerator = 10;
 
-	if (fi->reserved[0] == V4L2_SUBDEV_FORMAT_TRY)
+	if (fi->which == V4L2_SUBDEV_FORMAT_TRY)
 		fi->interval.denominator = ctx->try_format_mode->max_framerate;
 	else
 		fi->interval.denominator = ctx->cur_mode->max_framerate;
@@ -1826,7 +1827,8 @@ static int imgsensor_probe(struct i2c_client *client)
 	device_enable_async_suspend(dev);
 
 	/* register thermal device */
-	if (ctx->subdrv->ops->get_temp) {
+	if (ctx->subdrv->ops->get_temp &&
+	    of_property_present(dev->of_node, "#thermal-sensor-cells")) {
 		struct thermal_zone_device *tzdev;
 
 		tzdev = devm_thermal_of_zone_register(
@@ -1896,7 +1898,7 @@ static void imgsensor_remove(struct i2c_client *client)
 
 	notify_fsync_mgr(ctx, 0);
 
-	if (!ctx->sensor_ws)
+	if (ctx->sensor_ws)
 		wakeup_source_unregister(ctx->sensor_ws);
 	ctx->sensor_ws = NULL;
 

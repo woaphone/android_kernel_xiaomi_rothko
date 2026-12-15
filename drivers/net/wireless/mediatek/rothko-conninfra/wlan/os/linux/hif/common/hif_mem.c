@@ -1027,7 +1027,40 @@ void kalSkbMarkForRecycle(struct sk_buff *pkt)
 	skb_mark_for_recycle(pkt);
 }
 
+static inline struct page *rothko_wifi_page_pool_alloc_page(void)
+{
+	struct page *(*fn)(void) = wifi_page_pool_alloc_page;
+
+	OPTIMIZER_HIDE_VAR(fn);
+	return fn ? fn() : NULL;
+}
+
 #if CFG_SUPPORT_DYNAMIC_PAGE_POOL
+static inline void rothko_wifi_page_pool_set_page_num(uint32_t num)
+{
+	void (*fn)(uint32_t) = wifi_page_pool_set_page_num;
+
+	OPTIMIZER_HIDE_VAR(fn);
+	if (fn)
+		fn(num);
+}
+
+static inline uint32_t rothko_wifi_page_pool_get_page_num(void)
+{
+	uint32_t (*fn)(void) = wifi_page_pool_get_page_num;
+
+	OPTIMIZER_HIDE_VAR(fn);
+	return fn ? fn() : 0;
+}
+
+static inline uint32_t rothko_wifi_page_pool_get_max_page_num(void)
+{
+	uint32_t (*fn)(void) = wifi_page_pool_get_max_page_num;
+
+	OPTIMIZER_HIDE_VAR(fn);
+	return fn ? fn() : 0;
+}
+
 void kalSetupPagePoolPageMaxMinNum(uint32_t u4Min, uint32_t u4Max)
 {
 	g_u4MinPageNum = u4Min;
@@ -1036,7 +1069,7 @@ void kalSetupPagePoolPageMaxMinNum(uint32_t u4Min, uint32_t u4Max)
 
 uint32_t kalGetPagePoolPageNum(void)
 {
-	return wifi_page_pool_get_page_num();
+	return rothko_wifi_page_pool_get_page_num();
 }
 
 u_int8_t kalSetPagePoolPageMaxNum(void)
@@ -1107,7 +1140,7 @@ u_int8_t kalDecPagePoolPageNum(void)
 u_int8_t kalSetPagePoolPageNum(uint32_t u4Num)
 {
 	uint32_t u4SetNum = g_u4HifRsvNum + u4Num;
-	uint32_t u4MaxNum = wifi_page_pool_get_max_page_num();
+	uint32_t u4MaxNum = rothko_wifi_page_pool_get_max_page_num();
 	uint32_t u4CurPageNum = g_u4CurPageNum;
 	u_int8_t fgRet = TRUE;
 
@@ -1119,8 +1152,8 @@ u_int8_t kalSetPagePoolPageNum(uint32_t u4Num)
 
 	mutex_lock(&g_rPageLock);
 
-	wifi_page_pool_set_page_num(u4SetNum);
-	g_u4CurPageNum = wifi_page_pool_get_page_num();
+	rothko_wifi_page_pool_set_page_num(u4SetNum);
+	g_u4CurPageNum = rothko_wifi_page_pool_get_page_num();
 
 	if (g_u4CurPageNum < u4SetNum) {
 		DBGLOG(HAL, ERROR, "page pool alloc fail[req:%u alloc:%u->%u]",
@@ -1148,11 +1181,11 @@ struct sk_buff *kalAllocRxSkb(uint8_t **ppucData)
 	struct page *page;
 	struct sk_buff *pkt;
 
-	page = wifi_page_pool_alloc_page();
+	page = rothko_wifi_page_pool_alloc_page();
 #if CFG_SUPPORT_RETURN_WORK
 	if (!page) {
 		kalIncPagePoolPageNum();
-		page = wifi_page_pool_alloc_page();
+		page = rothko_wifi_page_pool_alloc_page();
 	}
 #endif /* CFG_SUPPORT_RETURN_WOR */
 	if (!page)

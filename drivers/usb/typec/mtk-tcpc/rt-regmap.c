@@ -1599,6 +1599,7 @@ void rt_regmap_device_unregister(struct rt_regmap_device *rd)
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	debugfs_remove_recursive(rd->rt_den);
 #endif /* CONFIG_DEBUG_FS */
+	cancel_delayed_work_sync(&rd->rt_work);
 	device_unregister(&rd->dev);
 	kfree(rd);
 }

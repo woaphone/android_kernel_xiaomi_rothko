@@ -716,6 +716,9 @@ struct arm_smmu_device {
 	struct mutex			streams_mutex;
 
 	struct mutex			init_mutex;
+
+	/* One-shot CMD_SYNC timeout diagnostics (mt6989 adaptation). */
+	bool				cmdq_sync_dump_done;
 };
 
 struct arm_smmu_stream {

@@ -95,7 +95,7 @@ static int sap_custom_cmd_seq(int sensor_type, struct custom_cmd *cust_cmd)
 		return -ETIMEDOUT;
 
 	spin_lock_irqsave(&rx_notify_lock, flags);
-	if (rx_notify.sequence != notify.sequence &&
+	if (rx_notify.sequence != notify.sequence ||
 	    rx_notify.sensor_type != notify.sensor_type) {
 		spin_unlock_irqrestore(&rx_notify_lock, flags);
 		return -EREMOTEIO;

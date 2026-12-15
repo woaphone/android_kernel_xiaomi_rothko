@@ -99,15 +99,23 @@ static long adpf_device_ioctl(struct file *file, unsigned int cmd, unsigned long
 static long device_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct _CPU_CTRL_PACKAGE msg = { .cmd = UNKNOWN };
+	struct _POWERHAL_PACKAGE pwr_msg;
 
-	if (cmd != NOTIFY_BOOST)
+	switch (cmd) {
+	case NOTIFY_BOOST:
+		if (!boost_get_cmd_fp)
+			return -EAGAIN;
+		boost_get_cmd_fp(&msg.cmd, &msg.value);
+		if (msg.cmd == UNKNOWN)
+			return msg.value;
+		return copy_to_user((void __user *)arg, &msg, sizeof(msg)) ? -EFAULT : 0;
+	case DSU_CCI_SPORT_MODE:
+		if (copy_from_user(&pwr_msg, (void __user *)arg, sizeof(pwr_msg)))
+			return -EFAULT;
+		return 0;
+	default:
 		return -ENOTTY;
-	if (!boost_get_cmd_fp)
-		return -EAGAIN;
-	boost_get_cmd_fp(&msg.cmd, &msg.value);
-	if (msg.cmd == UNKNOWN)
-		return msg.value;
-	return copy_to_user((void __user *)arg, &msg, sizeof(msg)) ? -EFAULT : 0;
+	}
 }
 
 static int device_show(struct seq_file *m, void *v)

@@ -188,6 +188,8 @@ static int _send_msg(enum conap_scp_drv_type drv_type, uint16_t msg_id,
 	uint32_t sent_len = 0, sz = 0;
 	int wait_ret;
 	int ret;
+	unsigned int retry = 0;
+	const unsigned int max_retry = 10;
 	const unsigned int ipi_msg_data_sz = conap_scp_ipi_msg_sz();
 
 	if (!conap_scp_ipi_is_scp_ready()) {
@@ -220,9 +222,14 @@ static int _send_msg(enum conap_scp_drv_type drv_type, uint16_t msg_id,
 		ret = conap_scp_ipi_send_data(drv_type, msg_id, msg_sz,
 				(msg_buf != NULL ? &(msg_buf[sent_len]) : NULL), sz);
 		if (ret < 0) {
-			pr_warn("[%s] ipi_send fail, rety", __func__);
+			if (++retry >= max_retry) {
+				pr_warn("[%s] ipi_send fail after %u retries", __func__, retry);
+				return ret;
+			}
+			pr_warn("[%s] ipi_send fail, retry %u", __func__, retry);
 			continue;
 		}
+		retry = 0;
 		sent_len += ret;
 		if (sent_len >= msg_sz)
 			break;
@@ -444,7 +451,10 @@ static int opfunc_recv_msg(struct msg_op_data *op)
 					msecs_to_jiffies(2000));
 
 	if (wait_ret == 0) {
-		pr_warn("[%s] send msg timeout", __func__);
+		g_cur_msg_drv = 0;
+		g_cur_recv_sz = 0;
+		g_cur_msg_recv_buf = NULL;
+		pr_warn("[%s] recv msg timeout", __func__);
 		return CONN_TIMEOUT;
 	}
 
@@ -519,6 +529,10 @@ static void conap_scp_msg_notify(uint16_t drv_type, uint16_t msg_id,
 		} else if (msg_id == CONAP_SCP_CORE_DRV_QRY) {
 			struct msg_data_2 *drv_rdy = (struct msg_data_2 *)data;
 
+			if (this_sz < sizeof(struct msg_data_2)) {
+				pr_warn("[conap_msg_notify] short DRV_QRY [%u]", this_sz);
+				return;
+			}
 			ret = msg_thread_send_1(&g_core_ctx.tx_msg_thread
 						, CONAP_SCP_OPID_DRV_READY_ACK
 						, (size_t)drv_rdy->param0);
@@ -529,6 +543,10 @@ static void conap_scp_msg_notify(uint16_t drv_type, uint16_t msg_id,
 			struct msg_data_2 *rdy_ack = (struct msg_data_2 *)data;
 			struct conap_scp_drv_user *user = NULL;
 
+			if (this_sz < sizeof(struct msg_data_2)) {
+				pr_warn("[conap_msg_notify] short DRV_QRY_ACK [%u]", this_sz);
+				return;
+			}
 			if (rdy_ack->param0 >= CONAP_SCP_DRV_NUM) {
 				pr_warn("[conap_msg_notify] invalid drv [%d]", rdy_ack->param0);
 				return;
@@ -540,6 +558,10 @@ static void conap_scp_msg_notify(uint16_t drv_type, uint16_t msg_id,
 		} else if (msg_id == CONAP_SCP_CORE_REQ_TX) {
 			struct msg_data_2 *msg = (struct msg_data_2 *)data;
 
+			if (this_sz < sizeof(struct msg_data_2)) {
+				pr_warn("[conap_msg_notify] short REQ_TX [%u]", this_sz);
+				return;
+			}
 			ret = msg_thread_send_2(&g_core_ctx.tx_msg_thread
 						, CONAP_SCP_OPID_RECV_MSG
 						, (size_t)msg->param0, (size_t)msg->param1);
@@ -553,6 +575,10 @@ static void conap_scp_msg_notify(uint16_t drv_type, uint16_t msg_id,
 		} else if (msg_id == CONAP_SCP_CORE_TX_SHM) {
 			struct msg_data_4 *msg = (struct msg_data_4 *)data;
 
+			if (this_sz < sizeof(struct msg_data_4)) {
+				pr_warn("[conap_msg_notify] short TX_SHM [%u]", this_sz);
+				return;
+			}
 			ret = msg_thread_send_4(&g_core_ctx.tx_msg_thread
 						, CONAP_SCP_OPID_RECV_SHM_MSG
 						, (size_t)msg->param0, (size_t)msg->param1
@@ -571,8 +597,10 @@ static void conap_scp_msg_notify(uint16_t drv_type, uint16_t msg_id,
 		pr_warn("[%s] invalid size [%d]", __func__, total_sz);
 		return;
 	}
-	if (g_cur_recv_sz > total_sz) {
-		pr_warn("[%s] msg invalid size [%d][%d]", __func__, g_cur_recv_sz, total_sz);
+	if (this_sz > total_sz || g_cur_recv_sz > total_sz - this_sz) {
+		pr_warn("[%s] msg invalid size [%d][%d][%d]", __func__, g_cur_recv_sz, this_sz, total_sz);
+		g_cur_msg_recv_buf = NULL;
+		g_cur_recv_sz = 0;
 		return;
 	}
 	if (g_cur_msg_recv_buf == NULL) {

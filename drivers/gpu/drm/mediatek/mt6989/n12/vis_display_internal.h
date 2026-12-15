@@ -29,6 +29,7 @@
 #define VIS_ERR_SPI_XFER	0xdeadfffbL
 #define VIS_ERR_NOMEM		0xdeadfffaL
 #define VIS_ERR_FW		0xdeadfff9L
+#define VIS_ERR_DDIC		0xdeadfff8L
 #define VIS_ERR_TIMEOUT		0xdeadfff7L
 #define VIS_ERR_POWER_REJECT	0xdeadfff6L
 
@@ -67,7 +68,12 @@
 #define VIS_REG_API_RET		0x9f0a0128U
 #define VIS_REG_BURST_CMD	0x9f0a0140U
 #define VIS_REG_TE_SOURCE	0x9f0a017cU
+#define VIS_REG_FACTORY_STAT	0x9f0a0180U
+#define VIS_REG_FACTORY_CRC_RES	0x9f0a0184U
+#define VIS_REG_FACTORY_RX_DONE	0x9f0a0190U
+#define VIS_REG_FACTORY_RX_RES	0x9f0a0194U
 #define VIS_REG_PANEL_ESD	0x9f0a01c4U
+#define VIS_REG_FACTORY_DDIC	0x9f0a01c8U
 #define VIS_REG_PANEL_VER_CHK	0x9f0a02d8U
 #define VIS_REG_PANEL_DATA	0x9f0a0300U
 
@@ -77,6 +83,20 @@
 #define VIS_REG_PQ_PANEL_BODY	0x9f0a0898U
 #define VIS_REG_PQ_SDR2HDR	0x9f0a0910U
 
+#define VIS_REG_FACTORY_PARAM0	0x9f0a0c00U
+#define VIS_REG_FACTORY_PARAM1	0x9f0a0c04U
+#define VIS_REG_FACTORY_PARAM2	0x9f0a0c08U
+#define VIS_REG_FACTORY_PARAM3	0x9f0a0c10U
+#define VIS_REG_FACTORY_PARAM4	0x9f0a0c14U
+#define VIS_REG_FACTORY_PARAM5	0x9f0a0c18U
+#define VIS_REG_FACTORY_CLR0	0x9f0a0c20U
+#define VIS_REG_FACTORY_CLR1	0x9f0a0c24U
+#define VIS_REG_FACTORY_CLR2	0x9f0a0c28U
+#define VIS_REG_FACTORY_CLR3	0x9f0a0c30U
+#define VIS_REG_FACTORY_CLR4	0x9f0a0c34U
+#define VIS_REG_FACTORY_CLR5	0x9f0a0c38U
+
+#define VIS_REG_CHIP_ID		0xc00c002cU
 #define VIS_REG_CLK_TUNE	0xc00c033cU
 #define VIS_REG_NO_RESET_PIN	0xd00c0000U
 
@@ -372,6 +392,8 @@ struct vis_ctx {
 	struct gpio_desc *ready;
 	struct regulator *reg_ason_1p8;
 	struct regulator *reg_ason_1p2;
+	bool reg_ason_1p8_en;
+	bool reg_ason_1p2_en;
 	bool reset_high;
 	bool frc_clk_en;
 
@@ -434,7 +456,9 @@ struct vis_ctx {
 	bool support_keep_factory_env;
 	bool apply_preload_bootcode;
 
-	/* Heartbeat & Netlink */
+	/* Preload & Heartbeat & Netlink */
+	bool preload_running;
+	wait_queue_head_t hb_wait_wq;
 	struct workqueue_struct *hb_wq;
 	struct work_struct hb_work;
 	struct task_struct *hb_task;
@@ -515,6 +539,7 @@ void vis_ops_before_usecase(struct vis_ctx *ctx, u32 target);
 void vis_ops_after_usecase_success(struct vis_ctx *ctx, u32 target);
 void vis_ops_after_usecase_fail(struct vis_ctx *ctx, u32 target);
 long vis_set_usecase335(struct vis_ctx *ctx, const struct vis_usecase_cmd *in);
+long vis_factory_set_factory_mode(struct vis_ctx *ctx, u32 fac[16]);
 u32 vis_dsi_get_panel_fps_enum(struct vis_ctx *ctx);
 bool vis_dsi_is_panel_fps_match(struct vis_ctx *ctx, u32 fps_enum);
 long vis_dsi_switch_clock(struct vis_ctx *ctx, u32 opt);

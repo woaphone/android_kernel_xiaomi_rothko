@@ -625,7 +625,7 @@ static void *mtk_imgsys_vb2_vaddr(struct vb2_buffer *vb, void *buf_priv)
 	if (buf->db_attach) {
 		struct iosys_map map;
 
-		if (!dma_buf_vmap(buf->db_attach->dmabuf, &map))
+		if (!dma_buf_vmap_unlocked(buf->db_attach->dmabuf, &map))
 			buf->vaddr = map.vaddr;
 
 		return buf->vaddr;
@@ -694,7 +694,7 @@ static int mtk_imgsys_vb2_map_dmabuf(void *mem_priv)
 	}
 
 	/* get the associated scatterlist for this buffer */
-	sgt = dma_buf_map_attachment(buf->db_attach, buf->dma_dir);
+	sgt = dma_buf_map_attachment_unlocked(buf->db_attach, buf->dma_dir);
 	if (IS_ERR(sgt)) {
 		pr_err("Error getting dmabuf scatterlist\n");
 		return -EINVAL;
@@ -705,7 +705,7 @@ static int mtk_imgsys_vb2_map_dmabuf(void *mem_priv)
 	if (contig_size < buf->size) {
 		pr_err("contiguous chunk is too small %lu/%lu\n",
 		       contig_size, buf->size);
-		dma_buf_unmap_attachment(buf->db_attach, sgt, buf->dma_dir);
+		dma_buf_unmap_attachment_unlocked(buf->db_attach, sgt, buf->dma_dir);
 		return -EFAULT;
 	}
 
@@ -733,10 +733,10 @@ static void mtk_imgsys_vb2_unmap_dmabuf(void *mem_priv)
 	}
 
 	if (buf->vaddr) {
-		dma_buf_vunmap(buf->db_attach->dmabuf, &map);
+		dma_buf_vunmap_unlocked(buf->db_attach->dmabuf, &map);
 		buf->vaddr = NULL;
 	}
-	dma_buf_unmap_attachment(buf->db_attach, sgt, buf->dma_dir);
+	dma_buf_unmap_attachment_unlocked(buf->db_attach, sgt, buf->dma_dir);
 
 	buf->dma_addr = 0;
 	buf->dma_sgt = NULL;
@@ -815,6 +815,7 @@ static int mtk_imgsys_vb2_start_streaming(struct vb2_queue *vq,
 {
 	struct mtk_imgsys_pipe *pipe = vb2_get_drv_priv(vq);
 	struct mtk_imgsys_video_device *node = mtk_imgsys_vbq_to_node(vq);
+	bool started_pipeline = false;
 	int ret;
 
 
@@ -826,6 +827,7 @@ static int mtk_imgsys_vb2_start_streaming(struct vb2_queue *vq,
 				pipe->desc->name, node->desc->name, ret);
 			goto fail_return_bufs;
 		}
+		started_pipeline = true;
 	}
 
 	mutex_lock(&pipe->lock);
@@ -847,6 +849,7 @@ static int mtk_imgsys_vb2_start_streaming(struct vb2_queue *vq,
 				"%s:%s: sub dev s_stream(1) failed(%d)\n",
 				pipe->desc->name, node->desc->name, ret);
 
+			pipe->nodes_streaming--;
 			goto fail_stop_pipeline;
 		}
 	}
@@ -863,7 +866,8 @@ static int mtk_imgsys_vb2_start_streaming(struct vb2_queue *vq,
 
 fail_stop_pipeline:
 	mutex_unlock(&pipe->lock);
-	media_pipeline_stop(&node->vdev.entity.pads[0]);
+	if (started_pipeline)
+		media_pipeline_stop(&node->vdev.entity.pads[0]);
 
 fail_return_bufs:
 	mtk_imgsys_return_all_buffers(pipe, node, VB2_BUF_STATE_QUEUED);
@@ -1215,9 +1219,23 @@ static int mtk_imgsys_vidioc_qbuf(struct file *file, void *priv,
 				return -EINVAL;
 			}
 
+			if (!dyn_buf_info.buf.num_planes ||
+			    dyn_buf_info.buf.num_planes > VB2_MAX_PLANES ||
+			    dyn_buf_info.buf.num_planes >
+			    ARRAY_SIZE(dyn_buf_info.fmt.fmt.pix_mp.plane_fmt) ||
+			    dyn_buf_info.buf.num_planes >
+			    ARRAY_SIZE(dev_buf->fmt.fmt.pix_mp.plane_fmt))
+				return -EINVAL;
+#ifdef USE_V4L2_FMT
+			if (dyn_buf_info.fmt.fmt.pix_mp.num_planes > VB2_MAX_PLANES)
+				return -EINVAL;
+#endif
+
 #ifdef USE_V4L2_FMT
 			dev_buf->fmt.fmt.pix_mp = dyn_buf_info.fmt.fmt.pix_mp;
 #else
+			dev_buf->fmt.fmt.pix_mp.num_planes =
+					dyn_buf_info.buf.num_planes;
 			dev_buf->fmt.fmt.pix_mp.width =
 					dyn_buf_info.fmt.fmt.pix_mp.width;
 			dev_buf->fmt.fmt.pix_mp.height =
@@ -1463,9 +1481,13 @@ static int mtkdip_fill_req(struct mtk_imgsys_dev *imgsys_dev,
 					- imgsys_dev->working_buf_mem_scp_daddr;
 		}
 
-		copy_from_user((void *)subframe->frameparam.vaddr,
-				       (void *)packed_frame,
-				       sizeof(struct img_ipi_frameparam));
+		if (copy_from_user((void *)subframe->frameparam.vaddr,
+				   (void __user *)packed_frame,
+				   sizeof(struct img_ipi_frameparam))) {
+			dev_err(imgsys_dev->dev, "%s: copy_from_user frameparam failed\n", __func__);
+			memset(subframe->frameparam.vaddr, 0, sizeof(struct img_ipi_frameparam));
+			return -EFAULT;
+		}
 
 		spin_lock(&imgsys_dev->imgsys_usedbufferlist.lock);
 		list_del(&subframe->list_entry);
@@ -1496,10 +1518,14 @@ static int mtkdip_fill_req(struct mtk_imgsys_dev *imgsys_dev,
 			frame->index, frame->frame_no,
 			frame->num_inputs, frame->num_outputs);
 
-		if (frame->tuning_data.present)
-			copy_from_user(subframe->tuning_buf.vaddr,
-			       (void *)frame->tuning_data.present,
-			       DIP_TUNING_SZ);
+		if (frame->tuning_data.present &&
+		    copy_from_user(subframe->tuning_buf.vaddr,
+				   (void __user *)frame->tuning_data.present,
+				   DIP_TUNING_SZ)) {
+			dev_err(imgsys_dev->dev, "%s: copy_from_user tuning_buf failed\n", __func__);
+			memset(subframe->tuning_buf.vaddr, 0, DIP_TUNING_SZ);
+			return -EFAULT;
+		}
 
 		memset(subframe->buffer.vaddr, 0, DIP_SUB_FRM_SZ);
 
@@ -1777,6 +1803,12 @@ static int mtkdip_ioc_add_kva(struct v4l2_subdev *subdev, void *arg)
 
 	kva_list = get_fd_kva_list();
 	for (i = 0; i < fd_info->fd_num; i++) {
+		if (fd_info->fds[i] <= 0) {
+			dev_info(imgsys_pipe->imgsys_dev->dev, "%s: invalid fd(%d) bypassed\n",
+								__func__, fd_info->fds[i]);
+			continue;
+		}
+
 		buf_va_info = (struct buf_va_info_t *)
 			vzalloc(sizeof(vlist_type(struct buf_va_info_t)));
 		if (buf_va_info == NULL) {
@@ -1785,12 +1817,6 @@ static int mtkdip_ioc_add_kva(struct v4l2_subdev *subdev, void *arg)
 			return -EINVAL;
 		}
 		INIT_LIST_HEAD(vlist_link(buf_va_info, struct buf_va_info_t));
-
-		if (!fd_info->fds[i]) {
-			dev_info(imgsys_pipe->imgsys_dev->dev, "%s: zero fd bypassed\n",
-								__func__);
-			continue;
-		}
 
 		buf_va_info->buf_fd = fd_info->fds[i];
 		dmabuf = dma_buf_get(fd_info->fds[i]);
@@ -1805,10 +1831,12 @@ static int mtkdip_ioc_add_kva(struct v4l2_subdev *subdev, void *arg)
 		fd_info->fds_size[i] = dmabuf->size;
 
 		dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
-		ret = dma_buf_vmap(dmabuf, &map);
+		ret = dma_buf_vmap_unlocked(dmabuf, &map);
 		if (ret) {
 			pr_info("%s, map kernel va failed(%d)\n", __func__, ret);
+			dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 			dma_buf_put(dmabuf);
+			vfree(buf_va_info);
 			return -ENOMEM;
 		}
 		buf_va_info->kva = (u64)map.vaddr;
@@ -1817,7 +1845,7 @@ static int mtkdip_ioc_add_kva(struct v4l2_subdev *subdev, void *arg)
 
 		attach = dma_buf_attach(dmabuf, imgsys_pipe->imgsys_dev->smmu_dev);
 		if (IS_ERR(attach)) {
-			dma_buf_vunmap(dmabuf, &buf_va_info->map);
+			dma_buf_vunmap_unlocked(dmabuf, &buf_va_info->map);
 			dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 			dma_buf_put(dmabuf);
 			vfree(buf_va_info);
@@ -1825,9 +1853,9 @@ static int mtkdip_ioc_add_kva(struct v4l2_subdev *subdev, void *arg)
 			continue;
 		}
 
-		sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+		sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 		if (IS_ERR(sgt)) {
-			dma_buf_vunmap(dmabuf, &buf_va_info->map);
+			dma_buf_vunmap_unlocked(dmabuf, &buf_va_info->map);
 			dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 			dma_buf_detach(dmabuf, attach);
 			dma_buf_put(dmabuf);
@@ -1896,14 +1924,16 @@ static int mtkdip_ioc_del_kva(struct v4l2_subdev *subdev, void *arg)
 		mutex_unlock(&(kva_list->mymutex));
 
 		dmabuf = buf_va_info->dma_buf_putkva;
-		if (!IS_ERR_OR_NULL(&buf_va_info->map.vaddr)) {
-			dma_buf_vunmap(dmabuf, &buf_va_info->map);
+		if (!iosys_map_is_null(&buf_va_info->map)) {
+			dma_buf_vunmap_unlocked(dmabuf, &buf_va_info->map);
+			iosys_map_clear(&buf_va_info->map);
 			dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
-
-			dma_buf_unmap_attachment(buf_va_info->attach, buf_va_info->sgt,
-				DMA_BIDIRECTIONAL);
 		}
-		dma_buf_detach(dmabuf, buf_va_info->attach);
+		if (buf_va_info->attach && buf_va_info->sgt)
+			dma_buf_unmap_attachment_unlocked(buf_va_info->attach, buf_va_info->sgt,
+				DMA_BIDIRECTIONAL);
+		if (buf_va_info->attach)
+			dma_buf_detach(dmabuf, buf_va_info->attach);
 		fd_info->fds_size[i] = dmabuf->size;
 		dma_buf_put(dmabuf);
 		vfree(buf_va_info);
@@ -1963,15 +1993,17 @@ static int mtkdip_ioc_add_iova(struct v4l2_subdev *subdev, void *arg)
 
 	for (i = 0; i < fd_tbl->fd_num; i++) {
 
-		if (!kfd[i]) {
+		if ((int)kfd[i] <= 0) {
 			fd_info.fds[i] = 0;
 			fd_info.fds_size[i] = 0;
 			continue;
 		}
 
 		dmabuf = dma_buf_get(kfd[i]);
-		if (IS_ERR(dmabuf))
+		if (IS_ERR(dmabuf)) {
+			vfree(kfd);
 			return -ENOMEM;
+		}
 #ifdef IMG_MEM_G_ID_DEBUG
 		spin_lock(&dmabuf->name_lock);
 		if (!strncmp("IMG_MEM_G_ID", dmabuf->name, 12))
@@ -1983,23 +2015,30 @@ static int mtkdip_ioc_add_iova(struct v4l2_subdev *subdev, void *arg)
 		if (IS_ERR(attach)) {
 			dma_buf_put(dmabuf);
 			pr_info("dma_buf_attach fail fd:%d\n", kfd[i]);
+			vfree(kfd);
 			return -ENOMEM;
 		}
 
-		sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+		sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 		if (IS_ERR(sgt)) {
 			dma_buf_detach(dmabuf, attach);
 			dma_buf_put(dmabuf);
 			pr_info("%s:dma_buf_map_attachment sgt err: fd %d\n",
 						__func__, kfd[i]);
+			vfree(kfd);
 			return -ENOMEM;
 		}
 
 		dma_addr = sg_dma_address(sgt->sgl);
 
 		fd_iova = vzalloc(sizeof(*fd_iova));
-		if (fd_iova == NULL)
+		if (fd_iova == NULL) {
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+			dma_buf_detach(dmabuf, attach);
+			dma_buf_put(dmabuf);
+			vfree(kfd);
 			return -ENOMEM;
+		}
 		fd_iova->ionfd = kfd[i];
 		fd_iova->dma_addr = dma_addr;
 		fd_iova->dma_buf = dmabuf;
@@ -2064,7 +2103,7 @@ static int mtkdip_ioc_del_iova(struct v4l2_subdev *subdev, void *arg)
 	for (i = 0; i < fd_tbl->fd_num; i++) {
 		unsigned int fd = kfd[i];
 
-		if (!fd) {
+		if ((int)fd <= 0) {
 			fd_info.fds[i] = 0;
 			fd_info.fds_size[i] = 0;
 			continue;
@@ -2135,8 +2174,10 @@ static int mtkdip_ioc_add_fence(struct v4l2_subdev *subdev, void *arg)
 
 	ret = mtk_hcp_set_KernelFence(kfd, fd_tbl->fd_num, get);
 
-	if (ret < 0)
+	if (ret < 0) {
+		vfree(kfd);
 		return ret;
+	}
 
 	for (i = 0; i < fd_tbl->fd_num; i++)
 		pr_info("add imgsys_kernel kernel_fence(%d)\n", kfd[i]);
@@ -2148,7 +2189,7 @@ static int mtkdip_ioc_add_fence(struct v4l2_subdev *subdev, void *arg)
 			"[%s]%s:copy_to_user fail !!!\n",
 			__func__,
 			pipe->desc->name);
-
+		vfree(kfd);
 		return -EINVAL;
 	}
 	vfree(kfd);
@@ -2186,8 +2227,10 @@ static int mtkdip_ioc_del_fence(struct v4l2_subdev *subdev, void *arg)
 		pr_info("del imgsys_kernel kernel_fence(%d)\n", kfd[i]);
 
 	ret = mtk_hcp_set_KernelFence(kfd, fd_tbl->fd_num, release);
-	if (ret < 0)
+	if (ret < 0) {
+		vfree(kfd);
 		return ret;
+	}
 
 	vfree(kfd);
 	return 0;
@@ -2720,6 +2763,15 @@ int mtk_imgsys_dev_media_register(struct device *dev,
 	return 0;
 }
 
+static int mtk_imgsys_video_link_validate(struct media_link *link)
+{
+	return 0;
+}
+
+static const struct media_entity_operations mtk_imgsys_video_entity_ops = {
+	.link_validate = mtk_imgsys_video_link_validate,
+};
+
 static int mtk_imgsys_video_device_v4l2_register(struct mtk_imgsys_pipe *pipe,
 					   struct mtk_imgsys_video_device *node)
 {
@@ -2785,7 +2837,7 @@ static int mtk_imgsys_video_device_v4l2_register(struct mtk_imgsys_pipe *pipe,
 		 node->desc->name);
 	vdev->entity.name = vdev->name;
 	vdev->entity.function = MEDIA_ENT_F_IO_V4L;
-	vdev->entity.ops = NULL;
+	vdev->entity.ops = &mtk_imgsys_video_entity_ops;
 	vdev->release = video_device_release_empty;
 	vdev->fops = &mtk_imgsys_v4l2_fops;
 	vdev->lock = &node->dev_q.lock;
@@ -3252,42 +3304,11 @@ static int __maybe_unused mtk_imgsys_pm_suspend(struct device *dev)
 
 		return NOTIFY_BAD;
 	}
-#ifdef NEED_PM
-
-	if (pm_runtime_suspended(dev)) {
-		dev_info(dev, "%s: pm_runtime_suspended is true, no action\n",
-			__func__);
-		return NOTIFY_DONE;
-	}
-
-	ret = pm_runtime_put_sync(dev);
-	if (ret) {
-		dev_info(dev, "%s: pm_runtime_put_sync failed:(%d)\n",
-			__func__, ret);
-		return NOTIFY_BAD;
-	}
-#endif
 	return NOTIFY_DONE;
 }
 
 static int __maybe_unused mtk_imgsys_pm_resume(struct device *dev)
 {
-#ifdef NEED_PM
-	int ret;
-
-	if (pm_runtime_suspended(dev)) {
-		dev_info(dev, "%s: pm_runtime_suspended is true, no action\n",
-			__func__);
-		return NOTIFY_DONE;
-	}
-
-	ret = pm_runtime_get_sync(dev);
-	if (ret) {
-		dev_info(dev, "%s: pm_runtime_get_sync failed:(%d)\n",
-			__func__, ret);
-		return NOTIFY_BAD;
-	}
-#endif
 	return NOTIFY_DONE;
 }
 

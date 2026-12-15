@@ -717,6 +717,12 @@ static void xhci_mtk_remove(struct platform_device *pdev)
 	dev_pm_clear_wake_irq(dev);
 	device_init_wakeup(dev, false);
 
+	/* Halt xHC and return pending commands/URBs so dynamic unbind never stalls. */
+	spin_lock_irq(&xhci->lock);
+	xhci_halt(xhci);
+	xhci_hc_died(xhci);
+	spin_unlock_irq(&xhci->lock);
+
 	if (shared_hcd) {
 		usb_remove_hcd(shared_hcd);
 		xhci->shared_hcd = NULL;
@@ -847,6 +853,7 @@ static const struct of_device_id mtk_xhci_of_match[] = {
 	{ .compatible = "mediatek,mt8173-xhci"},
 	{ .compatible = "mediatek,mt8195-xhci"},
 	{ .compatible = "mediatek,mtk-xhci"},
+	{ .compatible = "mediatek,mtk-xhci-p1"},
 	{ },
 };
 MODULE_DEVICE_TABLE(of, mtk_xhci_of_match);

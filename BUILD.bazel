@@ -3796,10 +3796,9 @@ write_file(
     name = "rothko_build_config",
     out = "build.config.rothko.generated",
     content = [
+        # Legacy fragments use CONFIG_ROTHKO_KERNEL_RELEASE for Android 15.
+        # The Android 17 fragment uses the branch and KMI generation from ACK.
         '. "${ROOT_DIR}/${KERNEL_DIR}/build.config.constants"',
-        # Android 15 libvintf cannot map the Android 17 GKI release to an FCM level.
-        "BRANCH=\"rothko-6.18\"",
-        "KMI_GENERATION=\"\"",
         "",
     ],
 )

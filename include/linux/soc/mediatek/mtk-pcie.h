@@ -2,7 +2,11 @@
 #ifndef __LINUX_SOC_MEDIATEK_MTK_PCIE_H
 #define __LINUX_SOC_MEDIATEK_MTK_PCIE_H
 
+#include <linux/bits.h>
 #include <linux/types.h>
+
+/* Standard Root Port AER completion timeout, distinct from the AXI latch. */
+#define MTK_PCIE_LINK_AER_CPL_TIMEOUT	BIT(11)
 
 struct irq_data;
 

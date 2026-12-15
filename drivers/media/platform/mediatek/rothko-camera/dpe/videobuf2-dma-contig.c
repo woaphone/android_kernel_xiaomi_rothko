@@ -42,18 +42,17 @@ struct vb2_dc_buf {
 
 static unsigned long vb2_dc_get_contiguous_size(struct sg_table *sgt)
 {
-	// struct scatterlist *s;
-	// dma_addr_t expected = sg_dma_address(sgt->sgl);
-	// unsigned int i;
+	struct scatterlist *s;
+	dma_addr_t expected = sg_dma_address(sgt->sgl);
+	unsigned int i;
 	unsigned long size = 0;
 
-		// for_each_sg(sgt->sgl, s, sgt->nents, i) {
-	 // if (sg_dma_address(s) != expected) {
-	//		break;
-	//	}
-	//	expected = sg_dma_address(s) + sg_dma_len(s);
-	//	size += sg_dma_len(s);
-	 // }
+	for_each_sgtable_dma_sg(sgt, s, i) {
+		if (sg_dma_address(s) != expected)
+			break;
+		expected += sg_dma_len(s);
+		size += sg_dma_len(s);
+	}
 	return size;
 }
 
@@ -620,14 +619,10 @@ int vb2_dc_map_dmabuf(void *mem_priv)
 	/* checking if dmabuf is big enough to store contiguous chunk */
 	contig_size = vb2_dc_get_contiguous_size(sgt);
 	if (contig_size < buf->size) {
-#if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
 		pr_info("contiguous chunk is too small %lu/%lu b\n",
 			contig_size, buf->size);
-#endif
 		dma_buf_unmap_attachment_unlocked(buf->db_attach, sgt, buf->dma_dir);
-#if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
 		return -EFAULT;
-#endif
 	}
 
 	buf->dma_addr = sg_dma_address(sgt->sgl);

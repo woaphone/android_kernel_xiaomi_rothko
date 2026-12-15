@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/io.h>
 #include <linux/pgtable.h>
 #include <asm/module.h>
 #include "debug_kinfo.h"
@@ -105,15 +106,11 @@ static int debug_kinfo_probe(struct platform_device *pdev)
 	}
 
 	rmem = of_reserved_mem_lookup(mem_region);
+	of_node_put(mem_region);
 	if (!rmem) {
 		dev_warn(&pdev->dev, "no such reserved mem of node name %s\n",
 				pdev->dev.of_node->name);
 		return -ENODEV;
-	}
-
-	/* Need to wait for reserved memory to be mapped */
-	if (!rmem->priv) {
-		return -EPROBE_DEFER;
 	}
 
 	if (!rmem->base || !rmem->size) {
@@ -126,11 +123,17 @@ static int debug_kinfo_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	all_info_addr = rmem->priv;
-	all_info_size = rmem->size;
+	all_info = rmem->priv;
+	if (!all_info) {
+		/* Map the reserved region if it has no pre-existing mapping. */
+		all_info = devm_memremap(&pdev->dev, rmem->base, rmem->size,
+					 MEMREMAP_WB);
+		if (IS_ERR(all_info))
+			return dev_err_probe(&pdev->dev, PTR_ERR(all_info),
+					     "failed to map reserved memory\n");
+	}
 
-	memset(all_info_addr, 0, sizeof(struct kernel_all_info));
-	all_info = (struct kernel_all_info *)all_info_addr;
+	memset(all_info, 0, sizeof(*all_info));
 	info = &(all_info->info);
 	info->enabled_all = IS_ENABLED(CONFIG_KALLSYMS_ALL);
 	info->enabled_absolute_percpu = IS_ENABLED(CONFIG_KALLSYMS_ABSOLUTE_PERCPU);
@@ -162,7 +165,19 @@ static int debug_kinfo_probe(struct platform_device *pdev)
 
 	update_kernel_all_info(all_info);
 
+	kernel_param_lock(THIS_MODULE);
+	all_info_addr = all_info;
+	all_info_size = rmem->size;
+	kernel_param_unlock(THIS_MODULE);
 	return 0;
+}
+
+static void debug_kinfo_remove(struct platform_device *pdev)
+{
+	kernel_param_lock(THIS_MODULE);
+	all_info_addr = NULL;
+	all_info_size = 0;
+	kernel_param_unlock(THIS_MODULE);
 }
 
 static const struct of_device_id debug_kinfo_of_match[] = {
@@ -173,6 +188,7 @@ MODULE_DEVICE_TABLE(of, debug_kinfo_of_match);
 
 static struct platform_driver debug_kinfo_driver = {
 	.probe = debug_kinfo_probe,
+	.remove = debug_kinfo_remove,
 	.driver = {
 		.name = "debug-kinfo",
 		.of_match_table = of_match_ptr(debug_kinfo_of_match),

@@ -18,6 +18,7 @@ struct mtk_drm_esd_ctx {
 	struct drm_crtc *crtc;
 	struct timer_list esd_timer;
 	wait_queue_head_t check_task_wq;
+	wait_queue_head_t enable_wq;
 	wait_queue_head_t ext_te_wq;
 	atomic_t ext_te_event;
 	atomic_t check_wakeup;

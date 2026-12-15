@@ -133,11 +133,11 @@ mtk_ccu_deallocate_mem(struct device *dev, struct mtk_ccu_mem_handle *memHandle,
 
 dealloc_with_smmu:
 	if ((memHandle->dmabuf) && (memHandle->meminfo.va)) {
-		dma_buf_vunmap(memHandle->dmabuf, &memHandle->map);
+		dma_buf_vunmap_unlocked(memHandle->dmabuf, &memHandle->map);
 		memHandle->meminfo.va = NULL;
 	}
 	if ((memHandle->attach) && (memHandle->sgt)) {
-		dma_buf_unmap_attachment(memHandle->attach, memHandle->sgt,
+		dma_buf_unmap_attachment_unlocked(memHandle->attach, memHandle->sgt,
 			DMA_FROM_DEVICE);
 		memHandle->sgt = NULL;
 	}
@@ -217,7 +217,7 @@ alloc_with_smmu:
 		goto err_out;
 	}
 
-	memHandle->sgt = dma_buf_map_attachment(memHandle->attach, DMA_FROM_DEVICE);
+	memHandle->sgt = dma_buf_map_attachment_unlocked(memHandle->attach, DMA_FROM_DEVICE);
 	if (IS_ERR(memHandle->sgt)) {
 		dev_err(dev, "fail to map attachment");
 		memHandle->sgt = NULL;
@@ -226,7 +226,7 @@ alloc_with_smmu:
 
 	memHandle->meminfo.mva = sg_dma_address(memHandle->sgt->sgl);
 
-	ret = dma_buf_vmap(memHandle->dmabuf, &memHandle->map);
+	ret = dma_buf_vmap_unlocked(memHandle->dmabuf, &memHandle->map);
 	memHandle->meminfo.va = memHandle->map.vaddr;
 	if ((ret) || (memHandle->meminfo.va == NULL)) {
 		dev_err(dev, "fail to map va");
@@ -847,12 +847,10 @@ static int mtk_ccu_load(struct rproc *rproc, const struct firmware *fw)
 			strncpy(error_desc, "load CCU binary fail", ERROR_DESC_LEN);
 			error_desc[ERROR_DESC_LEN - 1] = 0;
 		}
-		dev_err(ccu->dev, "%s\n", error_desc);
+		dev_err_once(ccu->dev, "%s\n", error_desc);
 #if IS_ENABLED(CONFIG_MTK_AEE_FEATURE)
 		aee_kernel_warning_api(__FILE__, __LINE__, DB_OPT_DEFAULT, "CCU",
 			       error_desc);
-#else
-		WARN_ON(1);
 #endif
 		goto ccu_load_err;
 	} else

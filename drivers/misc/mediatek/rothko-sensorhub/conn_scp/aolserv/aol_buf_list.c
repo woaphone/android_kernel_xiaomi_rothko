@@ -54,22 +54,41 @@ void aol_buffer_active_push(struct aol_buf_pool *pool, struct aol_buf *buf)
 	mutex_unlock(&pool->active_buf_list.lock);
 }
 
-struct aol_buf *aol_buffer_active_pop(struct aol_buf_pool *pool)
+struct aol_buf *aol_buffer_active_pop_checked(struct aol_buf_pool *pool,
+					      size_t max_len, int *err)
 {
 	struct aol_buf *buf = NULL;
 
-	if (mutex_lock_killable(&pool->active_buf_list.lock))
+	if (err)
+		*err = 0;
+	if (mutex_lock_killable(&pool->active_buf_list.lock)) {
+		if (err)
+			*err = -EINTR;
 		return NULL;
+	}
 	if (list_empty(&pool->active_buf_list.list)) {
 		mutex_unlock(&pool->active_buf_list.lock);
 		return NULL;
 	}
 
 	buf = list_first_entry(&pool->active_buf_list.list, struct aol_buf, list);
+	if (buf->size > MAX_BUF_LEN)
+		buf->size = MAX_BUF_LEN;
+	if (max_len < buf->size) {
+		mutex_unlock(&pool->active_buf_list.lock);
+		if (err)
+			*err = -EINVAL;
+		return NULL;
+	}
 	list_del(&buf->list);
 	mutex_unlock(&pool->active_buf_list.lock);
 
 	return buf;
+}
+
+struct aol_buf *aol_buffer_active_pop(struct aol_buf_pool *pool)
+{
+	return aol_buffer_active_pop_checked(pool, MAX_BUF_LEN, NULL);
 }
 
 bool aol_buffer_active_is_empty(struct aol_buf_pool *pool)

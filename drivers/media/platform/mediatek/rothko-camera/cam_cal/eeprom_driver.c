@@ -260,6 +260,7 @@ static bool cam_cal_read_2a(struct cam_cal_eeprom *eeprom,
 		data->S2aAf[1] = get_unaligned_be16(af_buf + 2);
 		data->S2aAF_t.AF_infinite_pattern_distance = get_unaligned_be16(af_buf + 4) * 10;
 		data->S2aAF_t.AF_Macro_pattern_distance = get_unaligned_be16(af_buf) * 10;
+		data->S2aAfBitflagEn = 0x0C;
 		data->S2aBitEn |= CAM_CAL_AF_BITEN;
 	}
 

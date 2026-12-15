@@ -52,23 +52,47 @@
 #include "../codecs/audio/codecs/sia91xx_v3.1.0/sipa_aux_dev_if.h"
 #endif
 
+#include <linux/mutex.h>
+
 static struct snd_soc_card mt6989_mt6681_soc_card;
 
 struct mt6989_compress_info compr_info;
+static DEFINE_MUTEX(compr_info_lock);
 
 static const char *const mt6989_spk_type_str[] = {MTK_SPK_NOT_SMARTPA_STR,
 						  MTK_SPK_RICHTEK_RT5509_STR,
 						  MTK_SPK_MEDIATEK_MT6660_STR,
-						  MTK_SPK_RICHTEK_RT5512_STR,
 						  MTK_SPK_GOODIX_TFA98XX_STR,
-						  MTK_SPK_AWINIC_AW882XX_STR};
+						  MTK_SPK_RICHTEK_RT5512_STR,
+						  MTK_SPK_AWINIC_AW882XX_STR,
+						  "MTK_SPK_AWINIC_AW883XX"};
 static const char *const
 	mt6989_spk_i2s_type_str[] = {MTK_SPK_I2S_0_STR,
 				     MTK_SPK_I2S_1_STR,
 				     MTK_SPK_I2S_2_STR,
 				     MTK_SPK_I2S_3_STR,
 				     MTK_SPK_I2S_5_STR,
-				     MTK_SPK_TINYCONN_I2S_0_STR};
+				     MTK_SPK_I2S_6_STR,
+				     MTK_SPK_I2S_7_STR,
+				     MTK_SPK_I2S_8_STR,
+				     MTK_SPK_I2S_9_STR,
+				     MTK_SPK_TINYCONN_I2S_0_STR,
+				     "MTK_SPK_TINYCONN_I2S_1",
+				     "MTK_SPK_TINYCONN_I2S_2",
+				     "MTK_SPK_TINYCONN_I2S_3",
+				     "MTK_SPK_TINYCONN_I2S_5",
+				     "MTK_SPK_TINYCONN_I2S_6",
+				     "MTK_SPK_TINYCONN_I2S_7",
+				     "MTK_SPK_TINYCONN_I2S_8",
+				     "MTK_SPK_TINYCONN_I2S_9",
+				     MTK_SPK_ETDM_OUT_STR,
+				     MTK_SPK_ETDM_IN_STR,
+				     "MTK_SPK_I2S_IN0",
+				     "MTK_SPK_I2S_OUT0",
+				     "MTK_SPK_I2S_IN1",
+				     "MTK_SPK_I2S_OUT1",
+				     "MTK_SPK_I2S_IN4",
+				     "MTK_SPK_I2S_OUT4"};
 
 static const struct soc_enum mt6989_spk_type_enum[] = {
 	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6989_spk_type_str),
@@ -211,13 +235,19 @@ static int mt6989_compress_info_set(struct snd_kcontrol *kcontrol,
 				    const unsigned int __user *data,
 				    unsigned int size)
 {
-	if (copy_from_user(&compr_info,
-			   data,
-			   sizeof(struct mt6989_compress_info))) {
-		pr_info("%s() copy fail, data=%p, size=%d\n",
+	struct mt6989_compress_info tmp;
+
+	if (size < sizeof(struct mt6989_compress_info))
+		return -EINVAL;
+	if (copy_from_user(&tmp, data, sizeof(tmp))) {
+		pr_info("%s() copy fail, data=%p, size=%u\n",
 			__func__, data, size);
 		return -EFAULT;
 	}
+	tmp.id[sizeof(tmp.id) - 1] = '\0';
+	mutex_lock(&compr_info_lock);
+	compr_info = tmp;
+	mutex_unlock(&compr_info_lock);
 	return 0;
 }
 
@@ -235,6 +265,11 @@ static int mt6989_compress_info_get(struct snd_kcontrol *kcontrol,
 	bool found_name = false;
 	bool found_dir = false;
 
+	if (size < sizeof(struct mt6989_compress_info))
+		return -EINVAL;
+
+	mutex_lock(&compr_info_lock);
+	compr_info.id[sizeof(compr_info.id) - 1] = '\0';
 	snd_card = card->snd_card;
 
 	pr_info("i = %d, compr_info->id: %s\n", compr_info.device, compr_info.id);
@@ -275,6 +310,7 @@ static int mt6989_compress_info_get(struct snd_kcontrol *kcontrol,
 			__func__, found_type, found_name, found_dir);
 		ret = -EFAULT;
 	}
+	mutex_unlock(&compr_info_lock);
 	return ret;
 }
 

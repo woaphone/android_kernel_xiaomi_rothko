@@ -360,7 +360,7 @@ int conndump_netlink_send_to_native(int conn_type, char* tag, char* buf, unsigne
 	}
 
 	if (ctx->num_bind_process == 0) {
-		pr_err("No bind service\n");
+		pr_err_ratelimited("No bind service\n");
 		return -3;
 	}
 

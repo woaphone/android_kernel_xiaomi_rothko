@@ -425,6 +425,8 @@ static int region_base_free(struct secure_heap_region *sec_heap,
 				 dev_name(dev_info.dev));
 			dma_unmap_sgtable(dev_info.dev, table,
 					  dev_info.direction, attrs);
+			put_device(dev_info.dev);
+			cache_data->dev_info[j].dev = NULL;
 			cache_data->mapped[j] = false;
 			sg_free_table(table);
 			kfree(table);
@@ -674,6 +676,8 @@ static void tmem_page_free(struct dma_buf *dmabuf)
 				dev_name(dev_info.dev));
 			dma_unmap_sgtable(dev_info.dev, table,
 					  dev_info.direction, attrs);
+			put_device(dev_info.dev);
+			cache_data->dev_info[j].dev = NULL;
 			cache_data->mapped[j] = false;
 			sg_free_table(table);
 			kfree(table);
@@ -826,12 +830,16 @@ static int fill_sec_buffer_info(struct mtk_sec_heap_buffer *buf,
 	}
 
 	ret = copy_sec_sg_table(table, new_table);
-	if (ret)
+	if (ret) {
+		sg_free_table(new_table);
+		kfree(new_table);
 		return ret;
+	}
 
 	if (!cache_data) {
 		cache_data = kzalloc(sizeof(*cache_data), GFP_KERNEL);
 		if (!cache_data) {
+			sg_free_table(new_table);
 			kfree(new_table);
 			return -ENOMEM;
 		}
@@ -841,7 +849,7 @@ static int fill_sec_buffer_info(struct mtk_sec_heap_buffer *buf,
 
 	cache_data->mapped_table[dom_id] = new_table;
 	cache_data->mapped[dom_id] = true;
-	cache_data->dev_info[dom_id].dev = a->dev;
+	cache_data->dev_info[dom_id].dev = get_device(a->dev);
 	cache_data->dev_info[dom_id].direction = dir;
 	cache_data->dev_info[dom_id].map_attrs = a->dma_map_attrs;
 

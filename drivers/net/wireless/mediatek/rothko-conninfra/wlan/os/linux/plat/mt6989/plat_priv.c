@@ -657,7 +657,7 @@ void kalSetEmiMetOffset(uint32_t newEmiMetOffset)
 	u4EmiMetOffset = newEmiMetOffset;
 }
 
-#ifdef CONFIG_WLAN_MTK_EMI
+#if defined(CONFIG_WLAN_MTK_EMI) || (KERNEL_VERSION(6, 0, 0) < LINUX_VERSION_CODE)
 void kalSetEmiMpuProtection(phys_addr_t emiPhyBase, bool enable)
 {
 }
@@ -665,7 +665,7 @@ void kalSetEmiMpuProtection(phys_addr_t emiPhyBase, bool enable)
 void kalSetDrvEmiMpuProtection(phys_addr_t emiPhyBase, uint32_t offset,
 			       uint32_t size)
 {
-#if KERNEL_VERSION(6, 0, 0) >= LINUX_VERSION_CODE
+#if defined(CONFIG_WLAN_MTK_EMI) && (KERNEL_VERSION(6, 0, 0) >= LINUX_VERSION_CODE)
 	struct emimpu_region_t region;
 	unsigned long long start = emiPhyBase + offset;
 	unsigned long long end = emiPhyBase + offset + size - 1;

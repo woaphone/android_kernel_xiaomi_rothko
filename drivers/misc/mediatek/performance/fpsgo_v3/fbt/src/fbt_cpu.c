@@ -1307,25 +1307,28 @@ static int fbt_set_task_sched_policy(int pid, int prio, int *ori_rtprio)
 	policy = policy | SCHED_RESET_ON_FORK;
 	rcu_read_lock();
 	tsk = find_task_by_vpid(pid);
-	if (tsk) {
-		get_task_struct(tsk);
-		if (ori_rtprio)
-			*ori_rtprio = rt_task(tsk) ? tsk->rt_priority : 0;
-		if (!prio && !rt_task(tsk)) {
-			put_task_struct(tsk);
-			goto unlock;
-		}
-		ret = sched_setscheduler(tsk, policy, &param);
-		put_task_struct(tsk);
-		fpsgo_systrace_c_fbt_debug(pid, 0, policy, "set_policy");
-		fpsgo_systrace_c_fbt_debug(pid, 0, prio, "rt_prio");
-		if (ret) {
-			fpsgo_systrace_c_fbt_debug(pid, 0, ret, "set_RTpolicy_fail");
-			fpsgo_systrace_c_fbt_debug(pid, 0, 0, "set_RTpolicy_fail");
-		}
+	if (!tsk) {
+		rcu_read_unlock();
+		return 0;
 	}
-unlock:
+	get_task_struct(tsk);
+	if (ori_rtprio)
+		*ori_rtprio = rt_task(tsk) ? tsk->rt_priority : 0;
+	if (!prio && !rt_task(tsk)) {
+		rcu_read_unlock();
+		put_task_struct(tsk);
+		return 0;
+	}
 	rcu_read_unlock();
+
+	ret = sched_setscheduler_nocheck(tsk, policy, &param);
+	put_task_struct(tsk);
+	fpsgo_systrace_c_fbt_debug(pid, 0, policy, "set_policy");
+	fpsgo_systrace_c_fbt_debug(pid, 0, prio, "rt_prio");
+	if (ret) {
+		fpsgo_systrace_c_fbt_debug(pid, 0, ret, "set_RTpolicy_fail");
+		fpsgo_systrace_c_fbt_debug(pid, 0, 0, "set_RTpolicy_fail");
+	}
 	return ret;
 }
 

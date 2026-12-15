@@ -240,10 +240,8 @@ mtk_rpmsg_create_device(struct platform_device *pdev,
 	rpdev->dev.release = mtk_rpmsg_release_device;
 
 	ret = rpmsg_register_device(rpdev);
-	if (ret) {
-		kfree(mdev);
+	if (ret)
 		return NULL;
-	}
 
 	return mdev;
 }

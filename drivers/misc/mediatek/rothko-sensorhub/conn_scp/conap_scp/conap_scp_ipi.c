@@ -4,6 +4,8 @@
  */
 
 #include <linux/delay.h>
+#include <linux/errno.h>
+#include <linux/stddef.h>
 #include <linux/notifier.h>
 
 #include "conap_scp.h"
@@ -136,8 +138,19 @@ static int ipi_recv_cb(unsigned int id, void *prdata, void *data, unsigned int l
 	struct ipi_send_data *msg;
 	struct timespec64 t1, t2;
 
+	if (!data || len < offsetof(struct ipi_send_data, data)) {
+		pr_warn_ratelimited("[%s] invalid ipi len=[%u]\n", __func__, len);
+		return -EINVAL;
+	}
+
 	ktime_get_real_ts64(&t1);
 	msg = (struct ipi_send_data *)data;
+	if (msg->this_sz > MAX_IPI_SEND_DATA_SZ ||
+	    msg->this_sz > len - offsetof(struct ipi_send_data, data)) {
+		pr_warn_ratelimited("[%s] invalid this_sz=[%u] len=[%u]\n",
+				    __func__, msg->this_sz, len);
+		return -EINVAL;
+	}
 
 	if (g_ipi_cb.conap_scp_ipi_msg_notify)
 		(*g_ipi_cb.conap_scp_ipi_msg_notify)(msg->drv_type, msg->msg_id,
@@ -183,7 +196,8 @@ int conap_scp_ipi_send_data(enum conap_scp_drv_type drv_type, uint16_t msg_id, u
 {
 	int r;
 
-	if (size + (sizeof(uint16_t)*2) > connsys_scp_ipi_mbox_size())
+	if (size > MAX_IPI_SEND_DATA_SZ ||
+	    size + offsetof(struct ipi_send_data, data) > connsys_scp_ipi_mbox_size())
 		return -99;
 
 	g_send_data.drv_type = drv_type;

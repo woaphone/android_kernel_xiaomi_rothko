@@ -263,6 +263,18 @@ static int scmi_tinysys_protocol_init(const struct scmi_protocol_handle *ph)
 	return ph->set_priv(ph, pinfo, version);
 }
 
+/*
+ * MT6989 Tinysys (protocol 0x80) firmware reports version 1.0 as
+ * 0x00010000, i.e. the standard SCMI (major << 16 | minor) encoding.
+ * The SCMI core compares the reported version against this field and,
+ * when it is larger, tries NEGOTIATE_PROTOCOL_VERSION; the 0x80 wire
+ * protocol has no such command, so this must match the firmware's v1.0
+ * encoding to avoid a spurious "UNSUPPORTED higher version" warning.
+ * This field is local to the vendor 0x80 descriptor and does not relax
+ * version checks for any standard SCMI protocol.
+ */
+#define TINYSYS_PROTOCOL_SUPPORTED_VERSION	0x10000
+
 static char tinysys_vendor[SCMI_SHORT_NAME_MAX_SIZE];
 
 static struct scmi_protocol scmi_tinysys_protocol = {
@@ -271,6 +283,7 @@ static struct scmi_protocol scmi_tinysys_protocol = {
 	.instance_init = &scmi_tinysys_protocol_init,
 	.ops = &tinysys_proto_ops,
 	.events = &tinysys_protocol_events,
+	.supported_version = TINYSYS_PROTOCOL_SUPPORTED_VERSION,
 	.vendor_id = tinysys_vendor,
 };
 

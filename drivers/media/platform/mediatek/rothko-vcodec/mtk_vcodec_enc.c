@@ -1940,6 +1940,72 @@ static int vidioc_venc_s_selection(struct file *file, void *priv,
 	return 0;
 }
 
+static void mtk_venc_release_frm_meta_bufs(struct mtk_video_enc_buf *mtkbuf)
+{
+	if (IS_ERR_OR_NULL(mtkbuf->frm_buf.metabuffer_dma) &&
+	    !IS_ERR_OR_NULL(mtkbuf->frm_buf.meta_dma)) {
+		if (mtkbuf->frm_buf.sgt) {
+			dma_buf_unmap_attachment_unlocked(mtkbuf->frm_buf.buf_att,
+				mtkbuf->frm_buf.sgt, DMA_TO_DEVICE);
+			mtkbuf->frm_buf.sgt = NULL;
+		}
+		if (mtkbuf->frm_buf.buf_att) {
+			dma_buf_detach(mtkbuf->frm_buf.meta_dma, mtkbuf->frm_buf.buf_att);
+			mtkbuf->frm_buf.buf_att = NULL;
+		}
+		dma_buf_put(mtkbuf->frm_buf.meta_dma);
+		mtkbuf->frm_buf.meta_dma = NULL;
+	}
+
+	if (!IS_ERR_OR_NULL(mtkbuf->frm_buf.metabuffer_dma)) {
+		if (mtkbuf->frm_buf.metabuffer_sgt) {
+			dma_buf_unmap_attachment_unlocked(mtkbuf->frm_buf.metabuffer_dma_att,
+				mtkbuf->frm_buf.metabuffer_sgt, DMA_TO_DEVICE);
+			mtkbuf->frm_buf.metabuffer_sgt = NULL;
+		}
+		if (mtkbuf->frm_buf.metabuffer_dma_att) {
+			dma_buf_detach(mtkbuf->frm_buf.metabuffer_dma,
+				mtkbuf->frm_buf.metabuffer_dma_att);
+			mtkbuf->frm_buf.metabuffer_dma_att = NULL;
+		}
+		dma_buf_put(mtkbuf->frm_buf.metabuffer_dma);
+	}
+	mtkbuf->frm_buf.metabuffer_dma = NULL;
+	mtkbuf->frm_buf.meta_dma = NULL;
+	mtkbuf->frm_buf.has_meta = 0;
+
+	if (!IS_ERR_OR_NULL(mtkbuf->frm_buf.qpmap_dma)) {
+		if (mtkbuf->frm_buf.qpmap_sgt) {
+			dma_buf_unmap_attachment_unlocked(mtkbuf->frm_buf.qpmap_dma_att,
+				mtkbuf->frm_buf.qpmap_sgt, DMA_TO_DEVICE);
+			mtkbuf->frm_buf.qpmap_sgt = NULL;
+		}
+		if (mtkbuf->frm_buf.qpmap_dma_att) {
+			dma_buf_detach(mtkbuf->frm_buf.qpmap_dma,
+				mtkbuf->frm_buf.qpmap_dma_att);
+			mtkbuf->frm_buf.qpmap_dma_att = NULL;
+		}
+		dma_buf_put(mtkbuf->frm_buf.qpmap_dma);
+	}
+	mtkbuf->frm_buf.qpmap_dma = NULL;
+	mtkbuf->frm_buf.has_qpmap = 0;
+
+	if (!IS_ERR_OR_NULL(mtkbuf->frm_buf.dyparams_dma)) {
+		if (mtkbuf->frm_buf.dyparams_sgt) {
+			dma_buf_unmap_attachment_unlocked(mtkbuf->frm_buf.dyparams_dma_att,
+				mtkbuf->frm_buf.dyparams_sgt, DMA_TO_DEVICE);
+			mtkbuf->frm_buf.dyparams_sgt = NULL;
+		}
+		if (mtkbuf->frm_buf.dyparams_dma_att) {
+			dma_buf_detach(mtkbuf->frm_buf.dyparams_dma,
+				mtkbuf->frm_buf.dyparams_dma_att);
+			mtkbuf->frm_buf.dyparams_dma_att = NULL;
+		}
+		dma_buf_put(mtkbuf->frm_buf.dyparams_dma);
+	}
+	mtkbuf->frm_buf.dyparams_dma = NULL;
+}
+
 static int vidioc_venc_qbuf(struct file *file, void *priv,
 			    struct v4l2_buffer *buf)
 {
@@ -1973,6 +2039,11 @@ static int vidioc_venc_qbuf(struct file *file, void *priv,
 		return -EINVAL;
 	}
 	vb = vb2_get_buffer(vq, buf->index);
+	if (vb->state != VB2_BUF_STATE_DEQUEUED) {
+		mtk_v4l2_err("[%d] buffer %d already queued (state=%d)",
+			     ctx->id, buf->index, vb->state);
+		return -EINVAL;
+	}
 	vb2_v4l2 = container_of(vb, struct vb2_v4l2_buffer, vb2_buf);
 	mtkbuf = container_of(vb2_v4l2, struct mtk_video_enc_buf, vb);
 
@@ -2007,6 +2078,7 @@ static int vidioc_venc_qbuf(struct file *file, void *priv,
 				buf->reserved, mtkbuf->general_user_fd);
 	}
 
+	mtkbuf->flags &= ~(NO_CAHCE_CLEAN | NO_CAHCE_INVALIDATE);
 	if (buf->flags & V4L2_BUF_FLAG_NO_CACHE_CLEAN) {
 		mtk_v4l2_debug(4, "[%d] No need for Cache clean, buf->index:%d. mtkbuf:%p",
 		   ctx->id, buf->index, mtkbuf);
@@ -2021,35 +2093,52 @@ static int vidioc_venc_qbuf(struct file *file, void *priv,
 
 	mtkbuf->frm_buf.has_qpmap = 0;
 	mtkbuf->frm_buf.has_meta = 0;
-	mtkbuf->frm_buf.qpmap_dma = 0;
-	mtkbuf->frm_buf.metabuffer_dma = 0;
-	mtkbuf->frm_buf.dyparams_dma = 0;
+	mtkbuf->frm_buf.meta_dma = NULL;
+	mtkbuf->frm_buf.buf_att = NULL;
+	mtkbuf->frm_buf.sgt = NULL;
+	mtkbuf->frm_buf.qpmap_dma = NULL;
+	mtkbuf->frm_buf.qpmap_dma_att = NULL;
+	mtkbuf->frm_buf.qpmap_sgt = NULL;
+	mtkbuf->frm_buf.metabuffer_dma = NULL;
+	mtkbuf->frm_buf.metabuffer_dma_att = NULL;
+	mtkbuf->frm_buf.metabuffer_sgt = NULL;
+	mtkbuf->frm_buf.dyparams_dma = NULL;
+	mtkbuf->frm_buf.dyparams_dma_att = NULL;
+	mtkbuf->frm_buf.dyparams_sgt = NULL;
 
 	if (buf->flags & V4L2_BUF_FLAG_QP_META &&
 		buf->reserved > 0 &&
 		buf->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-		struct device *dev = NULL;
+		struct device *dev = ctx->m2m_ctx->cap_q_ctx.q.dev;
 
 		mtkbuf->frm_buf.qpmap_dma = dma_buf_get(buf->reserved);
 		if (IS_ERR(mtkbuf->frm_buf.qpmap_dma)) {
 			mtk_v4l2_err("%s qpmap_dma is err 0x%p.\n", __func__,
 				mtkbuf->frm_buf.qpmap_dma);
-			mtkbuf->frm_buf.qpmap_dma = 0;
+			mtkbuf->frm_buf.qpmap_dma = NULL;
 			mtk_venc_queue_error_event(ctx);
 			return -EINVAL;
 		}
 
-		dev = ctx->m2m_ctx->cap_q_ctx.q.dev;
-		/* use vcp & vcu compatible access device */
-
-		mtkbuf->frm_buf.qpmap_dma_att = dma_buf_attach(mtkbuf->frm_buf.qpmap_dma,
-			dev);
-		mtkbuf->frm_buf.qpmap_sgt = dma_buf_map_attachment_unlocked(mtkbuf->frm_buf.qpmap_dma_att,
-			DMA_TO_DEVICE);
+		mtkbuf->frm_buf.qpmap_dma_att = dma_buf_attach(mtkbuf->frm_buf.qpmap_dma, dev);
+		if (IS_ERR(mtkbuf->frm_buf.qpmap_dma_att)) {
+			mtk_v4l2_err("qpmap dma_buf_attach fail %ld\n",
+				     PTR_ERR(mtkbuf->frm_buf.qpmap_dma_att));
+			mtkbuf->frm_buf.qpmap_dma_att = NULL;
+			dma_buf_put(mtkbuf->frm_buf.qpmap_dma);
+			mtkbuf->frm_buf.qpmap_dma = NULL;
+			return -EINVAL;
+		}
+		mtkbuf->frm_buf.qpmap_sgt = dma_buf_map_attachment_unlocked(
+			mtkbuf->frm_buf.qpmap_dma_att, DMA_TO_DEVICE);
 		if (IS_ERR_OR_NULL(mtkbuf->frm_buf.qpmap_sgt)) {
 			mtk_v4l2_err("dma_buf_map_attachment fail %p.\n",
 				mtkbuf->frm_buf.qpmap_sgt);
+			mtkbuf->frm_buf.qpmap_sgt = NULL;
 			dma_buf_detach(mtkbuf->frm_buf.qpmap_dma, mtkbuf->frm_buf.qpmap_dma_att);
+			mtkbuf->frm_buf.qpmap_dma_att = NULL;
+			dma_buf_put(mtkbuf->frm_buf.qpmap_dma);
+			mtkbuf->frm_buf.qpmap_dma = NULL;
 			return -EINVAL;
 		}
 		mtkbuf->frm_buf.qpmap_dma_addr = sg_dma_address(mtkbuf->frm_buf.qpmap_sgt->sgl);
@@ -2064,47 +2153,53 @@ static int vidioc_venc_qbuf(struct file *file, void *priv,
 		struct dma_buf_attachment *meta_buf_att;
 		struct sg_table *meta_sgt;
 		struct metadata_info *meta_info;
-		struct iosys_map meta_map;
+		struct iosys_map meta_map = {};
 		void *meta_va = NULL;
 		int ret;
 		int index = 0;
 		struct meta_describe meta_desc;
-		struct device *dev = NULL;
+		struct device *dev = ctx->m2m_ctx->cap_q_ctx.q.dev;
 
 		mtkbuf->frm_buf.metabuffer_dma = dma_buf_get(buf->reserved);
 		if (IS_ERR(mtkbuf->frm_buf.metabuffer_dma)) {
 			mtk_v4l2_err("%s metabuffer_dma is err 0x%p.\n", __func__,
 				mtkbuf->frm_buf.metabuffer_dma);
+			mtkbuf->frm_buf.metabuffer_dma = NULL;
+			mtk_venc_release_frm_meta_bufs(mtkbuf);
 			mtk_venc_queue_error_event(ctx);
 			return -EINVAL;
 		}
 
-		dev = ctx->m2m_ctx->cap_q_ctx.q.dev;
-		/* use vcp & vcu compatible access device */
-
-		meta_buf_att = dma_buf_attach(mtkbuf->frm_buf.metabuffer_dma,
-			dev);
+		meta_buf_att = dma_buf_attach(mtkbuf->frm_buf.metabuffer_dma, dev);
+		if (IS_ERR(meta_buf_att)) {
+			mtk_v4l2_err("metabuffer dma_buf_attach fail %ld\n", PTR_ERR(meta_buf_att));
+			dma_buf_put(mtkbuf->frm_buf.metabuffer_dma);
+			mtkbuf->frm_buf.metabuffer_dma = NULL;
+			mtk_venc_release_frm_meta_bufs(mtkbuf);
+			return -EINVAL;
+		}
 		meta_sgt = dma_buf_map_attachment_unlocked(meta_buf_att, DMA_TO_DEVICE);
 		if (IS_ERR_OR_NULL(meta_sgt)) {
 			mtk_v4l2_err("dma_buf_map_attachment fail %p.\n", meta_sgt);
 			dma_buf_detach(mtkbuf->frm_buf.metabuffer_dma, meta_buf_att);
 			dma_buf_put(mtkbuf->frm_buf.metabuffer_dma);
+			mtkbuf->frm_buf.metabuffer_dma = NULL;
+			mtk_venc_release_frm_meta_bufs(mtkbuf);
 			return -EINVAL;
 		}
 
+		mtkbuf->frm_buf.metabuffer_dma_att = meta_buf_att;
+		mtkbuf->frm_buf.metabuffer_sgt = meta_sgt;
 		mtkbuf->frm_buf.metabuffer_addr = sg_dma_address(meta_sgt->sgl);
-		//check required size before doing va mapping
 		if (mtkbuf->frm_buf.metabuffer_dma->size < sizeof(struct metadata_info)) {
 			mtk_v4l2_err("V4L2_BUF_FLAG_HAS_META dma size check failed");
-			dma_buf_unmap_attachment_unlocked(meta_buf_att, meta_sgt, DMA_TO_DEVICE);
-			dma_buf_detach(mtkbuf->frm_buf.metabuffer_dma, meta_buf_att);
-			dma_buf_put(mtkbuf->frm_buf.metabuffer_dma);
+			mtk_venc_release_frm_meta_bufs(mtkbuf);
 			return -EINVAL;
 		}
 		ret = dma_buf_vmap_unlocked(mtkbuf->frm_buf.metabuffer_dma, &meta_map);
 		meta_va = ret ? NULL : meta_map.vaddr;
 
-		mtk_v4l2_debug(2, "V4L2_BUF_FLAG_HAS_META  buf->reserved:%d dma_buf=%p, DMA=%lx",
+		mtk_v4l2_debug(2, "V4L2_BUF_FLAG_HAS_META buf->reserved:%d dma_buf=%p, DMA=%lx",
 			buf->reserved, mtkbuf->frm_buf.metabuffer_dma,
 			(unsigned long)mtkbuf->frm_buf.metabuffer_addr);
 
@@ -2112,9 +2207,7 @@ static int vidioc_venc_qbuf(struct file *file, void *priv,
 			meta_info = (struct metadata_info *)meta_va;
 		} else {
 			mtk_v4l2_err("V4L2_BUF_FLAG_HAS_META meta_va is NULL");
-			dma_buf_unmap_attachment_unlocked(meta_buf_att, meta_sgt, DMA_TO_DEVICE);
-			dma_buf_detach(mtkbuf->frm_buf.metabuffer_dma, meta_buf_att);
-			dma_buf_put(mtkbuf->frm_buf.metabuffer_dma);
+			mtk_venc_release_frm_meta_bufs(mtkbuf);
 			return -EINVAL;
 		}
 
@@ -2145,91 +2238,113 @@ static int vidioc_venc_qbuf(struct file *file, void *priv,
 				if (meta_desc.type == METADATA_QPMAP) {
 					struct dma_buf_attachment *qpmap_buf_att;
 					struct sg_table *qpmap_meta_sgt;
+					struct dma_buf *q_dbuf;
 
-					mtkbuf->frm_buf.qpmap_dma = dma_buf_get(meta_desc.value);
+					if (mtkbuf->frm_buf.qpmap_dma)
+						continue;
 
-					if (IS_ERR(mtkbuf->frm_buf.qpmap_dma)) {
+					q_dbuf = dma_buf_get(meta_desc.value);
+					if (IS_ERR(q_dbuf)) {
 						mtk_v4l2_err("%s qpmap_dma is err 0x%p.\n",
-							__func__, mtkbuf->frm_buf.qpmap_dma);
-						mtkbuf->frm_buf.qpmap_dma = 0;
+							__func__, q_dbuf);
 						mtk_venc_queue_error_event(ctx);
 						continue;
 					}
 
-					qpmap_buf_att = dma_buf_attach(mtkbuf->frm_buf.qpmap_dma,
-						dev);
+					qpmap_buf_att = dma_buf_attach(q_dbuf, dev);
+					if (IS_ERR(qpmap_buf_att)) {
+						mtk_v4l2_err("qpmap dma_buf_attach fail %ld\n",
+							     PTR_ERR(qpmap_buf_att));
+						dma_buf_put(q_dbuf);
+						continue;
+					}
 					qpmap_meta_sgt = dma_buf_map_attachment_unlocked(qpmap_buf_att,
 						DMA_TO_DEVICE);
 					if (IS_ERR_OR_NULL(qpmap_meta_sgt)) {
 						mtk_v4l2_err("dma_buf_map_attachment fail %p.\n",
 							qpmap_meta_sgt);
-						dma_buf_detach(mtkbuf->frm_buf.qpmap_dma,
-							qpmap_buf_att);
-						dma_buf_put(mtkbuf->frm_buf.qpmap_dma);
+						dma_buf_detach(q_dbuf, qpmap_buf_att);
+						dma_buf_put(q_dbuf);
 						continue;
 					}
+					mtkbuf->frm_buf.qpmap_dma = q_dbuf;
+					mtkbuf->frm_buf.qpmap_dma_att = qpmap_buf_att;
+					mtkbuf->frm_buf.qpmap_sgt = qpmap_meta_sgt;
 					mtkbuf->frm_buf.qpmap_dma_addr =
 						sg_dma_address(qpmap_meta_sgt->sgl);
 					mtkbuf->frm_buf.has_qpmap = 1;
-					dma_buf_unmap_attachment_unlocked(qpmap_buf_att,
-						qpmap_meta_sgt, DMA_TO_DEVICE);
-					dma_buf_detach(mtkbuf->frm_buf.qpmap_dma, qpmap_buf_att);
 					mtk_v4l2_debug(2, "[%d] Have Qpmap fd, buf->index:%d. qpmap_dma:%p, fd:%u",
 						ctx->id, buf->index,
 						mtkbuf->frm_buf.qpmap_dma, meta_desc.value);
 				} else if (meta_desc.type == METADATA_DYNAMICPARAM) {
 					struct dma_buf_attachment *buf_att;
 					struct sg_table *sgt;
+					struct dma_buf *dy_dbuf;
 
-					mtkbuf->frm_buf.dyparams_dma = dma_buf_get(meta_desc.value);
+					if (mtkbuf->frm_buf.dyparams_dma)
+						continue;
 
-					if (IS_ERR(mtkbuf->frm_buf.dyparams_dma)) {
+					dy_dbuf = dma_buf_get(meta_desc.value);
+					if (IS_ERR(dy_dbuf)) {
 						mtk_v4l2_err("%s dynamic_ctl_dma is err 0x%p.\n",
-							__func__, mtkbuf->frm_buf.dyparams_dma);
+							__func__, dy_dbuf);
 						mtk_venc_queue_error_event(ctx);
 						continue;
 					}
 
-					buf_att = dma_buf_attach(mtkbuf->frm_buf.dyparams_dma,
-								dev);
-					sgt = dma_buf_map_attachment_unlocked(buf_att,
-								DMA_TO_DEVICE);
-					if (IS_ERR_OR_NULL(sgt)) {
-						mtk_v4l2_err("dynamic_params dma_buf_map_attachment fail %p.\n",
-										sgt);
-						dma_buf_detach(mtkbuf->frm_buf.dyparams_dma,
-										buf_att);
-						dma_buf_put(mtkbuf->frm_buf.dyparams_dma);
+					buf_att = dma_buf_attach(dy_dbuf, dev);
+					if (IS_ERR(buf_att)) {
+						mtk_v4l2_err("dyparams dma_buf_attach fail %ld\n",
+							     PTR_ERR(buf_att));
+						dma_buf_put(dy_dbuf);
 						continue;
 					}
+					sgt = dma_buf_map_attachment_unlocked(buf_att,
+							DMA_TO_DEVICE);
+					if (IS_ERR_OR_NULL(sgt)) {
+						mtk_v4l2_err("dynamic_params dma_buf_map_attachment fail %p.\n",
+							     sgt);
+						dma_buf_detach(dy_dbuf, buf_att);
+						dma_buf_put(dy_dbuf);
+						continue;
+					}
+					mtkbuf->frm_buf.dyparams_dma = dy_dbuf;
+					mtkbuf->frm_buf.dyparams_dma_att = buf_att;
+					mtkbuf->frm_buf.dyparams_sgt = sgt;
 					mtkbuf->frm_buf.dyparams_dma_addr =
 						sg_dma_address(sgt->sgl);
-
-					dma_buf_unmap_attachment_unlocked(buf_att,
-						sgt, DMA_TO_DEVICE);
-					dma_buf_detach(mtkbuf->frm_buf.dyparams_dma, buf_att);
-					mtk_v4l2_debug(2, "[%d] Have dynamic_param fd, buf->index:%d. qpmap_dma:%p, fd:%u",
+					mtk_v4l2_debug(2, "[%d] Have dynamic_param fd, buf->index:%d. dyparams_dma:%p, fd:%u",
 						ctx->id, buf->index,
 						mtkbuf->frm_buf.dyparams_dma, meta_desc.value);
 				}
 			} else {
 				if (meta_desc.type == METADATA_HDR) {
+					if ((size_t)meta_desc.value >= mtkbuf->frm_buf.metabuffer_dma->size ||
+					    (size_t)meta_desc.size > mtkbuf->frm_buf.metabuffer_dma->size -
+								     (size_t)meta_desc.value) {
+						mtk_v4l2_err("hdr meta offset/size out of bounds (%u + %u > %zu)",
+							     meta_desc.value, meta_desc.size,
+							     mtkbuf->frm_buf.metabuffer_dma->size);
+						continue;
+					}
 					mtkbuf->frm_buf.has_meta = 1;
 					mtkbuf->frm_buf.meta_dma = mtkbuf->frm_buf.metabuffer_dma;
 					mtkbuf->frm_buf.meta_addr =
 						mtkbuf->frm_buf.metabuffer_addr + meta_desc.value;
-					//vpud use fd to get va and pa,we should add a
-					//offset to get real address of hdr
 					mtkbuf->frm_buf.meta_offset = meta_desc.value;
 				}
 			}
 		}
 		dma_buf_vunmap_unlocked(mtkbuf->frm_buf.metabuffer_dma, &meta_map);
-		dma_buf_unmap_attachment_unlocked(meta_buf_att, meta_sgt, DMA_TO_DEVICE);
-		dma_buf_detach(mtkbuf->frm_buf.metabuffer_dma, meta_buf_att);
 	}
 
-	return v4l2_m2m_qbuf(file, ctx->m2m_ctx, buf);
+	{
+		int qret = v4l2_m2m_qbuf(file, ctx->m2m_ctx, buf);
+
+		if (qret)
+			mtk_venc_release_frm_meta_bufs(mtkbuf);
+		return qret;
+	}
 }
 
 static int vidioc_venc_dqbuf(struct file *file, void *priv,
@@ -2716,46 +2831,7 @@ static void vb2ops_venc_buf_finish(struct vb2_buffer *vb)
 		}
 	}
 
-	if (mtkbuf->frm_buf.metabuffer_dma == 0 && mtkbuf->frm_buf.meta_dma != 0) {
-		mtk_v4l2_debug(4, "dma_buf_put dma_buf=%p, DMA=%lx",
-			mtkbuf->frm_buf.meta_dma,
-			(unsigned long)mtkbuf->frm_buf.meta_addr);
-		dma_buf_unmap_attachment_unlocked(mtkbuf->frm_buf.buf_att,
-			mtkbuf->frm_buf.sgt, DMA_TO_DEVICE);
-		dma_buf_detach(mtkbuf->frm_buf.meta_dma, mtkbuf->frm_buf.buf_att);
-		dma_buf_put(mtkbuf->frm_buf.meta_dma);
-		mtkbuf->frm_buf.meta_dma = 0;
-	}
-
-	if (mtkbuf->frm_buf.metabuffer_dma != 0) {
-		mtk_v4l2_debug(2, "dma_buf_put dma_buf=%p, DMA=%lx",
-			mtkbuf->frm_buf.metabuffer_dma,
-			(unsigned long)mtkbuf->frm_buf.metabuffer_addr);
-		dma_buf_put(mtkbuf->frm_buf.metabuffer_dma);
-		mtkbuf->frm_buf.metabuffer_dma = 0;
-	}
-
-	if (!IS_ERR_OR_NULL(mtkbuf->frm_buf.qpmap_dma)) {
-		mtk_v4l2_debug(2, "dma_buf_put qpmap_dma=%p, DMA=%lx",
-			mtkbuf->frm_buf.qpmap_dma,
-			(unsigned long)mtkbuf->frm_buf.qpmap_dma_addr);
-		if (mtkbuf->frm_buf.qpmap_sgt != NULL) {
-			dma_buf_unmap_attachment_unlocked(mtkbuf->frm_buf.qpmap_dma_att,
-			mtkbuf->frm_buf.qpmap_sgt, DMA_TO_DEVICE);
-			dma_buf_detach(mtkbuf->frm_buf.qpmap_dma, mtkbuf->frm_buf.qpmap_dma_att);
-		}
-		dma_buf_put(mtkbuf->frm_buf.qpmap_dma);
-		mtkbuf->frm_buf.qpmap_dma = 0;
-	}
-
-	if (mtkbuf->frm_buf.dyparams_dma != 0) {
-		mtk_v4l2_debug(2, "dma_buf_put dyparams_dma=%p, DMA=%lx",
-			mtkbuf->frm_buf.dyparams_dma,
-			(unsigned long)mtkbuf->frm_buf.dyparams_dma);
-
-		dma_buf_put(mtkbuf->frm_buf.dyparams_dma);
-		mtkbuf->frm_buf.dyparams_dma = 0;
-	}
+	mtk_venc_release_frm_meta_bufs(mtkbuf);
 
 }
 

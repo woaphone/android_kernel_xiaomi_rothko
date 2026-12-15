@@ -1012,6 +1012,7 @@ void mtk_cam_update_sensor_resource(struct mtk_cam_ctx *ctx)
 	struct v4l2_ctrl *ctrl;
 	struct v4l2_subdev_format sd_fmt;
 	unsigned long vblank = 0;
+	int ret;
 
 	if (ctx->hw_sv == NULL)
 		return;
@@ -1023,8 +1024,14 @@ void mtk_cam_update_sensor_resource(struct mtk_cam_ctx *ctx)
 
 	if (ctx->sensor) {
 		fi.pad = 0;
-		fi.reserved[0] = V4L2_SUBDEV_FORMAT_ACTIVE;
-		v4l2_subdev_call(ctx->sensor, pad, get_frame_interval, NULL, &fi);
+		fi.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+		ret = v4l2_subdev_call(ctx->sensor, pad, get_frame_interval, NULL, &fi);
+		if (ret || !fi.interval.numerator || !fi.interval.denominator) {
+			dev_info(ctx->cam->dev, "%s: invalid frame interval %u/%u, ret=%d, assume 30fps\n",
+				 __func__, fi.interval.numerator, fi.interval.denominator, ret);
+			fi.interval.numerator = 1;
+			fi.interval.denominator = 30;
+		}
 
 		ctrl = v4l2_ctrl_find(ctx->sensor->ctrl_handler, V4L2_CID_VBLANK);
 		if (!ctrl)
@@ -1435,8 +1442,14 @@ int mtk_cam_sv_dev_stream_on(struct mtk_camsv_device *sv_dev, bool on,
 	}
 
 	for (i = SVTAG_START; i < SVTAG_END; i++) {
-		if (sv_dev->enabled_tags & (1 << i))
-			mtk_cam_sv_dev_pertag_stream_on(sv_dev, i, on);
+		int status;
+
+		if (!(sv_dev->enabled_tags & (1 << i)))
+			continue;
+
+		status = mtk_cam_sv_dev_pertag_stream_on(sv_dev, i, on);
+		if (!ret)
+			ret = status;
 	}
 
 	return ret;
@@ -2019,8 +2032,6 @@ static int mtk_camsv_pm_suspend(struct device *dev)
 
 	dev_dbg(dev, "- %s\n", __func__);
 
-	if (pm_runtime_suspended(dev))
-		return 0;
 
 	/* Disable ISP's view finder and wait for TG idle */
 	dev_info(dev, "camsv suspend, disable VF\n");
@@ -2056,8 +2067,8 @@ static int mtk_camsv_pm_resume(struct device *dev)
 
 	dev_dbg(dev, "- %s\n", __func__);
 
-	if (pm_runtime_suspended(dev))
-		return 0;
+	/* pm_runtime_force_suspend() disabled runtime PM;
+	 * force_resume must run even when suspended. */
 
 	/* Force ISP HW to resume */
 	ret = pm_runtime_force_resume(dev);

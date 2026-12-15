@@ -76,6 +76,9 @@ static int port_ipc_recv_match(struct port_t *port, struct sk_buff *skb)
 	if (port->rx_ch != CCCI_IPC_RX)
 		return 1;
 
+	if (skb->len < sizeof(struct ccci_header))
+		return 0;
+
 	CCCI_DEBUG_LOG(0, IPC,
 		"task_id matching: (%x/%x)\n",
 		ipc_ctrl->task_id, ccci_h->reserved);
@@ -166,10 +169,15 @@ static void port_ipc_md_state_notify(struct port_t *port, unsigned int state)
 
 int port_ipc_write_check_id(struct port_t *port, struct sk_buff *skb)
 {
-	struct ccci_ipc_ilm *ilm =
-		(struct ccci_ipc_ilm *)((char *)skb->data +
-		sizeof(struct ccci_header));
+	struct ccci_ipc_ilm *ilm;
 	struct ipc_task_id_map *id_map;
+
+	if (skb->len < sizeof(struct ccci_header) + sizeof(struct ccci_ipc_ilm)) {
+		CCCI_ERROR_LOG(0, IPC, "invalid ipc tx skb len %u\n", skb->len);
+		return -EINVAL;
+	}
+	ilm = (struct ccci_ipc_ilm *)((char *)skb->data +
+		sizeof(struct ccci_header));
 
 	id_map = local_MD_id_2_unify_id(ilm->dest_mod_id);
 	if (id_map == NULL) {
@@ -239,6 +247,11 @@ static int port_ipc_kernel_write(struct ccci_ap_ipc_ilm *in_ilm)
 		return -EINVAL;
 	}
 
+	if (in_ilm->local_para_ptr->msg_len < sizeof(struct local_para)) {
+		CCCI_ERROR_LOG(0, IPC, "invalid local_para msg_len %u\n",
+			in_ilm->local_para_ptr->msg_len);
+		return -EINVAL;
+	}
 	count = sizeof(struct ccci_ipc_ilm) +
 		in_ilm->local_para_ptr->msg_len;
 	if (count > CCCI_MTU) {
@@ -348,6 +361,14 @@ retry:
 		if (skb == NULL)
 			goto retry;
 		/* 2. process the request */
+		if (skb->len < sizeof(struct ccci_header) +
+		    sizeof(struct ccci_ipc_ilm) + sizeof(struct local_para)) {
+			CCCI_ERROR_LOG(0, IPC,
+				"invalid ipc rx skb len %u on %s\n",
+				skb->len, port->name);
+			ccci_free_skb(skb);
+			continue;
+		}
 		/* ccci header */
 		ccci_h = (struct ccci_header *)skb->data;
 		skb_pull(skb, sizeof(struct ccci_header));
@@ -360,6 +381,15 @@ retry:
 		/* data pointer */
 		skb_pull(skb, sizeof(struct ccci_ipc_ilm));
 		out_ilm.local_para_ptr = (struct local_para *)(skb->data);
+		if (out_ilm.local_para_ptr->msg_len < sizeof(struct local_para) ||
+		    out_ilm.local_para_ptr->msg_len > skb->len) {
+			CCCI_ERROR_LOG(0, IPC,
+				"invalid ipc msg_len %u (skb->len=%u) on %s\n",
+				out_ilm.local_para_ptr->msg_len,
+				skb->len, port->name);
+			ccci_free_skb(skb);
+			continue;
+		}
 		out_ilm.peer_buff_ptr = 0;
 		id_map = unify_AP_id_2_local_id(ccci_h->reserved);
 		if (id_map != NULL) {

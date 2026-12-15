@@ -5575,7 +5575,11 @@ int hif_thread(void *data)
 		}
 
 		/* Unlock wakelock if hif_thread going to idle */
-		if (!(prGlueInfo->ulFlag & GLUE_FLAG_HIF_PROCESS))
+		if (!(prGlueInfo->ulFlag & GLUE_FLAG_HIF_PROCESS)
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		    || READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending)
+#endif
+		   )
 			KAL_WAKE_UNLOCK(prGlueInfo->prAdapter,
 					prHifThreadWakeLock);
 
@@ -5587,10 +5591,25 @@ int hif_thread(void *data)
 		 */
 		do {
 			ret = wait_event_interruptible(prGlueInfo->waitq_hif,
-				((prGlueInfo->ulFlag & GLUE_FLAG_HIF_PROCESS)
-				!= 0));
+				(((prGlueInfo->ulFlag & GLUE_FLAG_HIF_PROCESS)
+				!= 0)
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+				&& !READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending)
+#endif
+				) || test_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag)
+				|| kalIsResetting());
 		} while (ret != 0);
 
+		if (test_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag)
+		    || kalIsResetting())
+			break;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		down_read(&prGlueInfo->rHifInfo.rPciSuspendLock);
+		if (READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending)) {
+			up_read(&prGlueInfo->rHifInfo.rPciSuspendLock);
+			continue;
+		}
+#endif
 		kalTraceBegin("hif_thread");
 
 #if CFG_ENABLE_WAKE_LOCK
@@ -5605,14 +5624,22 @@ int hif_thread(void *data)
 			       "Only FW OWN request, but now already done FW OWN\n");
 			clear_bit(GLUE_FLAG_HIF_FW_OWN_BIT,
 				  &prGlueInfo->ulFlag);
+			kalTraceEnd();
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+			up_read(&prGlueInfo->rHifInfo.rPciSuspendLock);
+#endif
 			continue;
 		}
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
 		if (wlanAcquirePowerControl(prAdapter) != WLAN_STATUS_SUCCESS) {
-			if (fgIsBusAccessFailed && !kalIsCardRemoved(prGlueInfo))
-				GL_DEFAULT_RESET_TRIGGER(prAdapter, RST_PCIE_NOT_READY);
+			/* halSetDriverOwn balances every failed request before returning. */
+			if (!READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending))
+				DBGLOG_LIMITED(INIT, ERROR,
+					"HIF driver ownership failed; pending work retained\n");
 			kalTraceEnd();
-			kalMsleep(20);
+			up_read(&prGlueInfo->rHifInfo.rPciSuspendLock);
+			kalMsleep(READ_ONCE(fgIsBusAccessFailed) ?
+				  20 : LP_OWN_BACK_LOOP_DELAY_MS);
 			continue;
 		}
 #else
@@ -5700,6 +5727,9 @@ int hif_thread(void *data)
 		/* Release to FW own */
 		wlanReleasePowerControl(prAdapter);
 		kalTraceEnd(); /* hif_thread */
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		up_read(&prGlueInfo->rHifInfo.rPciSuspendLock);
+#endif
 	}
 
 	complete(&prGlueInfo->rHifHaltComp);
@@ -10131,6 +10161,10 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 	unsigned long currentRxPkts;
 	uint64_t throughput = 0;
 	uint64_t throughputInPPS = 0;
+#if !DBG_DISABLE_ALL_LOG
+	uint64_t tputMbps = 0;
+	uint32_t tputMbpsRem = 0;
+#endif
 	char *buf = NULL;
 	char *head1;
 	char *head2;
@@ -10441,10 +10475,14 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 	" MgmtSub[%s]" \
 	"\n"
 
+#if !DBG_DISABLE_ALL_LOG
+	tputMbps = perf->ulThroughput;
+	tputMbpsRem = do_div(tputMbps, 1000000);
+#endif
 	DBGLOG(SW4, INFO, TEMP_LOG_TEMPLATE,
 		period,	(unsigned long long) perf->ulThroughput,
-		(unsigned long long) (perf->ulThroughput >> 20),
-		(unsigned long long) ((perf->ulThroughput >> 10) & BITS(0, 9)),
+		(unsigned long long) tputMbps,
+		(unsigned long long) (tputMbpsRem / 1000),
 		head1, GLUE_GET_REF_CNT(glue->i4TxPendingFrameNum),
 		prAdapter->rWifiVar.u4NetifStopTh, head2,
 #ifdef CFG_SUPPORT_SNIFFER_RADIOTAP
@@ -16792,6 +16830,14 @@ void kalRxWork(struct work_struct *work)
 	if (!pr)
 		return;
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	down_read(&pr->rHifInfo.rPciSuspendLock);
+	if (READ_ONCE(pr->rHifInfo.fgPciSuspending)) {
+		up_read(&pr->rHifInfo.rPciSuspendLock);
+		/* Keep the schedule count and interrupt bits for resume_early. */
+		return;
+	}
+#endif
 	if (GLUE_INC_REF_CNT(i4UserCnt) > 1)
 		goto end;
 
@@ -16805,10 +16851,17 @@ void kalRxWork(struct work_struct *work)
 #endif /* CFG_SUPPORT_CPU_STAT */
 end:
 	/* reschedule to run one more time */
-	if (GLUE_GET_REF_CNT(pr->u4RxTaskScheduleCnt))
+	if (GLUE_GET_REF_CNT(pr->u4RxTaskScheduleCnt)
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	    && !READ_ONCE(pr->rHifInfo.fgPciSuspending)
+#endif
+	   )
 		kalRxWorkSchedule(pr);
 
 	GLUE_DEC_REF_CNT(i4UserCnt);
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	up_read(&pr->rHifInfo.rPciSuspendLock);
+#endif
 }
 
 inline void kalRxWorkSetCpu(struct GLUE_INFO *pr,

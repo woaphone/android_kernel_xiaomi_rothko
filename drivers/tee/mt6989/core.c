@@ -196,6 +196,12 @@ void optee_remove_common(struct optee *optee)
 static int smc_abi_rc;
 static int ffa_abi_rc;
 static bool intf_is_regged;
+static bool tui_dev_is_regged;
+
+/* Front-end devices live in this module; keep them independent of which
+ * ABI (SMC or FF-A) won the probe race. */
+int mtk_tui_dev_init(void);
+void mtk_tui_dev_exit(void);
 
 static int __init optee_core_init(void)
 {
@@ -230,6 +236,12 @@ static int __init optee_core_init(void)
 		return smc_abi_rc;
 	}
 
+	/* MiTEE TUI front end: non-fatal if device nodes cannot be created. */
+	if (!mtk_tui_dev_init())
+		tui_dev_is_regged = true;
+	else
+		pr_warn("MiTEE TUI front-end devices unavailable");
+
 	return 0;
 }
 module_init(optee_core_init);
@@ -239,6 +251,11 @@ static void __exit optee_core_exit(void)
 	if (IS_REACHABLE(CONFIG_RPMB) && intf_is_regged) {
 		rpmb_interface_unregister(&rpmb_class_intf);
 		intf_is_regged = false;
+	}
+
+	if (tui_dev_is_regged) {
+		mtk_tui_dev_exit();
+		tui_dev_is_regged = false;
 	}
 
 	if (!smc_abi_rc)

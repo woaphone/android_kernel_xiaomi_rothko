@@ -1256,10 +1256,13 @@ static ssize_t target_tpcb_store(struct kobject *kobj,
 	return count;
 }
 
+static DEFINE_MUTEX(md_info_lock);
+#define MAX_MD_INFO_NUM	64
+
 static ssize_t md_sensor_info_store(struct kobject *kobj,
 	struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	char info_type_s[MAX_MD_NAME_LENGTH +1];
+	char info_type_s[MAX_MD_NAME_LENGTH + 1];
 	int len = 0, num = 0, val = 0, i = 0;
 	struct md_thermal_sensor_t *ts_info;
 
@@ -1273,23 +1276,27 @@ static ssize_t md_sensor_info_store(struct kobject *kobj,
 		return -EINVAL;
 	}
 
-	if (num <= 0) {
+	if (num <= 0 || num > MAX_MD_INFO_NUM) {
 		pr_info("%s: wrong input num=%d\n", __func__, num);
 		return -EINVAL;
 	}
 
 	buf += len;
 
+	mutex_lock(&md_info_lock);
 	if (!md_info_data.sensor_info) {
 		ts_info = devm_kcalloc(tm_data.dev, num,
 			sizeof(struct md_thermal_sensor_t), GFP_KERNEL);
-		if (!ts_info)
+		if (!ts_info) {
+			mutex_unlock(&md_info_lock);
 			return -ENOMEM;
+		}
 
 		md_info_data.sensor_info = ts_info;
 		md_info_data.sensor_num = num;
 	} else if (md_info_data.sensor_num != num) {
 		pr_info("%s: wrong sensor num=%d %d\n", __func__, md_info_data.sensor_num, num);
+		mutex_unlock(&md_info_lock);
 		return -EINVAL;
 	}
 
@@ -1300,6 +1307,7 @@ static ssize_t md_sensor_info_store(struct kobject *kobj,
 			ts_info[i].cur_temp = val;
 		}
 	}
+	mutex_unlock(&md_info_lock);
 
 	return count;
 }
@@ -1310,18 +1318,21 @@ static ssize_t md_sensor_info_show(struct kobject *kobj, struct kobj_attribute *
 	int len = 0, i;
 	struct md_thermal_sensor_t *ts_info;
 
-	len += snprintf(buf + len, PAGE_SIZE - len, "%d", md_info_data.sensor_num);
+	mutex_lock(&md_info_lock);
+	len += sysfs_emit_at(buf, len, "%d", md_info_data.sensor_num);
 
 	if (!md_info_data.sensor_info) {
-		len += snprintf(buf + len, PAGE_SIZE - len, "\n");
+		len += sysfs_emit_at(buf, len, "\n");
+		mutex_unlock(&md_info_lock);
 		return len;
 	}
 
 	ts_info = md_info_data.sensor_info;
 	for (i = 0; i < md_info_data.sensor_num; i++)
-		len += snprintf(buf + len, PAGE_SIZE - len, ",%d", ts_info[i].cur_temp);
+		len += sysfs_emit_at(buf, len, ",%d", ts_info[i].cur_temp);
 
-	len += snprintf(buf + len, PAGE_SIZE - len, "\n");
+	len += sysfs_emit_at(buf, len, "\n");
+	mutex_unlock(&md_info_lock);
 
 	return len;
 }
@@ -1339,7 +1350,9 @@ static ssize_t md_actuator_info_store(struct kobject *kobj,
 	}
 
 	if (strncmp(info_type_s, "a_ctl", 5) == 0) {
+		mutex_lock(&md_info_lock);
 		md_info_data.md_autonomous_ctrl = num;
+		mutex_unlock(&md_info_lock);
 		return count;
 	}
 
@@ -1349,24 +1362,28 @@ static ssize_t md_actuator_info_store(struct kobject *kobj,
 		return -EINVAL;
 	}
 
-	if (num <= 0) {
+	if (num <= 0 || num > MAX_MD_INFO_NUM) {
 		pr_info("%s: wrong input num=%d\n", __func__, num);
 		return -EINVAL;
 	}
 
 	buf += len;
 
+	mutex_lock(&md_info_lock);
 	if (!md_info_data.actuator_info) {
 		ta_info = devm_kcalloc(tm_data.dev, num,
 			sizeof(struct md_thermal_actuator_t), GFP_KERNEL);
-		if (!ta_info)
+		if (!ta_info) {
+			mutex_unlock(&md_info_lock);
 			return -ENOMEM;
+		}
 
 		md_info_data.actuator_info = ta_info;
 		md_info_data.actuator_num = num;
 	} else if (md_info_data.actuator_num != num) {
 		pr_info("%s: wrong actuator num=%d %d\n", __func__,
 			md_info_data.actuator_num, num);
+		mutex_unlock(&md_info_lock);
 		return -EINVAL;
 	}
 
@@ -1386,6 +1403,7 @@ static ssize_t md_actuator_info_store(struct kobject *kobj,
 			}
 		}
 	}
+	mutex_unlock(&md_info_lock);
 
 	return count;
 }
@@ -1396,20 +1414,23 @@ static ssize_t md_actuator_info_show(struct kobject *kobj, struct kobj_attribute
 	int len = 0, i;
 	struct md_thermal_actuator_t *ta_info;
 
-	len += snprintf(buf + len, PAGE_SIZE - len, "%d", md_info_data.md_autonomous_ctrl);
-	len += snprintf(buf + len, PAGE_SIZE - len, ",%d", md_info_data.actuator_num);
+	mutex_lock(&md_info_lock);
+	len += sysfs_emit_at(buf, len, "%d", md_info_data.md_autonomous_ctrl);
+	len += sysfs_emit_at(buf, len, ",%d", md_info_data.actuator_num);
 
 	if (!md_info_data.actuator_info) {
-		len += snprintf(buf + len, PAGE_SIZE - len, "\n");
+		len += sysfs_emit_at(buf, len, "\n");
+		mutex_unlock(&md_info_lock);
 		return len;
 	}
 
 	ta_info = md_info_data.actuator_info;
 	for (i = 0; i < md_info_data.actuator_num; i++)
-		len += snprintf(buf + len, PAGE_SIZE - len, ",%d,%d",
+		len += sysfs_emit_at(buf, len, ",%d,%d",
 			ta_info[i].cur_status, ta_info[i].max_status);
 
-	len += snprintf(buf + len, PAGE_SIZE - len, "\n");
+	len += sysfs_emit_at(buf, len, "\n");
+	mutex_unlock(&md_info_lock);
 
 	return len;
 }
@@ -1741,8 +1762,8 @@ static ssize_t pid_info_store(struct kobject *kobj,
 		return -EINVAL;
 	}
 
-	if (strncmp(cmd, "PID", 3) != 0) {
-		pr_info("%s: wrong info type=%s\n", __func__, cmd);
+	if (strncmp(cmd, "PID", 3) != 0 || num <= 0 || num > 64) {
+		pr_info("%s: wrong info type=%s num=%d\n", __func__, cmd, num);
 		return -EINVAL;
 	}
 
@@ -1752,6 +1773,8 @@ static ssize_t pid_info_store(struct kobject *kobj,
 	if (pid_info_data.pid_num != num && pid_data != NULL) {
 		devm_kfree(tm_data.dev, pid_data);
 		pid_data = NULL;
+		pid_info_data.pid_term_data = NULL;
+		pid_info_data.pid_num = 0;
 	}
 
 	if (!pid_data) {
@@ -1817,12 +1840,12 @@ static ssize_t user_vsensor0_store(struct kobject *kobj,
 	char name[32];
 	int len;
 
-	if (sscanf(buf, "%9s %d %s", cmd, &temp, name)
+	if (sscanf(buf, "%9s %d %31s", cmd, &temp, name)
 		== 3) {
 		if (strncmp(cmd, "U_VSENSOR", 9) == 0) {
 			u_vsensor0.temp = temp;
 			len = snprintf(u_vsensor0.user_vsensor_name, USER_VSENSOR_NAME, "%s", name);
-			if (len != USER_VSENSOR_NAME)
+			if (len < 0 || len >= USER_VSENSOR_NAME)
 				pr_info("user_vsensor_name write fail, %d\n", len);
 			return count;
 		}
@@ -1853,12 +1876,12 @@ static ssize_t user_vsensor1_store(struct kobject *kobj,
 	char name[32];
 	int len;
 
-	if (sscanf(buf, "%9s %d %s", cmd, &temp, name)
+	if (sscanf(buf, "%9s %d %31s", cmd, &temp, name)
 		== 3) {
 		if (strncmp(cmd, "U_VSENSOR", 9) == 0) {
 			u_vsensor1.temp = temp;
 			len = snprintf(u_vsensor1.user_vsensor_name, USER_VSENSOR_NAME, "%s", name);
-			if (len != USER_VSENSOR_NAME)
+			if (len < 0 || len >= USER_VSENSOR_NAME)
 				pr_info("user_vsensor_name write fail, %d\n", len);
 			return count;
 		}
@@ -1889,12 +1912,12 @@ static ssize_t user_vsensor2_store(struct kobject *kobj,
 	char name[32];
 	int len;
 
-	if (sscanf(buf, "%9s %d %s", cmd, &temp, name)
+	if (sscanf(buf, "%9s %d %31s", cmd, &temp, name)
 		== 3) {
 		if (strncmp(cmd, "U_VSENSOR", 9) == 0) {
 			u_vsensor2.temp = temp;
 			len = snprintf(u_vsensor2.user_vsensor_name, USER_VSENSOR_NAME, "%s", name);
-			if (len != USER_VSENSOR_NAME)
+			if (len < 0 || len >= USER_VSENSOR_NAME)
 				pr_info("user_vsensor_name write fail, %d\n", len);
 			return count;
 		}
@@ -1925,12 +1948,12 @@ static ssize_t user_vsensor3_store(struct kobject *kobj,
 	char name[32];
 	int len;
 
-	if (sscanf(buf, "%9s %d %s", cmd, &temp, name)
+	if (sscanf(buf, "%9s %d %31s", cmd, &temp, name)
 		== 3) {
 		if (strncmp(cmd, "U_VSENSOR", 9) == 0) {
 			u_vsensor3.temp = temp;
 			len = snprintf(u_vsensor3.user_vsensor_name, USER_VSENSOR_NAME, "%s", name);
-			if (len != USER_VSENSOR_NAME)
+			if (len < 0 || len >= USER_VSENSOR_NAME)
 				pr_info("user_vsensor_name write fail, %d\n", len);
 			return count;
 		}
@@ -1961,12 +1984,12 @@ static ssize_t user_vsensor4_store(struct kobject *kobj,
 	char name[32];
 	int len;
 
-	if (sscanf(buf, "%9s %d %s", cmd, &temp, name)
+	if (sscanf(buf, "%9s %d %31s", cmd, &temp, name)
 		== 3) {
 		if (strncmp(cmd, "U_VSENSOR", 9) == 0) {
 			u_vsensor4.temp = temp;
 			len = snprintf(u_vsensor4.user_vsensor_name, USER_VSENSOR_NAME, "%s", name);
-			if (len != USER_VSENSOR_NAME)
+			if (len < 0 || len >= USER_VSENSOR_NAME)
 				pr_info("user_vsensor_name write fail, %d\n", len);
 			return count;
 		}
@@ -1997,12 +2020,12 @@ static ssize_t user_vsensor5_store(struct kobject *kobj,
 	char name[32];
 	int len;
 
-	if (sscanf(buf, "%9s %d %s", cmd, &temp, name)
+	if (sscanf(buf, "%9s %d %31s", cmd, &temp, name)
 		== 3) {
 		if (strncmp(cmd, "U_VSENSOR", 9) == 0) {
 			u_vsensor5.temp = temp;
 			len = snprintf(u_vsensor5.user_vsensor_name, USER_VSENSOR_NAME, "%s", name);
-			if (len != USER_VSENSOR_NAME)
+			if (len < 0 || len >= USER_VSENSOR_NAME)
 				pr_info("user_vsensor_name write fail, %d\n", len);
 			return count;
 		}
@@ -2127,6 +2150,9 @@ static ssize_t emul_temp_write(struct file *flip,
 	char *buf;
 	char target[11];
 
+	if (cnt == 0 || cnt > PAGE_SIZE)
+		return -EINVAL;
+
 	buf = kzalloc(cnt + 1, GFP_KERNEL);
 	if (buf == NULL)
 		return -ENOMEM;
@@ -2224,6 +2250,9 @@ static ssize_t cpu_cooler_write(struct file *flip,
 	int ret, len, i;
 	char *buf;
 	int values[CPU_COOLER_THERMAL_SRAM_LEN] = { 0 };
+
+	if (cnt == 0 || cnt > PAGE_SIZE)
+		return -EINVAL;
 
 	buf = kzalloc(cnt + 1, GFP_KERNEL);
 	if (buf == NULL)

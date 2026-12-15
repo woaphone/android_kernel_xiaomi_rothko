@@ -177,7 +177,7 @@ static void *mtk_hcp_vb2_vaddr(struct vb2_buffer *vb, void *buf_priv)
 	if (buf->db_attach) {
 		struct iosys_map map;
 
-		if (!dma_buf_vmap(buf->db_attach->dmabuf, &map))
+		if (!dma_buf_vmap_unlocked(buf->db_attach->dmabuf, &map))
 			buf->vaddr = map.vaddr;
 
 		return buf->vaddr;
@@ -246,7 +246,7 @@ static int mtk_hcp_vb2_map_dmabuf(void *mem_priv)
 	}
 
 	/* get the associated scatterlist for this buffer */
-	sgt = dma_buf_map_attachment(buf->db_attach, buf->dma_dir);
+	sgt = dma_buf_map_attachment_unlocked(buf->db_attach, buf->dma_dir);
 	if (IS_ERR(sgt)) {
 		pr_err("Error getting dmabuf scatterlist\n");
 		return -EINVAL;
@@ -257,7 +257,7 @@ static int mtk_hcp_vb2_map_dmabuf(void *mem_priv)
 	if (contig_size < buf->size) {
 		pr_err("contiguous chunk is too small %lu/%lu\n",
 		       contig_size, buf->size);
-		dma_buf_unmap_attachment(buf->db_attach, sgt, buf->dma_dir);
+		dma_buf_unmap_attachment_unlocked(buf->db_attach, sgt, buf->dma_dir);
 		return -EFAULT;
 	}
 
@@ -285,10 +285,10 @@ static void mtk_hcp_vb2_unmap_dmabuf(void *mem_priv)
 	}
 
 	if (buf->vaddr) {
-		dma_buf_vunmap(buf->db_attach->dmabuf, &map);
+		dma_buf_vunmap_unlocked(buf->db_attach->dmabuf, &map);
 		buf->vaddr = NULL;
 	}
-	dma_buf_unmap_attachment(buf->db_attach, sgt, buf->dma_dir);
+	dma_buf_unmap_attachment_unlocked(buf->db_attach, sgt, buf->dma_dir);
 
 	buf->dma_addr = 0;
 	buf->dma_sgt = NULL;
@@ -1791,7 +1791,8 @@ static long mtk_hcp_ioctl(struct file *file, unsigned int cmd,
 
 	switch (cmd) {
 	case HCP_GET_OBJECT:
-		(void)copy_from_user(&data, (void *)arg, sizeof(struct packet));
+		if (copy_from_user(&data, (void *)arg, sizeof(struct packet)))
+			return -EFAULT;
 		if (data.count > IPI_MAX_BUFFER_COUNT || data.count < 0) {
 			dev_info(hcp_dev->dev, "Get_OBJ # of buf:%u in cmd:%d exceed %u",
 				data.count, cmd, IPI_MAX_BUFFER_COUNT);
@@ -1805,8 +1806,9 @@ static long mtk_hcp_ioctl(struct file *file, unsigned int cmd,
 				dev_info(hcp_dev->dev, "Get_OBJ buf[%u] is NULL", index);
 				return -EINVAL;
 			}
-			(void)copy_from_user((void *)&buffer, (void *)data.buffer[index],
-				sizeof(struct share_buf));
+			if (copy_from_user((void *)&buffer, (void *)data.buffer[index],
+				sizeof(struct share_buf)))
+				return -EFAULT;
 			if (buffer.info.cmd == HCP_COMPLETE) {
 				module_notify(hcp_dev, &buffer);
 				module_wake_up(hcp_dev, &buffer);
@@ -1823,39 +1825,45 @@ static long mtk_hcp_ioctl(struct file *file, unsigned int cmd,
 		while (chan_pool_available(hcp_dev, MODULE_IMG)) {
 			if (index >= IPI_MAX_BUFFER_COUNT)
 				break;
+			if (data.buffer[index] == NULL)
+				break;
 
 			msg = chan_pool_get(hcp_dev, MODULE_IMG);
 			if (msg != NULL) {
-				ret = copy_to_user((void *)data.buffer[index++], &msg->user_obj,
+				ret = copy_to_user((void *)data.buffer[index], &msg->user_obj,
 					(unsigned long)sizeof(struct share_buf));
-
-				 //dev_info(hcp_dev->dev, "copy to user, index(%d)",
-				 //	index);
 
 				spin_lock_irqsave(&hcp_dev->msglock, flag);
 				list_add_tail(&msg->entry, &hcp_dev->msg_list);
 				spin_unlock_irqrestore(&hcp_dev->msglock, flag);
 				wake_up(&hcp_dev->msg_wq);
+				if (ret)
+					return -EFAULT;
+				index++;
 			} else {
 				dev_info(hcp_dev->dev, "can't get msg from chan_pool");
+				break;
 			}
 		}
 
-		put_user(index, (int32_t *)(arg + offsetof(struct packet, count)));
+		if (put_user(index, (int32_t *)(arg + offsetof(struct packet, count))))
+			return -EFAULT;
 		ret = chan_pool_available(hcp_dev, MODULE_IMG);
-		put_user(ret, (bool *)(arg + offsetof(struct packet, more)));
-		//ret = mtk_hcp_get_data(hcp_dev, arg);
+		if (put_user(ret, (bool *)(arg + offsetof(struct packet, more))))
+			return -EFAULT;
 
 		ret = 0;
 		break;
 	case HCP_COMPLETE:
-		(void)copy_from_user(&buffer, (void *)arg, sizeof(struct share_buf));
+		if (copy_from_user(&buffer, (void *)arg, sizeof(struct share_buf)))
+			return -EFAULT;
 		module_notify(hcp_dev, &buffer);
 		module_wake_up(hcp_dev, &buffer);
 		ret = 0;
 		break;
 	case HCP_NOTIFY:
-		(void)copy_from_user(&buffer, (void *)arg, sizeof(struct share_buf));
+		if (copy_from_user(&buffer, (void *)arg, sizeof(struct share_buf)))
+			return -EFAULT;
 		module_notify(hcp_dev, &buffer);
 		ret = 0;
 		break;
@@ -1951,9 +1959,11 @@ struct mtk_hcp_streaming_reserve_mblock *mblock = NULL;
 					mblock[id].size,
 					O_RDWR | O_CLOEXEC,
 					DMA_HEAP_VALID_HEAP_FLAGS);
+				dma_heap_put(pdma_heap);
 				if (IS_ERR(mblock[id].d_buf)) {
 					pr_info("dma_heap_buffer_alloc fail :%ld\n",
 					PTR_ERR(mblock[id].d_buf));
+					mblock[id].d_buf = NULL;
 					return -1;
 				}
 				mtk_dma_buf_set_name(mblock[id].d_buf, mblock[id].name);
@@ -1963,28 +1973,56 @@ struct mtk_hcp_streaming_reserve_mblock *mblock = NULL;
 				if (IS_ERR(attach)) {
 					pr_info("dma_buf_attach fail :%ld\n",
 					PTR_ERR(attach));
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
 					return -1;
 				}
 
-				mblock[id].sgt = dma_buf_map_attachment(attach, DMA_TO_DEVICE);
+				mblock[id].sgt = dma_buf_map_attachment_unlocked(attach, DMA_TO_DEVICE);
 				sgt = mblock[id].sgt;
 				if (IS_ERR(sgt)) {
 					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
 					pr_info("dma_buf_map_attachment fail sgt:%ld\n",
 					PTR_ERR(sgt));
 					return -1;
 				}
 				mblock[id].start_phys = sg_dma_address(sgt->sgl);
 				mblock[id].start_dma = mblock[id].start_phys;
-				ret = dma_buf_vmap(mblock[id].d_buf, &map);
+				ret = dma_buf_vmap_unlocked(mblock[id].d_buf, &map);
 				if (ret) {
 					pr_info("sg_dma_address fail\n");
+					dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_TO_DEVICE);
+					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
 					return ret;
 				}
+				mblock[id].map = map;
 				mblock[id].start_virt = (void *)map.vaddr;
 				get_dma_buf(mblock[id].d_buf);
 				mblock[id].fd =
 					dma_buf_fd(mblock[id].d_buf, O_RDWR | O_CLOEXEC);
+				if (mblock[id].fd < 0) {
+					ret = mblock[id].fd;
+					dma_buf_put(mblock[id].d_buf);
+					dma_buf_vunmap_unlocked(mblock[id].d_buf, &mblock[id].map);
+					iosys_map_clear(&mblock[id].map);
+					dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_TO_DEVICE);
+					dma_buf_detach(mblock[id].d_buf, attach);
+					dma_buf_put(mblock[id].d_buf);
+					mblock[id].start_virt = NULL;
+					mblock[id].d_buf = NULL;
+					mblock[id].attach = NULL;
+					mblock[id].sgt = NULL;
+					return ret;
+				}
 				break;
 			}
 		} else {
@@ -2023,15 +2061,22 @@ struct mtk_hcp_streaming_reserve_mblock *mblock = NULL;
 		if (mblock[id].is_dma_buf) {
 			switch (id) {
 			default:
-				/* free va */
-				dma_buf_vunmap(mblock[id].d_buf,
-				mblock[id].start_virt);
-				/* free iova */
-				dma_buf_unmap_attachment(mblock[id].attach,
-				mblock[id].sgt, DMA_TO_DEVICE);
-				dma_buf_detach(mblock[id].d_buf,
-				mblock[id].attach);
-				dma_buf_put(mblock[id].d_buf);
+				if (mblock[id].d_buf) {
+					/* free va */
+					if (!iosys_map_is_null(&mblock[id].map)) {
+						dma_buf_vunmap_unlocked(mblock[id].d_buf,
+							&mblock[id].map);
+						iosys_map_clear(&mblock[id].map);
+					}
+					/* free iova */
+					if (mblock[id].attach && mblock[id].sgt)
+						dma_buf_unmap_attachment_unlocked(mblock[id].attach,
+							mblock[id].sgt, DMA_TO_DEVICE);
+					if (mblock[id].attach)
+						dma_buf_detach(mblock[id].d_buf,
+							mblock[id].attach);
+					dma_buf_put(mblock[id].d_buf);
+				}
 				// close fd in user space driver, you can't close fd in kernel site
 				// dma_heap_buffer_free(mblock[id].d_buf);
 				//dma_buf_put(my_dma_buf);

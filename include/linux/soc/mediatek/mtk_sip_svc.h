@@ -53,4 +53,11 @@
 #define MTK_SIP_KERNEL_CCU_CONTROL	MTK_SIP_SMC_CMD(0x52A)
 #define MTK_SIP_KERNEL_DAPC_CAM_CONTROL	MTK_SIP_SMC_CMD(0x52D)
 
+/* MT6989 SPM s2idle readiness gate. */
+#ifdef CONFIG_MTK_ROTHKO_LPM
+bool mt6989_lpm_s2idle_allowed(void);
+#else
+static inline bool mt6989_lpm_s2idle_allowed(void) { return true; }
+#endif
+
 #endif

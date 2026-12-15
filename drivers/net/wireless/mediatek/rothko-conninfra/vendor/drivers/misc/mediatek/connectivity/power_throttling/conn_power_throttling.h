@@ -78,6 +78,7 @@ struct conn_pwr_update_info {
 	enum conn_pwr_arb_reason reason;
 	enum conn_pwr_drv_type   drv;
 	enum conn_pwr_drv_status status;
+	int thermal_level;
 };
 
 enum conn_pwr_event_type {

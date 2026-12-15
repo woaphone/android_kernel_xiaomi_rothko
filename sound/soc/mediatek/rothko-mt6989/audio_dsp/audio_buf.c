@@ -615,8 +615,18 @@ EXPORT_SYMBOL(RingBuf_copyFromUserLinear);
 int ringbuf_copyto_user_linear(struct iov_iter *buf, struct RingBuf *ring,
                              unsigned int count)
 {
-	unsigned int first = min_t(unsigned int, count,
-				  ring->pBufEnd - ring->pRead);
+	unsigned int first;
+
+	if (count == 0)
+		return 0;
+
+	if (RingBuf_getDataCount(ring) < count) {
+		AUD_LOG_D("RingBuf_getDataCount(ring) %d < count %u\n",
+			  RingBuf_getDataCount(ring), count);
+		return -EINVAL;
+	}
+
+	first = min_t(unsigned int, count, ring->pBufEnd - ring->pRead);
 
 	if (copy_to_iter(ring->pRead, first, buf) != first)
 		return -EFAULT;

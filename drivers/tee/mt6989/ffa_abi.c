@@ -29,6 +29,7 @@
 #include "optee_private.h"
 #include "optee_ffa.h"
 #include "optee_rpc_cmd.h"
+#include "tui_notify.h"
 
 /*
  * This file implement the FF-A ABI used when communicating with secure world
@@ -370,6 +371,9 @@ static int optee_ffa_shm_register(struct tee_context *ctx, struct tee_shm *shm,
 	};
 	struct sg_table sgt;
 	int rc;
+
+	if (ctx->teedev == optee->supp_teedev)
+		return -EACCES;
 
 	rc = optee_check_mem_type(start, num_pages);
 	if (rc)
@@ -730,11 +734,11 @@ static int optee_ffa_yielding_call(struct tee_context *ctx,
  }
  set_user_nice(current, MIN_NICE);
  for (;;) {
-  pr_info_ratelimited("mitee: pid %d cpu %d FF-A send %#lx x1 %#lx x2 %#lx x3 %#lx x4 %#lx\n",
+  pr_debug("mitee: pid %d cpu %d FF-A send %#lx x1 %#lx x2 %#lx x3 %#lx x4 %#lx\n",
                       current->pid, raw_smp_processor_id(), data->data0,
                       data->data1, data->data2, data->data3, data->data4);
   rc = dev->ops->msg_ops->sync_send_receive(dev, data);
-  pr_info_ratelimited("mitee: pid %d cpu %d FF-A return %d status %#lx rpc %lu x2 %#lx x3 %#lx x4 %#lx\n",
+  pr_debug("mitee: pid %d cpu %d FF-A return %d status %#lx rpc %lu x2 %#lx x3 %#lx x4 %#lx\n",
                       current->pid, raw_smp_processor_id(), rc, data->data0,
                       data->data1, data->data2, data->data3, data->data4);
   if (rc)
@@ -745,7 +749,9 @@ static int optee_ffa_yielding_call(struct tee_context *ctx,
     rc = -EIO;
     break;
    }
+   mutex_unlock(&mitee_call_mutex);
    optee_cq_wait_for_completion(&optee->call_queue, &waiter);
+   mutex_lock(&mitee_call_mutex);
    *data = request;
    continue;
   }
@@ -756,11 +762,15 @@ static int optee_ffa_yielding_call(struct tee_context *ctx,
   if (!data->data1)
    break;
   if (!rpc_cpu_bound && data->data2 < nr_cpu_ids &&
-      cpu_online(data->data2)) {
+      cpu_online(data->data2) && !(current->flags & PF_NO_SETAFFINITY)) {
    rc = set_cpus_allowed_ptr(current, cpumask_of(data->data2));
-   if (rc)
-    break;
-   rpc_cpu_bound = true;
+   if (rc) {
+    pr_warn_ratelimited("mitee: pid %d bind RPC cpu %lu failed: %d\n",
+                        current->pid, data->data2, rc);
+    rc = 0;
+   } else {
+    rpc_cpu_bound = true;
+   }
   }
   switch (data->data1) {
   case 3: /* Allocate RPC message buffer; return physical address and cookie. */
@@ -772,12 +782,15 @@ static int optee_ffa_yielding_call(struct tee_context *ctx,
     rc = tee_shm_get_pa(shm, 0, &pa);
     if (rc) {
      tee_shm_free(shm);
-     break;
+     data->data3 = 0;
+     data->data4 = 0;
+     rc = 0;
+    } else {
+     data->data3 = pa;
+     data->data4 = (unsigned long)shm;
+     pr_debug("mitee: pid %d RPC buffer size %zu pa %pa cookie %px\n",
+                         current->pid, shm->size, &pa, shm);
     }
-    data->data3 = pa;
-    data->data4 = (unsigned long)shm;
-    pr_info_ratelimited("mitee: pid %d RPC buffer size %zu pa %pa cookie %px\n",
-                        current->pid, shm->size, &pa, shm);
    }
    data->data1 = 3;
    break;
@@ -794,7 +807,7 @@ static int optee_ffa_yielding_call(struct tee_context *ctx,
     rc = PTR_ERR(rpc_arg);
     break;
    }
-   pr_info_ratelimited("mitee: pid %d RPC command %u enter\n",
+   pr_debug("mitee: pid %d RPC command %u enter\n",
                        current->pid, rpc_arg->cmd);
    rpc_arg->ret_origin = TEEC_ORIGIN_COMMS;
    if (rpc_arg->cmd == OPTEE_RPC_CMD_SHM_ALLOC) {
@@ -837,7 +850,9 @@ static int optee_ffa_yielding_call(struct tee_context *ctx,
      u64 type = rpc_arg->params[0].u.value.a;
 
      shm = (struct tee_shm *)(unsigned long)rpc_arg->params[0].u.value.b;
-     if (!type) {
+     if (!shm) {
+      rpc_arg->ret = TEEC_ERROR_BAD_PARAMETERS;
+     } else if (!type) {
       optee_rpc_cmd_free_suppl(ctx, shm);
       rpc_arg->ret = TEEC_SUCCESS;
      } else if (type == 1 || type == 2) {
@@ -869,7 +884,8 @@ static int optee_ffa_yielding_call(struct tee_context *ctx,
  }
 out_call:
  optee_cq_wait_final(&optee->call_queue, &waiter);
- set_cpus_allowed_ptr(current, saved);
+ if (!(current->flags & PF_NO_SETAFFINITY))
+  set_cpus_allowed_ptr(current, saved);
  set_user_nice(current, saved_nice);
  mutex_unlock(&mitee_call_mutex);
  free_cpumask_var(saved);
@@ -1202,10 +1218,41 @@ static const struct optee_ops optee_ffa_ops = {
 	.reclaim_protmem = optee_ffa_reclaim_protmem,
 };
 
+static int mitee_ffa_tui_notify_send(void *ctx, u32 cmd, u64 bits)
+{
+	struct optee *optee = ctx;
+	struct ffa_device *ffa_dev;
+	struct ffa_send_direct_data data = {
+		.data0 = cmd,
+		.data1 = bits,
+	};
+	int rc;
+
+	if (!optee || !optee->ffa.ffa_dev)
+		return -ENODEV;
+
+	ffa_dev = optee->ffa.ffa_dev;
+	rc = ffa_dev->ops->msg_ops->sync_send_receive(ffa_dev, &data);
+	if (rc)
+		return rc;
+	if ((u32)data.data0 != TEEC_SUCCESS)
+		return -EIO;
+	return 0;
+}
+
+static struct mtk_tui_notify_transport mitee_ffa_tui_transport = {
+	.owner = THIS_MODULE,
+	.connect = mitee_ffa_tui_notify_send,
+	.signal = mitee_ffa_tui_notify_send,
+};
+
 static void optee_ffa_remove(struct ffa_device *ffa_dev)
 {
 	struct optee *optee = ffa_dev_get_drvdata(ffa_dev);
 	u32 bottom_half_id = optee->ffa.bottom_half_value;
+
+	mtk_tui_notify_transport_unregister();
+	mitee_ffa_tui_transport.ctx = NULL;
 
 	if (bottom_half_id != U32_MAX) {
 		ffa_dev->ops->notifier_ops->notify_relinquish(ffa_dev,
@@ -1451,6 +1498,12 @@ static int optee_ffa_probe(struct ffa_device *ffa_dev)
 	optee->rpmb_intf.notifier_call = optee_rpmb_intf_rdev;
 	blocking_notifier_chain_register(&optee_rpmb_intf_added,
 					 &optee->rpmb_intf);
+
+	mitee_ffa_tui_transport.ctx = optee;
+	rc = mtk_tui_notify_transport_register(&mitee_ffa_tui_transport);
+	if (rc)
+		pr_warn("Failed to register FF-A TUI notify transport: %d\n", rc);
+
 	pr_info("initialized driver\n");
 	return 0;
 
@@ -1476,6 +1529,7 @@ err_unreg_teedev:
 	tee_device_unregister(optee->teedev);
 err_free_shm_pool:
 	tee_shm_pool_free(pool);
+	memunmap(optee->ffa.shm_va);
 err_free_optee:
 	kfree(optee);
 	return rc;

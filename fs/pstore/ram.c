@@ -114,6 +114,7 @@ static bool ramoops_rothko_registered;
 
 #if defined(CONFIG_DRM_ROTHKO_N12) && defined(CONFIG_PSTORE_CONSOLE) && \
     defined(CONFIG_PSTORE_RAM)
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 static DEFINE_RAW_SPINLOCK(rothko_stage_lock);
 static struct persistent_ram_zone *rothko_stage_zone;
 
@@ -141,6 +142,13 @@ void rothko_pstore_suspend_stage(unsigned int attempt, const char *stage, int st
 	}
 	raw_spin_unlock_irqrestore(&rothko_stage_lock, flags);
 }
+#else
+static inline void rothko_pstore_set_stage_zone(struct persistent_ram_zone *zone) { }
+
+void rothko_pstore_suspend_stage(unsigned int attempt, const char *stage, int status)
+{
+}
+#endif
 #else
 static inline void rothko_pstore_set_stage_zone(struct persistent_ram_zone *zone) { }
 #endif

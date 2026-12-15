@@ -723,16 +723,19 @@ static int seninf_core_pm_runtime_disable(struct seninf_core *core)
 
 static int seninf_core_pm_runtime_get_sync(struct seninf_core *core)
 {
-	int i;
+	int i, j;
 	int ret = 0;
 
 	if (core->pm_domain_cnt == 1) {
 #ifndef REDUCE_KO_DEPENDANCY_FOR_SMT
 		mtk_mmdvfs_enable_vcp(true, VCP_PWR_USR_SENIF);
 #endif
-		ret = pm_runtime_get_sync(core->dev);
+		ret = pm_runtime_resume_and_get(core->dev);
 		if (ret < 0) {
-			dev_info(core->dev, "pm_runtime_get_sync(fail),ret(%d)\n", ret);
+			dev_info(core->dev, "pm_runtime_resume_and_get(fail),ret(%d)\n", ret);
+#ifndef REDUCE_KO_DEPENDANCY_FOR_SMT
+			mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_SENIF);
+#endif
 			return ret;
 		}
 	} else if (core->pm_domain_cnt > 1) {
@@ -744,11 +747,22 @@ static int seninf_core_pm_runtime_get_sync(struct seninf_core *core)
 #ifndef REDUCE_KO_DEPENDANCY_FOR_SMT
 				mtk_mmdvfs_enable_vcp(true, VCP_PWR_USR_SENIF);
 #endif
-				ret = pm_runtime_get_sync(core->pm_domain_devs[i]);
+				ret = pm_runtime_resume_and_get(core->pm_domain_devs[i]);
 				if (ret < 0) {
 					dev_info(core->dev,
-						"pm_runtime_get_sync(fail),ret(%d)\n",
+						"pm_runtime_resume_and_get(fail),ret(%d)\n",
 						ret);
+#ifndef REDUCE_KO_DEPENDANCY_FOR_SMT
+					mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_SENIF);
+#endif
+					for (j = i - 1; j >= 0; j--) {
+						if (core->pm_domain_devs[j]) {
+							pm_runtime_put_sync(core->pm_domain_devs[j]);
+#ifndef REDUCE_KO_DEPENDANCY_FOR_SMT
+							mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_SENIF);
+#endif
+						}
+					}
 					return ret;
 				}
 			}
@@ -1158,11 +1172,10 @@ static int seninf_core_probe(struct platform_device *pdev)
 
 	/* clk node get */
 	for (i = 0; i < CLK_MAXCNT; i++) {
-		core->clk[i] = devm_clk_get(dev, clk_names[i]);
+		core->clk[i] = devm_clk_get_optional(dev, clk_names[i]);
 		if (IS_ERR(core->clk[i])) {
 			dev_err(dev, "%s: failed to get %s\n", __func__, clk_names[i]);
 			core->clk[i] = NULL;
-			//return -EINVAL;
 		}
 	}
 
@@ -1832,11 +1845,12 @@ static int get_buffered_pixel_rate(struct seninf_ctx *ctx,
 
 	memset(&fi, 0, sizeof(fi));
 	fi.pad = sd_pad_idx;
-	fi.reserved[0] = V4L2_SUBDEV_FORMAT_ACTIVE;
+	fi.which = V4L2_SUBDEV_FORMAT_ACTIVE;
 	ret = v4l2_subdev_call(sd, pad, get_frame_interval, NULL, &fi);
-	if (ret) {
-		dev_info(ctx->dev, "no g_frame_interval in %s\n", sd->name);
-		return ret;
+	if (ret || !fi.interval.numerator || !fi.interval.denominator) {
+		dev_info(ctx->dev, "invalid frame interval %u/%u in %s, ret=%d\n",
+			 fi.interval.numerator, fi.interval.denominator, sd->name, ret);
+		return ret ? ret : -EINVAL;
 	}
 
 	ctrl = v4l2_ctrl_find(sd->ctrl_handler, V4L2_CID_HBLANK);
@@ -2173,6 +2187,9 @@ static int seninf_csi_s_stream(struct v4l2_subdev *sd, int enable)
 		ret = config_hw_csi(ctx);
 		if (ret) {
 			dev_info(ctx->dev, "config_seninf_hw ret %d\n", ret);
+			seninf_dfs_set(ctx, 0);
+			g_seninf_ops->_poweroff(ctx);
+			pm_runtime_put_sync(ctx->dev);
 			return ret;
 		}
 
@@ -2227,7 +2244,10 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct seninf_ctx *ctx = sd_to_ctx(sd);
 	struct seninf_core *core = ctx->core;
-	int i;
+	int i, ret;
+	bool csi_was_on = ctx->csi_streaming;
+	bool sensor_started_early = csi_was_on && !ctx->streaming &&
+		ctx->sensor_sd && v4l2_subdev_is_streaming(ctx->sensor_sd);
 	bool pad_inited = false;
 #ifdef INIT_DESKEW_DEBUG
 	int deskew_dump_idx;
@@ -2251,7 +2271,9 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		core->aov_abnormal_init_flag = 0;
 	}
 
-	seninf_csi_s_stream(sd, enable);
+	ret = seninf_csi_s_stream(sd, enable);
+	if (ret)
+		return ret;
 
 	/* avoid stream on when pad2cam is not set, it will cont stream on after set camtg */
 	if (enable && !ctx->is_aov_real_sensor) {
@@ -2265,7 +2287,11 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 			dev_info(ctx->dev,
 				 "[%s] pad_inited(%d)\n", __func__, pad_inited);
 			// stream on sensor while csi streamed
-			stream_sensor(ctx, enable);
+			if (sensor_started_early || ctx->streaming || ctx->is_test_model)
+				return 0;
+			ret = stream_sensor(ctx, enable);
+			if (ret)
+				goto fail_stream_on;
 			return 0;
 		}
 	}
@@ -2277,6 +2303,8 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		if (!enable) {
 			// ensure forget cammux setting
 			mtk_cam_seninf_forget_camtg_setting(ctx);
+			if (sensor_started_early && !ctx->csi_streaming)
+				return stream_sensor(ctx, false);
 		}
 		return 0;
 	}
@@ -2305,7 +2333,9 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 			g_seninf_ops->_set_all_cam_mux_vsync_irq(ctx, 1);
 			dev_info(ctx->dev, "vsync irq enabled\n");
 		}
-		mtk_cam_seninf_s_stream_mux(ctx);
+		ret = mtk_cam_seninf_s_stream_mux(ctx);
+		if (ret)
+			goto fail_stream_on;
 		// notify_fsync_listen_target(ctx);
 	}
 
@@ -2315,7 +2345,10 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 #endif /*INIT_DESKEW_DEBUG*/
 
 	// stream on sensor after mux set
-	stream_sensor(ctx, enable);
+	if (!sensor_started_early)
+		ret = stream_sensor(ctx, enable);
+	if (ret && enable)
+		goto fail_stream_on;
 
 #ifdef INIT_DESKEW_DEBUG
 	//read initdeskew irq
@@ -2363,7 +2396,14 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	ctx->core->seamless_vsync_debug_en = false;
 	ctx->set_abort_flag = false;
 
-	return 0;
+	return ret;
+
+fail_stream_on:
+	if (!csi_was_on) {
+		seninf_csi_s_stream(sd, 0);
+		mtk_cam_seninf_forget_camtg_setting(ctx);
+	}
+	return ret;
 }
 
 static int s_update_isp_clk_en(struct seninf_ctx *ctx, void *arg)
@@ -2683,6 +2723,12 @@ static int mtk_cam_seninf_set_ctrl(struct v4l2_ctrl *ctrl)
 		switch (s_stream_ctrl->stream_mode) {
 		case AOV_TEST_MODEL:
 			if (s_stream_ctrl->enable) {
+				if (!IS_ENABLED(CONFIG_MTK_AOV)) {
+					dev_info_ratelimited(ctx->dev,
+						"[%s] AOV backend unavailable, refusing AOV test stream on\n",
+						__func__);
+					return -EOPNOTSUPP;
+				}
 				if (ctx->streaming) {
 					dev_info(ctx->dev,
 						"[%s] sensor still streaming on!\n", __func__);
@@ -2706,6 +2752,12 @@ static int mtk_cam_seninf_set_ctrl(struct v4l2_ctrl *ctrl)
 			break;
 		case AOV_REAL_SENSOR:
 			if (s_stream_ctrl->enable) {
+				if (!IS_ENABLED(CONFIG_MTK_AOV)) {
+					dev_info_ratelimited(ctx->dev,
+						"[%s] AOV backend unavailable, refusing AOV real sensor stream on\n",
+						__func__);
+					return -EOPNOTSUPP;
+				}
 				if (ctx->streaming) {
 					dev_info(ctx->dev,
 						"[%s] sensor still streaming on!\n", __func__);
@@ -3726,13 +3778,13 @@ static int runtime_resume(struct device *dev)
 	struct seninf_ctx *ctx = dev_get_drvdata(dev);
 	struct seninf_core *core = ctx->core;
 	unsigned int i = 0;
+	int enabled_clks = 0;
 	int ret = 0;
 	struct seninf_vc *vc = mtk_cam_seninf_get_vc_by_pad(ctx, PAD_SRC_RAW0);
 	struct seninf_vc *vc1 = mtk_cam_seninf_get_vc_by_pad(ctx, PAD_SRC_RAW_EXT0);
 	int bit_per_pixel = 10;
 	u64 data_rate = 0;
 	unsigned long flags;
-
 
 	mutex_lock(&core->mutex);
 
@@ -3751,8 +3803,7 @@ static int runtime_resume(struct device *dev)
 			ret = seninf_core_pm_runtime_get_sync(core);
 			if (ret < 0) {
 				seninf_logi(ctx, "seninf_core_pm_runtime_get_sync(fail),ret(%d)\n", ret);
-				mutex_unlock(&core->mutex);
-				return ret;
+				goto err_refcnt;
 			}
 			seninf_logd(ctx, "seninf_core_pm_runtime_get_sync(success),ret(%d)\n", ret);
 			/*
@@ -3766,14 +3817,15 @@ static int runtime_resume(struct device *dev)
 						seninf_logi(ctx,
 							"clk_prepare_enable clk[%u]:%s(fail),ret(%d)\n",
 							i, clk_names[i], ret);
-						mutex_unlock(&core->mutex);
-						return ret;
+						enabled_clks = i;
+						goto err_disable_clks;
 					}
 					seninf_logd(ctx,
 						"clk_prepare_enable clk[%u]:%s(success),ret(%d)\n",
 						i, clk_names[i], ret);
 				}
 			}
+			enabled_clks = CLK_TOP_SENINF;
 			/* one of the source clk of TSREC */
 			if (core->clk[CLK_TOP_CAMTM]) {
 				ret = clk_prepare_enable(core->clk[CLK_TOP_CAMTM]);
@@ -3781,8 +3833,7 @@ static int runtime_resume(struct device *dev)
 					seninf_logi(ctx,
 						"clk_prepare_enable clk[CLK_TOP_CAMTM:%u]:%s(fail),ret(%d)\n",
 						CLK_TOP_CAMTM, clk_names[CLK_TOP_CAMTM], ret);
-					mutex_unlock(&core->mutex);
-					return ret;
+					goto err_disable_clks;
 				}
 				seninf_logd(ctx,
 					"clk_prepare_enable clk[CLK_TOP_CAMTM:%u]:%s(success),ret(%d)\n",
@@ -3813,14 +3864,13 @@ static int runtime_resume(struct device *dev)
 			seninf_logi(ctx,
 				"please check data rate(%llu),mipi pixel rate(%lld),bit_per_pixel(%d),num_data_lanes(%d)\n",
 				data_rate, ctx->mipi_pixel_rate, bit_per_pixel, ctx->num_data_lanes);
-			mutex_unlock(&core->mutex);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto err_disable_tsrec;
 		}
 		ret = set_vcore_power(ctx, data_rate);
 		if (ret) {
 			seninf_logi(ctx, "set_vcore_power(fail),ret(%d)\n", ret);
-			mutex_unlock(&core->mutex);
-			return -EINVAL;
+			goto err_disable_tsrec;
 		} else {
 			if (!IS_ERR(core->dvfsrc_vcore_power))
 				seninf_logd(ctx,
@@ -3828,16 +3878,15 @@ static int runtime_resume(struct device *dev)
 					regulator_get_voltage(core->dvfsrc_vcore_power), ret);
 			else {
 				seninf_logi(ctx, "core->dvfsrc_vcore_power == NULL\n");
-				mutex_unlock(&core->mutex);
-				return -EINVAL;
+				ret = -EINVAL;
+				goto err_disable_csi_clk;
 			}
 		}
 		/* enable camtg_sel as phya clk */
 		ret = enable_phya_clk(ctx);
 		if (ret < 0) {
 			seninf_logi(ctx, "enable_phya_clk(fail),ret(%d)\n", ret);
-			mutex_unlock(&core->mutex);
-			return ret;
+			goto err_disable_csi_clk;
 		}
 
 		spin_lock_irqsave(&core->spinlock_irq, flags);
@@ -3861,6 +3910,30 @@ static int runtime_resume(struct device *dev)
 
 	mutex_unlock(&core->mutex);
 
+	return ret;
+
+err_disable_csi_clk:
+	if (ctx->clk_index >= CLK_TOP_SENINF && ctx->clk_index <= CLK_TOP_SENINF5 &&
+	    core->clk[ctx->clk_index])
+		clk_disable_unprepare(core->clk[ctx->clk_index]);
+err_disable_tsrec:
+	if (core->refcnt == 1 && core->clk[CLK_TOP_CAMTM]) {
+		mtk_cam_seninf_tsrec_timer_enable(0);
+		clk_disable_unprepare(core->clk[CLK_TOP_CAMTM]);
+	}
+err_disable_clks:
+	if (core->refcnt == 1) {
+		int j;
+
+		for (j = enabled_clks - 1; j >= 0; --j) {
+			if (core->clk[j])
+				clk_disable_unprepare(core->clk[j]);
+		}
+		seninf_core_pm_runtime_put(core);
+	}
+err_refcnt:
+	core->refcnt--;
+	mutex_unlock(&core->mutex);
 	return ret;
 }
 

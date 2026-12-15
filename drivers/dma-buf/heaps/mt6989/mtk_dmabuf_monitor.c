@@ -496,9 +496,9 @@ static void dmabuf_log_stats_refill(struct monitor_log_t *p_log,
 		log_stats->refill.ret_fill++;
 		log_stats->refill.page_fill += fill;
 
-		if (order == orders[0])
+		if (order == mtk_dmabuf_orders[0])
 			log_stats->refill.page_fill8 += fill;
-		else if (order == orders[1])
+		else if (order == mtk_dmabuf_orders[1])
 			log_stats->refill.page_fill4 += fill;
 	}
 }

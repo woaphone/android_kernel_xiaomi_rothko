@@ -20,7 +20,9 @@
 #include "timesync.h"
 #include "sensor_comm.h"
 
+static DEFINE_SPINLOCK(timesync_lock);
 static bool timesync_suspend_flag;
+static bool timesync_started;
 static struct timer_list timesync_timer;
 static struct work_struct timesync_work;
 static struct wakeup_source *wakeup_src;
@@ -140,8 +142,16 @@ static void timesync_work_func(struct work_struct *work)
 
 static void timesync_timer_func(struct timer_list *list)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&timesync_lock, flags);
+	if (!timesync_started || timesync_suspend_flag) {
+		spin_unlock_irqrestore(&timesync_lock, flags);
+		return;
+	}
 	schedule_work(&timesync_work);
-	timesync_start();
+	mod_timer(&timesync_timer, jiffies + msecs_to_jiffies(2000));
+	spin_unlock_irqrestore(&timesync_lock, flags);
 }
 
 void timesync_filter_set(struct timesync_filter *filter,
@@ -206,31 +216,59 @@ void timesync_filter_exit(struct timesync_filter *filter)
 
 void timesync_start(void)
 {
-	mod_timer(&timesync_timer, jiffies + msecs_to_jiffies(2000));
+	unsigned long flags;
+
+	spin_lock_irqsave(&timesync_lock, flags);
+	WRITE_ONCE(timesync_started, true);
+	if (!timesync_suspend_flag)
+		mod_timer(&timesync_timer, jiffies + msecs_to_jiffies(2000));
+	spin_unlock_irqrestore(&timesync_lock, flags);
 }
 
 void timesync_stop(void)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&timesync_lock, flags);
+	WRITE_ONCE(timesync_started, false);
+	spin_unlock_irqrestore(&timesync_lock, flags);
 	timer_delete_sync(&timesync_timer);
 }
 
 void timesync_resume(void)
 {
+	unsigned long flags;
+	bool started;
+
 	pr_info("host resume boottime %lld\n", ktime_get_boottime_ns());
+	spin_lock_irqsave(&timesync_lock, flags);
 	WRITE_ONCE(timesync_suspend_flag, false);
-	timesync_comm_with();
+	started = timesync_started;
+	spin_unlock_irqrestore(&timesync_lock, flags);
+	if (started) {
+		timesync_comm_with();
+		spin_lock_irqsave(&timesync_lock, flags);
+		if (timesync_started && !timesync_suspend_flag)
+			mod_timer(&timesync_timer, jiffies + msecs_to_jiffies(2000));
+		spin_unlock_irqrestore(&timesync_lock, flags);
+	}
 }
 
 void timesync_suspend(void)
 {
+	unsigned long flags;
+
 	pr_info("host suspend boottime %lld\n", ktime_get_boottime_ns());
+	spin_lock_irqsave(&timesync_lock, flags);
 	WRITE_ONCE(timesync_suspend_flag, true);
+	spin_unlock_irqrestore(&timesync_lock, flags);
+	timer_delete_sync(&timesync_timer);
 }
 
 int timesync_init(void)
 {
 	INIT_WORK(&timesync_work, timesync_work_func);
-	timer_setup(&timesync_timer, timesync_timer_func, 0);
+	timer_setup(&timesync_timer, timesync_timer_func, TIMER_DEFERRABLE);
 	wakeup_src = wakeup_source_register(NULL, "timesync");
 	if (!wakeup_src) {
 		pr_err("timesync wakeup source init fail\n");
@@ -243,6 +281,7 @@ int timesync_init(void)
 void timesync_exit(void)
 {
 	timesync_stop();
+	cancel_work_sync(&timesync_work);
 	wakeup_source_unregister(wakeup_src);
-	flush_work(&timesync_work);
+	wakeup_src = NULL;
 }

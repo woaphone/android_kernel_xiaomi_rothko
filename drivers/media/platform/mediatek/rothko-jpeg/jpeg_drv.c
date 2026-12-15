@@ -122,29 +122,29 @@ static int jpeg_drv_hybrid_dec_start(unsigned int data[],
 	node_id = id / 2;
 
 	mutex_lock(&jpeg_hybrid_dec_lock);
-	bufInfo[id].o_dbuf = jpg_dmabuf_alloc(data[20], 128, 0);
 	bufInfo[id].o_attach = NULL;
 	bufInfo[id].o_sgt = NULL;
-	if (bufInfo[id].o_dbuf)
-		mtk_dma_buf_set_name(bufInfo[id].o_dbuf, "jpg_dec_o_buf");
-
-	bufInfo[id].i_dbuf = jpg_dmabuf_get(data[7]);
+	bufInfo[id].i_dbuf = NULL;
 	bufInfo[id].i_attach = NULL;
 	bufInfo[id].i_sgt = NULL;
-	if (bufInfo[id].i_dbuf)
-		mtk_dma_buf_set_name(bufInfo[id].i_dbuf, "jpg_dec_i_buf");
 
+	bufInfo[id].o_dbuf = jpg_dmabuf_alloc(data[20], 128, 0);
 	if (!bufInfo[id].o_dbuf) {
 		mutex_unlock(&jpeg_hybrid_dec_lock);
 		JPEG_LOG(0, "o_dbuf alloc failed");
 		return -1;
 	}
+	mtk_dma_buf_set_name(bufInfo[id].o_dbuf, "jpg_dec_o_buf");
 
+	bufInfo[id].i_dbuf = jpg_dmabuf_get(data[7]);
 	if (!bufInfo[id].i_dbuf) {
+		jpg_dmabuf_put(bufInfo[id].o_dbuf);
+		bufInfo[id].o_dbuf = NULL;
 		mutex_unlock(&jpeg_hybrid_dec_lock);
 		JPEG_LOG(0, "i_dbuf null error");
 		return -1;
 	}
+	mtk_dma_buf_set_name(bufInfo[id].i_dbuf, "jpg_dec_i_buf");
 
 	ret = jpg_dmabuf_get_iova(bufInfo[id].o_dbuf, &obuf_iova,
 		gJpegqDev.smmu_dev[node_id], &bufInfo[id].o_attach, &bufInfo[id].o_sgt);
@@ -216,6 +216,11 @@ static int jpeg_drv_hybrid_dec_start(unsigned int data[],
 	return ret;
 
 start_fail:
+	jpg_dmabuf_free_iova(bufInfo[id].i_dbuf, bufInfo[id].i_attach, bufInfo[id].i_sgt);
+	jpg_dmabuf_free_iova(bufInfo[id].o_dbuf, bufInfo[id].o_attach, bufInfo[id].o_sgt);
+	jpg_dmabuf_put(bufInfo[id].i_dbuf);
+	jpg_dmabuf_put(bufInfo[id].o_dbuf);
+	memset(&bufInfo[id], 0, sizeof(bufInfo[id]));
 	mutex_unlock(&jpeg_hybrid_dec_lock);
 	JPEG_LOG(0, "JPEG start failed: %d", ret);
 	return ret;
@@ -311,10 +316,18 @@ static void jpeg_drv_hybrid_dec_start_dvfs(unsigned int id)
 	if (gJpegqDev.jpeg_reg[id]) {
 		JPEG_LOG(1, "request freq %lu",
 				gJpegqDev.jpeg_freqs[id][gJpegqDev.jpeg_freq_cnt[id]-1]);
-		opp = dev_pm_opp_find_freq_ceil(gJpegqDev.pDev[id],
-		&gJpegqDev.jpeg_freqs[id][gJpegqDev.jpeg_freq_cnt[id]-1]);
-		volt = dev_pm_opp_get_voltage(opp);
-		dev_pm_opp_put(opp);
+		{
+			unsigned long req_freq =
+				gJpegqDev.jpeg_freqs[id][gJpegqDev.jpeg_freq_cnt[id]-1];
+
+			opp = dev_pm_opp_find_freq_ceil(gJpegqDev.pDev[id], &req_freq);
+			if (IS_ERR(opp)) {
+				JPEG_LOG(0, "Failed to find OPP (%ld)", PTR_ERR(opp));
+				return;
+			}
+			volt = dev_pm_opp_get_voltage(opp);
+			dev_pm_opp_put(opp);
+		}
 
 		ret = regulator_set_voltage(gJpegqDev.jpeg_reg[id], volt, INT_MAX);
 		if (ret) {
@@ -344,10 +357,17 @@ static void jpeg_drv_hybrid_dec_end_dvfs(unsigned int id)
 
 	if (gJpegqDev.jpeg_reg[id]) {
 		JPEG_LOG(1, "request freq %lu", gJpegqDev.jpeg_freqs[id][0]);
-		opp = dev_pm_opp_find_freq_ceil(gJpegqDev.pDev[id],
-					&gJpegqDev.jpeg_freqs[id][0]);
-		volt = dev_pm_opp_get_voltage(opp);
-		dev_pm_opp_put(opp);
+		{
+			unsigned long req_freq = gJpegqDev.jpeg_freqs[id][0];
+
+			opp = dev_pm_opp_find_freq_ceil(gJpegqDev.pDev[id], &req_freq);
+			if (IS_ERR(opp)) {
+				JPEG_LOG(0, "Failed to find OPP (%ld)", PTR_ERR(opp));
+				return;
+			}
+			volt = dev_pm_opp_get_voltage(opp);
+			dev_pm_opp_put(opp);
+		}
 
 		ret = regulator_set_voltage(gJpegqDev.jpeg_reg[id], volt, INT_MAX);
 		if (ret) {
@@ -518,13 +538,18 @@ static int jpeg_drv_hybrid_dec_suspend_notifier(
 		mutex_lock(&jpeg_hybrid_dec_lock);
 		gJpegqDev.is_suspending = 1;
 		for (i = 0 ; i < HW_CORE_NUMBER; i++) {
+			wait_cnt = 0;
 			JPEG_LOG(1, "jpeg dec sn wait core %d", i);
 			while (dec_hwlocked[i] && dec_hw_enable[i]) {
 				JPEG_LOG(1, "jpeg dec sn core %d locked. wait...", i);
+				mutex_unlock(&jpeg_hybrid_dec_lock);
 				usleep_range(10000, 20000);
+				mutex_lock(&jpeg_hybrid_dec_lock);
 				wait_cnt++;
-				if (wait_cnt > 5) {
-					JPEG_LOG(0, "jpeg dec sn unlock core %d", i);
+				if (wait_cnt > 10 && dec_hwlocked[i] && dec_hw_enable[i]) {
+					JPEG_LOG(0, "jpeg dec sn reset & unlock core %d", i);
+					IMG_REG_WRITE(0x0, REG_JPGDEC_HYBRID_090(i));
+					IMG_REG_WRITE(0x00000010, REG_JPGDEC_HYBRID_090(i));
 					_jpeg_drv_hybrid_dec_unlock(i);
 					break;
 				}
@@ -534,7 +559,9 @@ static int jpeg_drv_hybrid_dec_suspend_notifier(
 
 		return NOTIFY_OK;
 	case PM_POST_SUSPEND:
+		mutex_lock(&jpeg_hybrid_dec_lock);
 		gJpegqDev.is_suspending = 0;
+		mutex_unlock(&jpeg_hybrid_dec_lock);
 		return NOTIFY_OK;
 	default:
 		return NOTIFY_DONE;
@@ -547,13 +574,17 @@ static int jpeg_drv_hybrid_dec_suspend(void)
 	int i;
 
 	JPEG_LOG(0, "+");
+	mutex_lock(&jpeg_hybrid_dec_lock);
 	for (i = 0 ; i < HW_CORE_NUMBER; i++) {
 		JPEG_LOG(1, "jpeg dec suspend core %d", i);
 		if (dec_hwlocked[i] && dec_hw_enable[i]) {
-			JPEG_LOG(0, "suspend unlock core %d\n", i);
-			jpeg_drv_hybrid_dec_unlock(i);
+			JPEG_LOG(0, "suspend reset & unlock core %d\n", i);
+			IMG_REG_WRITE(0x0, REG_JPGDEC_HYBRID_090(i));
+			IMG_REG_WRITE(0x00000010, REG_JPGDEC_HYBRID_090(i));
+			_jpeg_drv_hybrid_dec_unlock(i);
 		}
 	}
+	mutex_unlock(&jpeg_hybrid_dec_lock);
 	return 0;
 }
 
@@ -682,6 +713,11 @@ static int jpeg_hybrid_dec_ioctl(unsigned int cmd, unsigned long arg,
 			return -EFAULT;
 		}
 
+		if (!access_ok(taskParams.hwid, sizeof(int)) ||
+		    !access_ok(taskParams.index_buf_fd, sizeof(int))) {
+			JPEG_LOG(0, "Invalid user output pointers");
+			return -EFAULT;
+		}
 		// JPEG oal magic number
 		mutex_lock(&priv_data->state_lock);
 		if (taskParams.timeout != 3000 || priv_data->state != JPEG_DEC_OPEN) {
@@ -778,6 +814,7 @@ static int jpeg_hybrid_dec_ioctl(unsigned int cmd, unsigned long arg,
 		jpeg_drv_hybrid_dec_unlock(hwid);
 		mutex_lock(&priv_data->state_lock);
 		priv_data->state = JPEG_DEC_POWER_OFF;
+		priv_data->hw_id = -1;
 		mutex_unlock(&priv_data->state_lock);
 
 		if (copy_to_user(pnsParmas.progress_n_status, &progress_n_status,
@@ -948,9 +985,10 @@ static int jpeg_release(struct inode *inode, struct file *file)
 		return 0;
 	}
 
+	mutex_lock(&priv_dat->state_lock);
 	hwid = priv_dat->hw_id;
 	JPEG_LOG(1, "hw_id: %d, pStatus: %d", hwid, priv_dat->state);
-	if (hwid != -1 && priv_dat->state != JPEG_DEC_POWER_OFF) {
+	if (hwid >= 0 && hwid < HW_CORE_NUMBER && priv_dat->state != JPEG_DEC_POWER_OFF) {
 		JPEG_LOG(1, "dec_hwlocked[%d]: %d, dec_hw_enable[%d]: %d",
 			    hwid, dec_hwlocked[hwid], hwid, dec_hw_enable[hwid]);
 		if (dec_hwlocked[hwid] && dec_hw_enable[hwid]) {
@@ -962,13 +1000,14 @@ static int jpeg_release(struct inode *inode, struct file *file)
 			if (dec_hwlocked[hwid] && dec_hw_enable[hwid]) {
 				IMG_REG_WRITE(0x0, REG_JPGDEC_HYBRID_090(hwid));
 				IMG_REG_WRITE(0x00000010, REG_JPGDEC_HYBRID_090(hwid));
+				_jpeg_drv_hybrid_dec_unlock(hwid);
 			}
 			mutex_unlock(&jpeg_hybrid_dec_lock);
-
-			jpeg_drv_hybrid_dec_unlock(hwid);
-			priv_dat->state = JPEG_DEC_POWER_OFF;
 		}
+		priv_dat->state = JPEG_DEC_POWER_OFF;
+		priv_dat->hw_id = -1;
 	}
+	mutex_unlock(&priv_dat->state_lock);
 
 	kfree(file->private_data);
 	file->private_data = NULL;

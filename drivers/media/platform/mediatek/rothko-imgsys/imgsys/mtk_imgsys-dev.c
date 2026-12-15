@@ -657,7 +657,7 @@ u64 mtk_imgsys_get_iova(struct dma_buf *dma_buf, s32 ionFd,
 	if (IS_ERR(attach))
 		goto err_attach;
 
-	sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 
 	if (IS_ERR(sgt))
 		goto err_map;
@@ -675,8 +675,10 @@ u64 mtk_imgsys_get_iova(struct dma_buf *dma_buf, s32 ionFd,
 		struct mtk_imgsys_dma_buf_iova_get_info *ion;
 
 		ion = vzalloc(sizeof(*ion));
-		if (ion == NULL)
-			return -ENOMEM;
+		if (ion == NULL) {
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+			goto err_map;
+		}
 		ion->ionfd = ionFd;
 		ion->dma_addr = dma_addr;
 		ion->dma_buf = dma_buf;
@@ -711,7 +713,7 @@ void mtk_imgsys_put_dma_buf(struct dma_buf *dma_buf,
 				struct sg_table *sgt)
 {
 	if (!IS_ERR(dma_buf)) {
-		dma_buf_unmap_attachment(attach, sgt,
+		dma_buf_unmap_attachment_unlocked(attach, sgt,
 			DMA_BIDIRECTIONAL);
 		dma_buf_detach(dma_buf, attach);
 		dma_buf_put(dma_buf);
@@ -727,18 +729,18 @@ static void *get_kva(struct mtk_imgsys_dev_buffer *buf, struct iosys_map *imap)
 
 	int fd = buf->vbb.vb2_buf.planes[0].m.fd;
 
-	if (!fd) {
-		pr_info("%s: vb2buffer fd is 0!!!", __func__);
+	if (fd <= 0) {
+		pr_info("%s: vb2buffer fd(%d) is invalid!!!", __func__, fd);
 		return NULL;
 	}
-	dmabuf = dma_buf_get(buf->vbb.vb2_buf.planes[0].m.fd);
+	dmabuf = dma_buf_get(fd);
 	if (IS_ERR(dmabuf)) {
 		pr_info("dmabuf %lx", (unsigned long)dmabuf);
-		goto ERROR_PUT;
+		return NULL;
 	}
 
 	dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
-	ret = dma_buf_vmap(dmabuf, &map);
+	ret = dma_buf_vmap_unlocked(dmabuf, &map);
 	if (ret) {
 		pr_info("%s, map kernel va failed(%d)\n", __func__, ret);
 		ret = -ENOMEM;
@@ -755,7 +757,6 @@ static void *get_kva(struct mtk_imgsys_dev_buffer *buf, struct iosys_map *imap)
 ERROR:
 	dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 	pr_info("%s:8", __func__);
-ERROR_PUT:
 	dma_buf_put(dmabuf);
 	pr_info("%s:9", __func__);
 
@@ -767,14 +768,19 @@ static void put_kva(struct buf_va_info_t *buf_va_info)
 	struct dma_buf *dmabuf;
 
 	dmabuf = buf_va_info->dma_buf_putkva;
-	if (!IS_ERR_OR_NULL(&buf_va_info->map.vaddr)) {
-		dma_buf_vunmap(dmabuf, &buf_va_info->map);
+	if (!dmabuf)
+		return;
+	if (!iosys_map_is_null(&buf_va_info->map)) {
+		dma_buf_vunmap_unlocked(dmabuf, &buf_va_info->map);
+		iosys_map_clear(&buf_va_info->map);
 		dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
-		dma_buf_unmap_attachment(buf_va_info->attach, buf_va_info->sgt,
-			DMA_BIDIRECTIONAL);
-		dma_buf_detach(dmabuf, buf_va_info->attach);
-		dma_buf_put(dmabuf);
 	}
+	if (buf_va_info->attach && buf_va_info->sgt)
+		dma_buf_unmap_attachment_unlocked(buf_va_info->attach, buf_va_info->sgt,
+			DMA_BIDIRECTIONAL);
+	if (buf_va_info->attach)
+		dma_buf_detach(dmabuf, buf_va_info->attach);
+	dma_buf_put(dmabuf);
 }
 
 void flush_fd_kva_list(struct mtk_imgsys_dev *imgsys_dev)

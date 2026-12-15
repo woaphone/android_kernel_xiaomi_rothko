@@ -644,6 +644,11 @@ static const struct irq_domain_ops pmic_irq_domain_ops = {
 	.xlate = irq_domain_xlate_twocell,
 };
 
+static void mtk_spmi_pmic_domain_release(void *data)
+{
+	irq_domain_remove(data);
+}
+
 static int mtk_spmi_pmic_irq_init(struct pmic_core *core)
 {
 	int i, j, ret;
@@ -691,13 +696,17 @@ static int mtk_spmi_pmic_irq_init(struct pmic_core *core)
 		return -ENODEV;
 	}
 
+	ret = devm_add_action_or_reset(core->dev, mtk_spmi_pmic_domain_release,
+				       core->irq_domain);
+	if (ret)
+		return ret;
+
 	ret = devm_request_threaded_irq(core->dev, core->irq, NULL,
 					mtk_spmi_pmic_irq_handler, IRQF_ONESHOT,
 					mtk_spmi_pmic_irq_chip.name, core);
 	if (ret) {
 		dev_err(core->dev, "Failed to register IRQ=%d, ret=%d\n",
 			core->irq, ret);
-		irq_domain_remove(core->irq_domain);
 		return ret;
 	}
 
@@ -757,8 +766,6 @@ static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
 		ret = devm_mfd_add_devices(&sdev->dev, -1, chip_data->cells,
 					   chip_data->cell_size, NULL, 0,
 					   core->irq_domain);
-		if (ret)
-			irq_domain_remove(core->irq_domain);
 	} else
 		ret = devm_of_platform_populate(&sdev->dev);
 	if (ret) {

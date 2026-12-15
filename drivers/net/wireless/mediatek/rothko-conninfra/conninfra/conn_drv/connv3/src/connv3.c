@@ -130,16 +130,17 @@ int connv3_trigger_whole_chip_rst(enum connv3_drv_type who, char *reason)
 	int r;
 
 	r = connv3_core_lock_rst();
-	if (r >= CHIP_RST_START) {
+	if (r >= CHIP_RST_START && r < CHIP_RST_DONE) {
 		/* reset is ongoing */
 		pr_warn("[%s] r=[%d] chip rst is ongoing\n", __func__, r);
 		return 1;
 	}
 	pr_info("[%s] rst lock [%d] [%d] reason=%s", __func__, r, who, reason);
 
-	connv3_core_trg_chip_rst(who, reason);
-
-	return 0;
+	r = connv3_core_trg_chip_rst(who, reason);
+	if (r)
+		connv3_core_unlock_rst();
+	return r;
 }
 EXPORT_SYMBOL(connv3_trigger_whole_chip_rst);
 

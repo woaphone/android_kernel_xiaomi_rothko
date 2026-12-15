@@ -280,6 +280,8 @@ static irqreturn_t mt6375_irq_thread(int irq, void *data)
 	return handled ? IRQ_HANDLED : IRQ_NONE;
 }
 
+static void mt6375_del_irq_chip_action(void *data);
+
 static int mt6375_add_irq_chip(struct mt6375_data *ddata)
 {
 	int ret;
@@ -315,6 +317,11 @@ static int mt6375_add_irq_chip(struct mt6375_data *ddata)
 		return -ENOMEM;
 	}
 
+	ret = devm_add_action_or_reset(ddata->dev, mt6375_del_irq_chip_action,
+				       ddata);
+	if (ret)
+		return ret;
+
 	ret = devm_request_threaded_irq(ddata->dev, client->irq,
 					mt6375_irq_handler, mt6375_irq_thread,
 					IRQF_ONESHOT, dev_name(ddata->dev),
@@ -322,7 +329,6 @@ static int mt6375_add_irq_chip(struct mt6375_data *ddata)
 	if (ret) {
 		dev_err(ddata->dev, "failed to request irq %d for %s\n",
 			client->irq, dev_name(ddata->dev));
-		irq_domain_remove(ddata->domain);
 		return ret;
 	}
 
@@ -341,6 +347,15 @@ static void mt6375_del_irq_chip(struct mt6375_data *ddata)
 	}
 
 	irq_domain_remove(ddata->domain);
+	ddata->domain = NULL;
+}
+
+static void mt6375_del_irq_chip_action(void *data)
+{
+	struct mt6375_data *ddata = data;
+
+	if (ddata->domain)
+		mt6375_del_irq_chip(ddata);
 }
 
 static int mt6375_check_devid(struct mt6375_data *ddata)
@@ -418,10 +433,7 @@ err:
 
 static void mt6375_remove(struct i2c_client *client)
 {
-	struct mt6375_data *ddata = i2c_get_clientdata(client);
-
-	mt6375_del_irq_chip(ddata);
-	mutex_destroy(&ddata->irq_lock);
+	/* irq_domain and threaded IRQ are torn down in reverse order via devres. */
 }
 
 static int __maybe_unused mt6375_suspend(struct device *dev)

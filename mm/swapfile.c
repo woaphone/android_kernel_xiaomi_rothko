@@ -523,7 +523,13 @@ swap_cluster_alloc_table(struct swap_info_struct *si,
 		spin_unlock(&si->global_cluster_lock);
 	local_unlock(&percpu_swap_cluster.lock);
 
-	table = swap_table_alloc(__GFP_HIGH | __GFP_NOMEMALLOC | GFP_KERNEL);
+	/*
+	 * Atomic fast path above already avoided PF_MEMALLOC reserves.
+	 * In the sleeping fallback during active reclaim (kswapd / direct
+	 * reclaim), allow PF_MEMALLOC reserve access so spending 1 page unlocks
+	 * 256 swap slots (1 MB of anon reclaim) instead of stalling reclaim.
+	 */
+	table = swap_table_alloc(__GFP_HIGH | __GFP_NOWARN | GFP_KERNEL);
 
 	/*
 	 * Back to atomic context. We might have migrated to a new CPU with a

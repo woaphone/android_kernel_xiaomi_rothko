@@ -179,57 +179,49 @@ static inline void PDA_Disable_Unprepare_ccf_clock(void)
  **************************************************************/
 static void EnableClock(bool En)
 {
+	mutex_lock(&pda_mutex);
 	if (En) {			/* Enable clock. */
+		bool need_enable = false;
 
-		// Enable clock count
 		spin_lock(&g_PDA_SpinLock);
-		switch (g_u4EnableClockCount) {
-		case 0:
-			g_u4EnableClockCount++;
-			spin_unlock(&g_PDA_SpinLock);
+		if (g_u4EnableClockCount == 0)
+			need_enable = true;
+		g_u4EnableClockCount++;
+		spin_unlock(&g_PDA_SpinLock);
 
+		if (need_enable) {
 #ifndef FPGA_UT
 #ifdef FOR_DEBUG
-		LOG_INF("It's real ic load, Enable Clock");
+			LOG_INF("It's real ic load, Enable Clock");
 #endif
-		PDA_Prepare_Enable_ccf_clock();
+			PDA_Prepare_Enable_ccf_clock();
 #else
-		// Enable clock by hardcode:
-		LOG_INF("It's LDVT load, Enable Clock");
-		//PDA_WR32(REG_CAMSYS_CG_CLR, 0xFFFFFFFF);
+			LOG_INF("It's LDVT load, Enable Clock");
 #endif
-
-			break;
-		default:
-			g_u4EnableClockCount++;
-			spin_unlock(&g_PDA_SpinLock);
-			break;
 		}
 	} else {			/* Disable clock. */
+		bool need_disable = false;
 
-		// Disable clock count
 		spin_lock(&g_PDA_SpinLock);
-		g_u4EnableClockCount--;
-		switch (g_u4EnableClockCount) {
-		case 0:
-			spin_unlock(&g_PDA_SpinLock);
+		if (g_u4EnableClockCount > 0) {
+			g_u4EnableClockCount--;
+			if (g_u4EnableClockCount == 0)
+				need_disable = true;
+		}
+		spin_unlock(&g_PDA_SpinLock);
+
+		if (need_disable) {
 #ifndef FPGA_UT
 #ifdef FOR_DEBUG
-		LOG_INF("It's real ic load, Disable Clock");
+			LOG_INF("It's real ic load, Disable Clock");
 #endif
-		PDA_Disable_Unprepare_ccf_clock();
+			PDA_Disable_Unprepare_ccf_clock();
 #else
-		// Disable clock by hardcode:
-		LOG_INF("It's LDVT load, Disable Clock");
-		//PDA_WR32(REG_CAMSYS_CG_SET, 0xFFFFFFFF);
+			LOG_INF("It's LDVT load, Disable Clock");
 #endif
-
-			break;
-		default:
-			spin_unlock(&g_PDA_SpinLock);
-			break;
 		}
 	}
+	mutex_unlock(&pda_mutex);
 }
 
 static void pda_reset(unsigned int PDA_Index)
@@ -315,7 +307,7 @@ static void pda_nontransaction_reset(unsigned int PDA_Index)
 	MRAW_reset_value |= Reset_Bitmask;
 	PDA_WR32(REG_CAMSYS_SW_RST, MRAW_reset_value);
 	// LOG_INF("after, MRAW_reset_value: %x\n", PDA_RD32(REG_CAMSYS_SW_RST));
-	MRAW_reset_value &= (!Reset_Bitmask);
+	MRAW_reset_value &= (~Reset_Bitmask);
 	PDA_WR32(REG_CAMSYS_SW_RST, MRAW_reset_value);
 	// LOG_INF("clear bit, MRAW_reset_value: %x\n", PDA_RD32(REG_CAMSYS_SW_RST));
 }
@@ -2124,10 +2116,14 @@ static long PDA_Ioctl(struct file *a_pstFile,
 		LOG_INF("PDA_ENQUE_WAITIRQ\n");
 #endif
 
+		/* Protect the Multi Process */
+		mutex_lock(&pda_mutex);
+
 		spin_lock(&g_PDA_SpinLock);
 		if (g_u4EnableClockCount == 0) {
 			LOG_INF("Cannot process without enable pda clock\n");
 			spin_unlock(&g_PDA_SpinLock);
+			mutex_unlock(&pda_mutex);
 			return -1;
 		}
 		spin_unlock(&g_PDA_SpinLock);
@@ -2158,11 +2154,9 @@ static long PDA_Ioctl(struct file *a_pstFile,
 				   sizeof(struct PDA_Data_t)) != 0) {
 			LOG_INF("PDA_ENQUE_WAITIRQ copy_from_user failed\n");
 			nRet = -EFAULT;
+			mutex_unlock(&pda_mutex);
 			break;
 		}
-
-		/* Protect the Multi Process */
-		mutex_lock(&pda_mutex);
 
 #ifndef FPGA_UT
 		// MRAW PDA reset
@@ -2325,8 +2319,6 @@ EXIT_WITHOUT_FREE_IOVA:
 		LOG_INF("Exit\n");
 #endif
 
-		mutex_unlock(&pda_mutex);
-
 #ifdef GET_PDA_TIME
 		// for compute pda process time
 		ktime_get_real_ts64(&total_time_end);
@@ -2347,6 +2339,8 @@ EXIT_WITHOUT_FREE_IOVA:
 			LOG_INF("copy_to_user failed\n");
 			nRet = -EFAULT;
 		}
+
+		mutex_unlock(&pda_mutex);
 		break;
 	default:
 		LOG_INF("Unknown Cmd(%d)\n", a_u4Command);

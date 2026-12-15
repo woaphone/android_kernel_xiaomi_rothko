@@ -762,11 +762,21 @@ static int mtk_adda_ch34_dl_event(struct snd_soc_dapm_widget *w,
 static void mt6363_vs1_vote(struct mtk_base_afe *afe)
 {
 	struct mt6989_afe_private *afe_priv = afe->platform_priv;
+	struct regmap *pmic_regmap = READ_ONCE(afe_priv->pmic_regmap);
 	bool pre_enable = afe_priv->is_mt6363_vote;
 	bool enable = false;
 
-	if (afe_priv->pmic_regmap == NULL)
-		return;
+	if (!pmic_regmap) {
+		pmic_regmap = mt6989_afe_get_pmic_regmap(afe);
+		if (!pmic_regmap) {
+			dev_warn_once(afe->dev,
+				      "%s() mt6363 pmic_regmap unavailable\n",
+				      __func__);
+			return;
+		}
+		dev_info(afe->dev, "%s() lazily acquired mt6363 pmic_regmap\n",
+			 __func__);
+	}
 	enable = (afe_priv->is_adda_dl_on && afe_priv->is_adda_dl_max_vol) ||
 		afe_priv->is_adda_ul_on ||
 		afe_priv->is_vow_enable;
@@ -779,10 +789,10 @@ static void mt6363_vs1_vote(struct mtk_base_afe *afe)
 	dev_info(afe->dev, "%s() enable = %d\n",
 		__func__, enable);
 	if (enable) {
-		regmap_update_bits(afe_priv->pmic_regmap, RG_BUCK_VS1_VOTER_EN_LO_SET,
+		regmap_update_bits(pmic_regmap, RG_BUCK_VS1_VOTER_EN_LO_SET,
 				  VS1_MT6338_MSK, VS1_MT6338_MSK);
 	} else {
-		regmap_update_bits(afe_priv->pmic_regmap, RG_BUCK_VS1_VOTER_EN_LO_CLR,
+		regmap_update_bits(pmic_regmap, RG_BUCK_VS1_VOTER_EN_LO_CLR,
 				  VS1_MT6338_MSK, VS1_MT6338_MSK);
 	}
 }
