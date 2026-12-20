@@ -856,8 +856,12 @@ static void mdee_dumper_v6_set_ee_pkg(struct ccci_fsm_ee *mdee,
 	char *data, int len)
 {
 	struct mdee_dumper_v6 *dumper = mdee->dumper_obj;
-	int cpy_len =
-	len > MD_HS1_FAIL_DUMP_SIZE ? MD_HS1_FAIL_DUMP_SIZE : len;
+	int cpy_len;
+
+	if (!data || len <= 0)
+		return;
+
+	cpy_len = len > MD_HS1_FAIL_DUMP_SIZE ? MD_HS1_FAIL_DUMP_SIZE : len;
 
 	memcpy(dumper->ex_pl_info, data, cpy_len);
 }

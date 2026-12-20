@@ -673,6 +673,14 @@ static int drv1_resume_noirq(struct device *dev)
 		"[%s] sys_resume need to restore(0x%x, 0x%x, 0x%x)\n",
 		__func__, drv1_ul_get_rwidx(0), drv1_ul_get_rwidx(1), drv1_ul_get_rwidx(3));
 
+	/* there are some inter for init para. check. */
+	/* maybe need changed to drv_dpmaif_intr_hw_init();*/
+	ret = drv1_dl_restore(dpmaif_ctl->suspend_reg_int_mask_bak);
+	if (ret)
+		return ret;
+
+	drv1_init_ul_intr();
+
 	/*flush and release UL descriptor*/
 	for (i = 0; i < DPMAIF_TXQ_NUM; i++) {
 		txq = &dpmaif_ctl->txq[i];
@@ -694,19 +702,7 @@ static int drv1_resume_noirq(struct device *dev)
 		atomic_set(&txq->drb_rd_idx, 0);
 		atomic_set(&txq->drb_wr_idx, 0);
 		atomic_set(&txq->drb_rel_rd_idx, 0);
-	}
-
-	/* there are some inter for init para. check. */
-	/* maybe need changed to drv_dpmaif_intr_hw_init();*/
-	ret = drv1_dl_restore(dpmaif_ctl->suspend_reg_int_mask_bak);
-	if (ret)
-		return ret;
-
-	drv1_init_ul_intr();
-
-	/*flush and release UL descriptor*/
-	for (i = 0; i < DPMAIF_TXQ_NUM; i++) {
-		txq = &dpmaif_ctl->txq[i];
+		atomic_set(&txq->txq_budget, txq->drb_cnt);
 
 		drv1_txq_hw_init(txq);
 		atomic_set(&txq->txq_resume_done, 1);

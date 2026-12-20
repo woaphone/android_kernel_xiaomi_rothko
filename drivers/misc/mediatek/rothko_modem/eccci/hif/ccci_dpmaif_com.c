@@ -1854,9 +1854,8 @@ void ccci_dpmaif_txq_release_skb(struct dpmaif_tx_queue *txq, unsigned int relea
 	for (idx = 0 ; idx < release_cnt; idx++) {
 		cur_drb = drb_base + cur_idx;
 
+		cur_drb_skb = ((struct dpmaif_drb_skb *)(txq->drb_skb_base) + cur_idx);
 		if (cur_drb->dtyp == DES_DTYP_PD) {
-			cur_drb_skb = ((struct dpmaif_drb_skb *)(txq->drb_skb_base) + cur_idx);
-
 			if (cur_drb_skb->skb) {
 				dma_unmap_single(dpmaif_ctl->dev, cur_drb_skb->phy_addr,
 					cur_drb_skb->data_len, DMA_TO_DEVICE);
@@ -1866,6 +1865,8 @@ void ccci_dpmaif_txq_release_skb(struct dpmaif_tx_queue *txq, unsigned int relea
 
 				cur_drb_skb->skb = NULL;
 			}
+		} else {
+			cur_drb_skb->skb = NULL;
 		}
 
 		cur_idx = get_ringbuf_next_idx(txq->drb_cnt, cur_idx, 1);
@@ -2175,6 +2176,10 @@ static inline int dpmaif_txq_set_skb_data_to_drb(struct dpmaif_tx_queue *txq,
 	} else if (skb_check_type == 2)
 		cs_l4 = 1;
 
+	{
+		unsigned int msg_idx = cur_idx;
+		unsigned int pd_start_idx;
+
 	drb_msg = ((struct dpmaif_drb_msg *)(txq->drb_base) + cur_idx);
 	drb_msg->dtyp = DES_DTYP_MSG;
 	drb_msg->c_bit = 1;
@@ -2196,6 +2201,7 @@ static inline int dpmaif_txq_set_skb_data_to_drb(struct dpmaif_tx_queue *txq,
 
 	/* get next index. */
 	cur_idx = get_ringbuf_next_idx(txq->drb_cnt, cur_idx, 1);
+	pd_start_idx = cur_idx;
 
 	payload_cnt = send_cnt - 1;
 	shinfo = skb_shinfo(skb);
@@ -2222,7 +2228,21 @@ static inline int dpmaif_txq_set_skb_data_to_drb(struct dpmaif_tx_queue *txq,
 		/* tx mapping */
 		phy_addr = dma_map_single(dpmaif_ctl->dev, data_addr, data_len, DMA_TO_DEVICE);
 		if (dma_mapping_error(dpmaif_ctl->dev, phy_addr)) {
+			unsigned int r_idx = pd_start_idx;
+			unsigned int k;
+
 			CCCI_ERROR_LOG(0, TAG, "[%s] error: dma mapping fail.\n", __func__);
+			for (k = 0; k < wt_cnt; k++) {
+				drb_skb = ((struct dpmaif_drb_skb *)(txq->drb_skb_base) + r_idx);
+				dma_unmap_single(dpmaif_ctl->dev, drb_skb->phy_addr,
+						 drb_skb->data_len, DMA_TO_DEVICE);
+				drb_skb->skb = NULL;
+				drb_skb->phy_addr = 0;
+				drb_skb->data_len = 0;
+				r_idx = get_ringbuf_next_idx(txq->drb_cnt, r_idx, 1);
+			}
+			drb_skb = ((struct dpmaif_drb_skb *)(txq->drb_skb_base) + msg_idx);
+			drb_skb->skb = NULL;
 			skb_push(skb, sizeof(struct ccci_header));
 			return -1;
 		}
@@ -2259,6 +2279,7 @@ static inline int dpmaif_txq_set_skb_data_to_drb(struct dpmaif_tx_queue *txq,
 		cur_idx = get_ringbuf_next_idx(txq->drb_cnt, cur_idx, 1);
 
 		total_size += data_len;
+	}
 	}
 
 	/* ensure all earlier writes are compleate before update drb_wr_idx and txq_budget */
@@ -2635,7 +2656,7 @@ static int dpmaif_stop(unsigned char hif_id)
 
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
 	/* stop debug mechnism */
-	timer_delete(&dpmaif_ctl->traffic_monitor);
+	timer_delete_sync(&dpmaif_ctl->traffic_monitor);
 #endif
 
 	dpmaif_disable_all_irq();
@@ -3018,6 +3039,9 @@ static void dpmaif_traffic_monitor_func(struct timer_list *t)
 {
 	int i, q_state = 0;
 
+	if (dpmaif_ctl->dpmaif_state != DPMAIF_STATE_PWRON)
+		return;
+
 	if (3 < DPMAIF_TXQ_NUM) {
 		q_state = (dpmaif_ctl->txq[0].started << 0) |
 			(dpmaif_ctl->txq[1].started << 1) |
@@ -3074,8 +3098,9 @@ static void dpmaif_traffic_monitor_func(struct timer_list *t)
 			atomic_read(&dpmaif_ctl->rxq[i].pit_rd_idx));
 	}
 
-	mod_timer(&dpmaif_ctl->traffic_monitor,
-			jiffies + DPMAIF_TRAFFIC_MONITOR_INTERVAL * HZ);
+	if (dpmaif_ctl->dpmaif_state == DPMAIF_STATE_PWRON)
+		mod_timer(&dpmaif_ctl->traffic_monitor,
+				jiffies + DPMAIF_TRAFFIC_MONITOR_INTERVAL * HZ);
 }
 #endif
 
@@ -3280,6 +3305,11 @@ static int dpmaif_resume_noirq(struct device *dev)
 	}
 
 	ret = ops.drv_resume_noirq(dev);
+	if (ret) {
+		CCCI_ERROR_LOG(0, TAG, "[%s] drv_resume_noirq fail: %d\n",
+			__func__, ret);
+		return ret;
+	}
 
 EXIT_FUNC:
 	atomic_set(&dpmaif_ctl->suspend_flag, 0);

@@ -415,6 +415,7 @@ int ged_bridge_create_timeline(
 	struct sync_timeline *obj;
 	int timeline_fd = -1;
 
+	in->name[sizeof(in->name) - 1] = '\0';
 	obj = sync_timeline_create(in->name);
 
 	if (!obj) {

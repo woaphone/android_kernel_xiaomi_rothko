@@ -1877,11 +1877,15 @@ int tcpc_typec_change_role(
 	if (tcpc_typec_is_cc_open_state(tcpc))
 		return 0;
 
-	if (!postpone || tcpc->typec_attach_old == TYPEC_UNATTACHED ||
-			 tcpc->typec_attach_old == TYPEC_ATTACHED_NORP_SRC)
+	if (!postpone)
 		return tcpc_typec_error_recovery(tcpc);
-	else
-		return 0;
+	if ((tcpc->typec_attach_old == TYPEC_UNATTACHED &&
+	     tcpc->typec_attach_new == TYPEC_UNATTACHED &&
+	     (tcpc->typec_state == typec_unattached_snk ||
+	      tcpc->typec_state == typec_unattached_src)) ||
+	    tcpc->typec_attach_old == TYPEC_ATTACHED_NORP_SRC)
+		return tcpc_typec_error_recovery(tcpc);
+	return 0;
 }
 
 #if CONFIG_TYPEC_SNK_ONLY_WHEN_SUSPEND
@@ -1931,6 +1935,7 @@ void tcpc_typec_resume(struct tcpc_device *tcpc)
 
 int tcpc_typec_init(struct tcpc_device *tcpc, uint8_t typec_role)
 {
+	bool kpoc = tcpc->bootmode == 8 || tcpc->bootmode == 9;
 	int ret = 0;
 	char *reason = NULL;
 
@@ -1942,11 +1947,12 @@ int tcpc_typec_init(struct tcpc_device *tcpc, uint8_t typec_role)
 
 	TYPEC_INFO("typec_init: %s\n", typec_role_name[typec_role]);
 
-	if ((tcpc->bootmode == 8 || tcpc->bootmode == 9) &&
-	    typec_role != TYPEC_ROLE_SRC) {
+	if (kpoc && typec_role != TYPEC_ROLE_SRC) {
 		reason = "KPOC";
 		typec_role = TYPEC_ROLE_SNK;
-	} else if (tcpc->tcpc_flags & TCPC_FLAGS_FLOATING_GROUND) {
+	} else if ((tcpc->tcpc_flags & TCPC_FLAGS_FLOATING_GROUND) &&
+		   (kpoc || !(tcpc->tcpc_flags & TCPC_FLAGS_WD0_INITIAL_HIGH))) {
+		/* A plug already present at boot may not produce another WD0 edge. */
 		reason = "WD0";
 		typec_role = TYPEC_ROLE_SNK;
 	}

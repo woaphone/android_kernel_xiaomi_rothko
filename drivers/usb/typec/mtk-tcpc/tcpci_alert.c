@@ -288,7 +288,7 @@ static inline bool tcpci_check_hard_reset_complete(
 
 int tcpci_alert(struct tcpc_device *tcpc, bool masked)
 {
-	int rv = 0, i = 0;
+	int rv = 0, clear_ret, i = 0;
 	uint32_t alert_status = 0, alert_mask = 0;
 	const uint8_t typec_role = tcpc->typec_role,
 		      vbus_level = tcpc->vbus_level;
@@ -342,7 +342,7 @@ int tcpci_alert(struct tcpc_device *tcpc, bool masked)
 	}
 #endif	/* CONFIG_USB_POWER_DELIVERY */
 
-	tcpci_alert_status_clear(tcpc, alert_status);
+	clear_ret = tcpci_alert_status_clear(tcpc, alert_status);
 
 #if IS_ENABLED(CONFIG_USB_POWER_DELIVERY)
 	if (alert_status & TCPC_REG_ALERT_RX_STATUS) {
@@ -373,6 +373,9 @@ int tcpci_alert(struct tcpc_device *tcpc, bool masked)
 
 	if (masked && !(alert_status & TCPC_REG_ALERT_RX_HARD_RST))
 		rv = tcpci_set_alert_mask(tcpc, alert_mask);
+
+	if (clear_ret < 0)
+		return clear_ret;
 
 	if (tcpc->tcpc_flags & TCPC_FLAGS_ALERT_V10)
 		return rv;

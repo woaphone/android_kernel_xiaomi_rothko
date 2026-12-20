@@ -29,6 +29,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 
@@ -394,7 +395,7 @@ int mtk_pcie_hw_control_vote(int port, bool hw_mode_en, u8 who)
 {
 	struct mtk_gen3_pcie *pcie;
 	unsigned long flags;
-	bool enable, was_enabled;
+	bool enable;
 	u32 val;
 	int ret = 0;
 
@@ -408,7 +409,6 @@ int mtk_pcie_hw_control_vote(int port, bool hw_mode_en, u8 who)
 		goto out;
 	}
 
-	was_enabled = pcie->rc_vote && pcie->ep_vote;
 	if (who)
 		pcie->ep_vote = hw_mode_en;
 	else
@@ -417,11 +417,17 @@ int mtk_pcie_hw_control_vote(int port, bool hw_mode_en, u8 who)
 	enable = pcie->rc_vote && pcie->ep_vote;
 	mt6989_update_bits(pcie->pextp + MT6989_PEXTP_PWRCTL_0,
 			   MT6989_HW_MTCMOS_EN, enable ? MT6989_HW_MTCMOS_EN : 0);
-	if (!enable && was_enabled) {
+	/*
+	 * Check every effective SW-mode vote: a previous failed wake-up wait
+	 * has already cleared a vote, so retries must not return false success.
+	 * Never touch the IRQ here: the RC vote runs from suspend_noirq, after
+	 * suspend_device_irqs().
+	 */
+	if (!enable) {
 		ret = readl_poll_timeout_atomic(pcie->vlp + MT6989_VLP_PROTECT_STA, val,
 					       !(val & MT6989_PORT0_PROTECT), 10, 10000);
 		if (!ret && !mt6989_sleep_protect_ready(pcie))
-			ret = -ETIMEDOUT;
+			ret = -EPERM;
 	}
 out:
 	raw_spin_unlock_irqrestore(&mt6989_lock, flags);
@@ -431,7 +437,7 @@ EXPORT_SYMBOL(mtk_pcie_hw_control_vote);
 
 /*
  * MT6639 status ABI: LTSSM [4:0], DL_UP [5], AXI [6], RxErr [7],
- * MalfTLP [8], driver-own MSI [9], SDES [10].
+ * MalfTLP [8], driver-own MSI [9], SDES [10], PCIe completion timeout [11].
  */
 u32 mtk_pcie_dump_link_info(int port)
 {
@@ -460,7 +466,10 @@ u32 mtk_pcie_dump_link_info(int port)
 	mt6989_select_root_config(pcie);
 	if (readl_relaxed(pcie->base + MT6989_AER_CO_STATUS) & MT6989_AER_RX_ERR)
 		state |= BIT(7);
-	if (readl_relaxed(pcie->base + MT6989_AER_UNC_STATUS) & MT6989_AER_MALF_TLP)
+	val = readl_relaxed(pcie->base + MT6989_AER_UNC_STATUS);
+	if (val & PCI_ERR_UNC_COMP_TIME)
+		state |= MTK_PCIE_LINK_AER_CPL_TIMEOUT;
+	if (val & MT6989_AER_MALF_TLP)
 		state |= BIT(8);
 	if (readl_relaxed(pcie->msi_sets[1].base + PCIE_MSI_SET_STATUS_OFFSET) &
 	    MT6989_DRIVER_OWN_IRQ)
@@ -1269,6 +1278,17 @@ static void mtk_pcie_irq_handler(struct irq_desc *desc)
 
 	chained_irq_enter(irqchip, desc);
 
+	if (pcie->soc->flags & MT6989_PORT0 &&
+	    !mt6989_sleep_protect_ready(pcie)) {
+		/*
+		 * The endpoint is inside the hardware MTCMOS-off window: its
+		 * MMIO and the RC interrupt status are not readable. Ack the
+		 * line and leave; nothing is masked, so no state to restore.
+		 */
+		chained_irq_exit(irqchip, desc);
+		return;
+	}
+
 	status = readl_relaxed(pcie->base + PCIE_INT_STATUS_REG);
 	for_each_set_bit_from(irq_bit, &status, PCI_NUM_INTX +
 			      PCIE_INTX_SHIFT)
@@ -1817,11 +1837,8 @@ static int mtk_pcie_probe(struct platform_device *pdev)
 	}
 
 	err = pci_host_probe(host);
-	if (!err) {
-		if (pcie->soc->flags & MT6989_PORT0)
-			device_init_wakeup(dev, true);
+	if (!err)
 		return 0;
-	}
 
 	if (pcie->soc->flags & MT6989_PORT0) {
 		raw_spin_lock_irqsave(&mt6989_lock, flags);
@@ -1849,7 +1866,6 @@ static void mtk_pcie_remove(struct platform_device *pdev)
 	pci_unlock_rescan_remove();
 
 	if (pcie->soc->flags & MT6989_PORT0) {
-		device_init_wakeup(pcie->dev, false);
 		raw_spin_lock_irqsave(&mt6989_lock, flags);
 		mt6989_port0 = NULL;
 		raw_spin_unlock_irqrestore(&mt6989_lock, flags);
@@ -1911,6 +1927,46 @@ static int mtk_pcie_turn_off_link(struct mtk_gen3_pcie *pcie)
 				   50 * USEC_PER_MSEC);
 }
 
+static void mt6989_pm_dump(struct mtk_gen3_pcie *pcie,
+			  const char *phase, int ret)
+{
+	unsigned long flags;
+	u32 hw_ctrl, protect;
+	bool rc_vote, ep_vote;
+
+	/* These controls are always-on; never read the protected MAC here. */
+	raw_spin_lock_irqsave(&mt6989_lock, flags);
+	hw_ctrl = readl_relaxed(pcie->pextp + MT6989_PEXTP_PWRCTL_0);
+	protect = readl_relaxed(pcie->vlp + MT6989_VLP_PROTECT_STA);
+	rc_vote = pcie->rc_vote;
+	ep_vote = pcie->ep_vote;
+	raw_spin_unlock_irqrestore(&mt6989_lock, flags);
+
+	dev_info(pcie->dev,
+		 "HW-PM %s: awake=%u rc_vote=%u ep_vote=%u hw_ctrl=0x%x protect=0x%x ret=%d\n",
+		 phase, device_awake_path(pcie->dev), rc_vote, ep_vote,
+		 hw_ctrl, protect, ret);
+}
+
+static int mtk_pcie_suspend_late(struct device *dev)
+{
+	struct mtk_gen3_pcie *pcie = dev_get_drvdata(dev);
+
+	if (pcie->soc->flags & MT6989_PORT0) {
+		/*
+		 * MT6989 retains the MAC/PHY through HW MTCMOS control.  The
+		 * noirq callbacks only vote that mode, not rebuild a cold MAC.
+		 * Keep genpd from independently powering off the MAC and losing
+		 * its context.  The PHY provider already has an awake path.
+		 * Leave this set for genpd resume; DPM clears it at next prepare.
+		 */
+		device_set_awake_path(dev);
+		mt6989_pm_dump(pcie, "late", 0);
+	}
+
+	return 0;
+}
+
 static int mtk_pcie_suspend_noirq(struct device *dev)
 {
 	struct mtk_gen3_pcie *pcie = dev_get_drvdata(dev);
@@ -1918,8 +1974,9 @@ static int mtk_pcie_suspend_noirq(struct device *dev)
 	u32 val;
 
 	if (pcie->soc->flags & MT6989_PORT0) {
-		mtk_pcie_irq_save(pcie);
-		return mtk_pcie_hw_control_vote(0, true, 0);
+		err = mtk_pcie_hw_control_vote(0, true, 0);
+		mt6989_pm_dump(pcie, "suspend", err);
+		return err;
 	}
 
 	/* Trigger link to L2 state */
@@ -1951,11 +2008,8 @@ static int mtk_pcie_resume_noirq(struct device *dev)
 
 	if (pcie->soc->flags & MT6989_PORT0) {
 		err = mtk_pcie_hw_control_vote(0, false, 0);
-		if (err)
-			return err;
-		mtk_pcie_enable_msi(pcie);
-		mtk_pcie_irq_restore(pcie);
-		return 0;
+		mt6989_pm_dump(pcie, "resume", err);
+		return err;
 	}
 
 	err = pcie->soc->power_up(pcie);
@@ -1974,6 +2028,7 @@ static int mtk_pcie_resume_noirq(struct device *dev)
 }
 
 static const struct dev_pm_ops mtk_pcie_pm_ops = {
+	.suspend_late = mtk_pcie_suspend_late,
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(mtk_pcie_suspend_noirq,
 				  mtk_pcie_resume_noirq)
 };

@@ -1,3 +1,4 @@
+#include <linux/sizes.h>
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2022 MediaTek Inc.
@@ -524,7 +525,7 @@ int mtk_drm_ioctl_pq_proxy(struct drm_device *dev, void *data, struct drm_file *
 	unsigned int pq_type;
 	unsigned int cmd;
 	unsigned int i, j;
-	char stack_kdata[128];
+	char stack_kdata[128] = {0};
 	char *kdata = NULL;
 	unsigned long long time;
 	int ret = -1;
@@ -543,6 +544,14 @@ int mtk_drm_ioctl_pq_proxy(struct drm_device *dev, void *data, struct drm_file *
 
 	pq_type = params->cmd >> 16;
 	cmd = params->cmd & 0xffff;
+	if (pq_type != MTK_DISP_VIRTUAL_TYPE && pq_type >= MTK_DISP_PQ_TYPE_MAX) {
+		DDPPR_ERR("%s, invalid pq_type:%u!\n", __func__, pq_type);
+		return -EINVAL;
+	}
+	if (params->size > SZ_1M) {
+		DDPPR_ERR("%s, invalid params size:%u!\n", __func__, params->size);
+		return -EINVAL;
+	}
 	if (atomic_read(&to_mtk_crtc(crtc)->pq_data->pipe_info_filled) != 1 &&
 			cmd != PQ_VIRTUAL_WAIT_CRTC_READY &&
 			cmd != PQ_VIRTUAL_GET_MASTER_INFO) {
@@ -555,7 +564,7 @@ int mtk_drm_ioctl_pq_proxy(struct drm_device *dev, void *data, struct drm_file *
 	if (params->size <= sizeof(stack_kdata))
 		kdata = stack_kdata;
 	else
-		kdata = kmalloc(params->size, GFP_KERNEL);
+		kdata = kzalloc(params->size, GFP_KERNEL);
 
 	if (!kdata) {
 		DDPPR_ERR("%s:%d, kdata alloc failed pq_type:%d, cmd:%d\n", __func__,
@@ -723,7 +732,8 @@ int mtk_pq_helper_frame_config(struct drm_crtc *crtc, struct cmdq_pkt *cmdq_hand
 		unsigned int pq_type = requests[k].cmd >> 16;
 		unsigned int cmd = requests[k].cmd & 0xffff;
 
-		if (pq_type >= MTK_DISP_PQ_TYPE_MAX || !requests[k].size)
+		if (pq_type >= MTK_DISP_PQ_TYPE_MAX || !requests[k].size ||
+		    requests[k].size > SZ_1M)
 			continue;
 
 		if (cmd != PQ_AAL_SET_PARAM && cmd != PQ_COLOR_DRECOLOR_SET_PARAM &&
@@ -733,13 +743,13 @@ int mtk_pq_helper_frame_config(struct drm_crtc *crtc, struct cmdq_pkt *cmdq_hand
 			DDPDBG("%s, pq_type:%d, cmd:%d\n", __func__, pq_type, cmd);
 		for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
 			if (pq_module_matches[pq_type].type == mtk_ddp_comp_get_type(comp->id)) {
-				char stack_kdata[128];
+				char stack_kdata[128] = { 0 };
 				char *kdata = NULL;
 
 				if (requests[k].size <= sizeof(stack_kdata))
 					kdata = stack_kdata;
 				else
-					kdata = kmalloc(requests[k].size, GFP_KERNEL);
+					kdata = kzalloc(requests[k].size, GFP_KERNEL);
 
 				if (!kdata) {
 					DDPPR_ERR("%s:%d, kdata alloc failed comp:%d,%d\n",

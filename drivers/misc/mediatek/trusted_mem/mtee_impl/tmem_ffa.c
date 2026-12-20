@@ -197,6 +197,12 @@ int tmem_ffa_page_alloc(enum MTEE_MCHUNKS_ID mchunk_id,
 
 	mutex_lock(&tmem_block_mutex);
 
+	if (!tmem_ffa_dev || !tmem_ffa_ops) {
+		mutex_unlock(&tmem_block_mutex);
+		kfree(mem_region_attrs);
+		return TMEM_KPOOL_FFA_INIT_FAILED;
+	}
+
 	/* set ffa_mem_ops_args */
 	set_memory_region_attrs(mchunk_id, &ffa_args, mem_region_attrs, 0);
 	ffa_args.use_txbuf = true;
@@ -241,6 +247,11 @@ int tmem_ffa_page_free(enum MTEE_MCHUNKS_ID mchunk_id, u64 handle)
 
 	mutex_lock(&tmem_block_mutex);
 
+	if (!tmem_ffa_dev || !tmem_ffa_ops) {
+		mutex_unlock(&tmem_block_mutex);
+		return TMEM_KPOOL_FFA_INIT_FAILED;
+	}
+
 	if ((mchunk_id == MTEE_MCHUNKS_PROT) ||
 		(mchunk_id == MTEE_MCHUNKS_SAPU_DATA_SHM)) {
 		/* set bit[31]=1 then ffa_lend will do retrieve_req */
@@ -280,12 +291,24 @@ int tmem_ffa_region_alloc(enum MTEE_MCHUNKS_ID mchunk_id,
 	struct scatterlist *tmem_sgl;
 	int ret;
 
+	if (pool_idx >= MTEE_MCHUNKS_MAX_ID)
+		return -EINVAL;
+
 	if (tmem_ffa_dev == NULL) {
 		pr_info("%s: tmem_ffa_probe() failed\n", __func__);
 		return TMEM_KPOOL_FFA_INIT_FAILED;
 	}
 
 	mutex_lock(&tmem_block_mutex);
+
+	if (!tmem_ffa_dev || !tmem_ffa_ops) {
+		mutex_unlock(&tmem_block_mutex);
+		return TMEM_KPOOL_FFA_INIT_FAILED;
+	}
+	if (!tmem_carveout_heap[pool_idx] || !tmem_carveout_heap[pool_idx]->pool) {
+		mutex_unlock(&tmem_block_mutex);
+		return TMEM_KPOOL_HEAP_IS_NULL;
+	}
 
 	if (alignment == 0)
 		alignment = PAGE_SIZE;
@@ -310,10 +333,16 @@ int tmem_ffa_region_alloc(enum MTEE_MCHUNKS_ID mchunk_id,
 	sg_set_page(tmem_sgl, pfn_to_page(PFN_DOWN(paddr)), size, 0);
 	sg_dma_address(tmem_sgl) = paddr;
 
+	entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		goto out1;
+
 	mem_region_attrs = kmalloc_array(ATTRS_NUM, sizeof(*mem_region_attrs),
 					GFP_KERNEL);
-	if (!mem_region_attrs)
+	if (!mem_region_attrs) {
+		kfree(entry);
 		goto out1;
+	}
 
 	/* set ffa_mem_ops_args */
 	set_memory_region_attrs(mchunk_id, &ffa_args, mem_region_attrs, 1);
@@ -328,14 +357,11 @@ int tmem_ffa_region_alloc(enum MTEE_MCHUNKS_ID mchunk_id,
 	kfree(mem_region_attrs);
 	if (ret) {
 		pr_info("region-based, failed to FF-A send the memory, ret=%d\n", ret);
+		kfree(entry);
 		goto out1;
 	}
 	tmem_do_gettimeofday(&ffa_end_time);
 	pr_debug("%s FF-A flow spend time: %d ns\n", __func__, ffa_get_spend_nsec());
-
-	entry = kmalloc(sizeof(*entry), GFP_ATOMIC);
-	if (!entry)
-		goto out1;
 
 	/* set tmem_block */
 	*handle = ffa_args.g_handle;
@@ -373,12 +399,24 @@ int tmem_ffa_region_free(enum MTEE_MCHUNKS_ID mchunk_id, u64 handle)
 	unsigned long pool_idx = mchunk_id;
 	int ret;
 
+	if (pool_idx >= MTEE_MCHUNKS_MAX_ID)
+		return -EINVAL;
+
 	if (tmem_ffa_dev == NULL) {
 		pr_info("%s: tmem_ffa_probe() failed\n", __func__);
 		return TMEM_KPOOL_FFA_INIT_FAILED;
 	}
 
 	mutex_lock(&tmem_block_mutex);
+
+	if (!tmem_ffa_dev || !tmem_ffa_ops) {
+		mutex_unlock(&tmem_block_mutex);
+		return TMEM_KPOOL_FFA_INIT_FAILED;
+	}
+	if (!tmem_carveout_heap[pool_idx] || !tmem_carveout_heap[pool_idx]->pool) {
+		mutex_unlock(&tmem_block_mutex);
+		return TMEM_KPOOL_HEAP_IS_NULL;
+	}
 
 	tmem_do_gettimeofday(&ffa_start_time);
 	ret = tmem_ffa_ops->mem_ops->memory_reclaim(handle, 0);
@@ -414,28 +452,38 @@ int tmem_ffa_region_free(enum MTEE_MCHUNKS_ID mchunk_id, u64 handle)
 
 int tmem_carveout_create(int idx, phys_addr_t heap_base, size_t heap_size)
 {
-	if (tmem_carveout_heap[idx] != NULL) {
-		pr_info("%s:%d: tmem_carveout_heap already created\n", __func__, __LINE__);
-		return TMEM_KPOOL_HEAP_ALREADY_CREATED;
-	}
+	struct tmem_carveout_heap *heap;
 
-	tmem_carveout_heap[idx] = kmalloc(sizeof(struct tmem_carveout_heap), GFP_KERNEL);
-	if (!tmem_carveout_heap[idx])
-		return -ENOMEM;
+	if (idx < 0 || idx >= MTEE_MCHUNKS_MAX_ID)
+		return -EINVAL;
 
 	mutex_lock(&tmem_block_mutex);
 
-	tmem_carveout_heap[idx]->pool = gen_pool_create(PAGE_SHIFT, -1);
-	if (!tmem_carveout_heap[idx]->pool) {
-		pr_info("%s:%d: gen_pool_create() fail\n", __func__, __LINE__);
-		kfree(tmem_carveout_heap[idx]);
+	if (tmem_carveout_heap[idx] != NULL) {
+		pr_info("%s:%d: tmem_carveout_heap already created\n", __func__, __LINE__);
+		mutex_unlock(&tmem_block_mutex);
+		return TMEM_KPOOL_HEAP_ALREADY_CREATED;
+	}
+
+	heap = kmalloc(sizeof(*heap), GFP_KERNEL);
+	if (!heap) {
 		mutex_unlock(&tmem_block_mutex);
 		return -ENOMEM;
 	}
 
-	tmem_carveout_heap[idx]->heap_base = heap_base;
-	tmem_carveout_heap[idx]->heap_size = heap_size;
-	gen_pool_add(tmem_carveout_heap[idx]->pool, heap_base, heap_size, -1);
+	heap->pool = gen_pool_create(PAGE_SHIFT, -1);
+	if (!heap->pool) {
+		pr_info("%s:%d: gen_pool_create() fail\n", __func__, __LINE__);
+		kfree(heap);
+		tmem_carveout_heap[idx] = NULL;
+		mutex_unlock(&tmem_block_mutex);
+		return -ENOMEM;
+	}
+
+	heap->heap_base = heap_base;
+	heap->heap_size = heap_size;
+	gen_pool_add(heap->pool, heap_base, heap_size, -1);
+	tmem_carveout_heap[idx] = heap;
 
 	mutex_unlock(&tmem_block_mutex);
 
@@ -444,12 +492,16 @@ int tmem_carveout_create(int idx, phys_addr_t heap_base, size_t heap_size)
 
 int tmem_carveout_destroy(int idx)
 {
-	if (tmem_carveout_heap[idx] == NULL) {
-		pr_info("%s:%d: tmem_carveout_heap is NULL\n", __func__, __LINE__);
-		return TMEM_KPOOL_HEAP_IS_NULL;
-	}
+	if (idx < 0 || idx >= MTEE_MCHUNKS_MAX_ID)
+		return -EINVAL;
 
 	mutex_lock(&tmem_block_mutex);
+
+	if (tmem_carveout_heap[idx] == NULL) {
+		pr_info("%s:%d: tmem_carveout_heap is NULL\n", __func__, __LINE__);
+		mutex_unlock(&tmem_block_mutex);
+		return TMEM_KPOOL_HEAP_IS_NULL;
+	}
 
 	gen_pool_destroy(tmem_carveout_heap[idx]->pool);
 
@@ -482,12 +534,30 @@ int tmem_query_ffa_handle_to_pa(u64 handle, uint64_t *phy_addr)
 
 phys_addr_t get_mem_pool_pa(u32 mchunk_id)
 {
-	return tmem_carveout_heap[mchunk_id]->heap_base;
+	phys_addr_t pa = 0;
+
+	if (mchunk_id >= MTEE_MCHUNKS_MAX_ID)
+		return 0;
+
+	mutex_lock(&tmem_block_mutex);
+	if (tmem_carveout_heap[mchunk_id])
+		pa = tmem_carveout_heap[mchunk_id]->heap_base;
+	mutex_unlock(&tmem_block_mutex);
+	return pa;
 }
 
 unsigned long get_mem_pool_size(u32 mchunk_id)
 {
-	return gen_pool_size(tmem_carveout_heap[mchunk_id]->pool);
+	unsigned long sz = 0;
+
+	if (mchunk_id >= MTEE_MCHUNKS_MAX_ID)
+		return 0;
+
+	mutex_lock(&tmem_block_mutex);
+	if (tmem_carveout_heap[mchunk_id] && tmem_carveout_heap[mchunk_id]->pool)
+		sz = gen_pool_size(tmem_carveout_heap[mchunk_id]->pool);
+	mutex_unlock(&tmem_block_mutex);
+	return sz;
 }
 
 static const struct ffa_device_id tmem_ffa_device_id[] = {
@@ -501,8 +571,10 @@ static const struct ffa_device_id tmem_ffa_device_id[] = {
 static int tmem_ffa_probe(struct ffa_device *ffa_dev)
 {
 	pr_info("%s:%d (start)\n", __func__, __LINE__);
+	mutex_lock(&tmem_block_mutex);
 	tmem_ffa_dev = ffa_dev;
 	tmem_ffa_ops = ffa_dev->ops;
+	mutex_unlock(&tmem_block_mutex);
 	pr_info("%s:%d (end)\n", __func__, __LINE__);
 
 	return 0;
@@ -511,6 +583,10 @@ static int tmem_ffa_probe(struct ffa_device *ffa_dev)
 static void tmem_ffa_remove(struct ffa_device *ffa_dev)
 {
 	(void)ffa_dev;
+	mutex_lock(&tmem_block_mutex);
+	tmem_ffa_dev = NULL;
+	tmem_ffa_ops = NULL;
+	mutex_unlock(&tmem_block_mutex);
 }
 
 static struct ffa_driver tmem_ffa_driver = {

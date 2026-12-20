@@ -174,15 +174,28 @@ int mtk_ipi_device_register(struct mtk_ipi_device *ipidev,
 		if (!mtk_rpchan) {
 			pr_notice("%s create rpmsg channel %d fail.\n",
 				ipidev->name, index);
-			kfree(mtk_rpdev);
+			while (--index >= 0) {
+				rpmsg_destroy_ept(ipi_chan_table[index].ept);
+				kfree(ipi_chan_table[index].rpchan);
+			}
+			device_unregister(&mtk_rpdev->rpdev.dev);
+			kfree(ipi_chan_table);
 			return IPI_RPMSG_ERR;
 		}
 		ipi_chan_table[index].rpchan = mtk_rpchan;
 		ipi_chan_table[index].ept =
 			rpmsg_create_ept(&(mtk_rpdev->rpdev),
 					NULL, mtk_rpchan, mtk_rpchan->info);
-		if (!ipi_chan_table[index].ept)
+		if (!ipi_chan_table[index].ept) {
+			kfree(mtk_rpchan);
+			while (--index >= 0) {
+				rpmsg_destroy_ept(ipi_chan_table[index].ept);
+				kfree(ipi_chan_table[index].rpchan);
+			}
+			device_unregister(&mtk_rpdev->rpdev.dev);
+			kfree(ipi_chan_table);
 			return -EINVAL;
+		}
 		ipi_chan_table[index].ipi_stage = UNUSED;
 		ipi_chan_table[index].ipi_seqno = 0;
 		atomic_set(&ipi_chan_table[index].holder, 0);

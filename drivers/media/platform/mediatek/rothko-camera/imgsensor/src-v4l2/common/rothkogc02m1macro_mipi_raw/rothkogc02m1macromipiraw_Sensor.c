@@ -312,7 +312,7 @@ static int init_ctx(struct subdrv_ctx *ctx,	struct i2c_client *i2c_client, u8 i2
 
 static int macro_vsync_notify(struct subdrv_ctx *ctx, unsigned int sof_cnt)
 {
-	DRV_LOG_MUST(ctx, "sensormode(%d) sof_cnt(%d)\n", ctx->current_scenario_id, sof_cnt);
+	DRV_LOG(ctx, "sensormode(%d) sof_cnt(%d)\n", ctx->current_scenario_id, sof_cnt);
 	return 0;
 };
 

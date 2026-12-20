@@ -535,8 +535,13 @@ static int mtk_gamma_write_gain_reg(struct mtk_ddp_comp *comp,
 	    ((hw_gain[0] == 0) &&
 	     (hw_gain[1] == 0) &&
 	     (hw_gain[2] == 0))) {
-		cmdq_pkt_write(handle, comp->cmdq_base,
-			comp->regs_pa + DISP_GAMMA_CFG, 0, GAMMA_MUT_EN);
+		if (!atomic_read(&gamma->primary_data->gamma_sram_hw_init))
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				comp->regs_pa + DISP_GAMMA_CFG,
+				GAMMA_RELAYMODE, GAMMA_MUT_EN | GAMMA_RELAYMODE);
+		else
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				comp->regs_pa + DISP_GAMMA_CFG, 0, GAMMA_MUT_EN);
 		DDPINFO("all gain == %d\n", hw_gain[0]);
 		goto unlock;
 	}
@@ -550,8 +555,16 @@ static int mtk_gamma_write_gain_reg(struct mtk_ddp_comp *comp,
 			hw_gain[i], ~0);
 	}
 
-	cmdq_pkt_write(handle, comp->cmdq_base,
-		comp->regs_pa + DISP_GAMMA_CFG, GAMMA_MUT_EN, GAMMA_MUT_EN);
+	if (!atomic_read(&gamma->primary_data->gamma_sram_hw_init)) {
+		cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DISP_GAMMA_EN, GAMMA_EN, ~0);
+		cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DISP_GAMMA_CFG,
+			GAMMA_MUT_EN, GAMMA_MUT_EN | GAMMA_LUT_EN | GAMMA_RELAYMODE);
+	} else {
+		cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DISP_GAMMA_CFG, GAMMA_MUT_EN, GAMMA_MUT_EN);
+	}
 
 unlock:
 	if (lock)
@@ -749,8 +762,14 @@ static void mtk_gamma_start(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle)
 	DDPINFO("%s\n", __func__);
 
 	if (!atomic_read(&primary_data->gamma_sram_hw_init)) {
-		cmdq_pkt_write(handle, comp->cmdq_base,
-			comp->regs_pa + DISP_GAMMA_CFG, GAMMA_RELAYMODE, GAMMA_RELAYMODE);
+		if (pq_data->new_persist_property[DISP_PQ_GAMMA_SILKY_BRIGHTNESS] ||
+		    primary_data->hwc_ctl_silky_brightness_support) {
+			mtk_gamma_write_gain_reg(comp, handle, 1);
+		} else {
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				comp->regs_pa + DISP_GAMMA_CFG,
+				GAMMA_RELAYMODE, GAMMA_RELAYMODE);
+		}
 		return;
 	}
 
@@ -859,7 +878,6 @@ static void mtk_gamma_set(struct mtk_ddp_comp *comp,
 void mtk_trans_gain_to_gamma(struct mtk_ddp_comp *comp,
 	unsigned int gain[3], unsigned int bl, void *param)
 {
-	int ret __maybe_unused;
 	bool support_gamma_gain;
 	struct DISP_AAL_ESS20_SPECT_PARAM *ess20_spect_param = param;
 	struct mtk_drm_crtc *mtk_crtc = comp->mtk_crtc;
@@ -876,7 +894,7 @@ void mtk_trans_gain_to_gamma(struct mtk_ddp_comp *comp,
 	mtk_ddp_comp_io_cmd(output_comp, NULL, GET_CONNECTOR_ID, &connector_id);
 
 	if (param == NULL)
-		ret = -EFAULT;
+		return;
 
 	support_gamma_gain = gamma->data->support_gamma_gain;
 	if (gamma->primary_data->sb_param.gain[gain_r] != gain[gain_r] ||
@@ -989,7 +1007,7 @@ static int mtk_gamma_user_set_gamma_gain(struct mtk_ddp_comp *comp,
 	if (comp->mtk_crtc->is_dual_pipe) {
 		struct mtk_disp_gamma *gamma = comp_to_gamma(comp);
 
-		if (mtk_gamma_set_gain(gamma->companion, handle, config) < 0)
+		if (!gamma->companion || mtk_gamma_set_gain(gamma->companion, handle, config) < 0)
 			return -EFAULT;
 	}
 	return 0;
@@ -1211,7 +1229,6 @@ static int mtk_gamma_cfg_set_12bit_gammalut(struct mtk_ddp_comp *comp,
 int mtk_cfg_trans_gain_to_gamma(struct mtk_drm_crtc *mtk_crtc,
 	struct cmdq_pkt *handle, struct DISP_AAL_PARAM *aal_param, unsigned int bl, void *param)
 {
-	int ret __maybe_unused;
 	bool support_gamma_gain;
 	struct DISP_AAL_ESS20_SPECT_PARAM *ess20_spect_param = param;
 	struct mtk_ddp_comp *comp;
@@ -1229,7 +1246,7 @@ int mtk_cfg_trans_gain_to_gamma(struct mtk_drm_crtc *mtk_crtc,
 	mtk_ddp_comp_io_cmd(output_comp, NULL, GET_CONNECTOR_ID, &connector_id);
 
 	if (param == NULL)
-		ret = -EFAULT;
+		return -EFAULT;
 	comp = mtk_ddp_comp_sel_in_cur_crtc_path(mtk_crtc, MTK_DISP_GAMMA, 0);
 	if (!comp) {
 		DDPINFO("[aal_kernel] comp is null\n");
@@ -1674,12 +1691,17 @@ int mtk_gamma_set_silky_brightness_gain(struct mtk_ddp_comp *comp, struct cmdq_p
 {
 	int ret = 0;
 	bool support_gamma_gain;
-	struct mtk_disp_gamma *gamma = comp_to_gamma(comp);
+	struct mtk_disp_gamma *gamma;
 
+	if (!comp || !handle || !gain || !gain_range)
+		return -EINVAL;
+
+	gamma = comp_to_gamma(comp);
 	support_gamma_gain = gamma->data->support_gamma_gain;
 	if (gamma->primary_data->sb_param.gain[gain_r] != gain[gain_r] ||
 		gamma->primary_data->sb_param.gain[gain_g] != gain[gain_g] ||
-		gamma->primary_data->sb_param.gain[gain_b] != gain[gain_b]) {
+		gamma->primary_data->sb_param.gain[gain_b] != gain[gain_b] ||
+		gamma->primary_data->sb_param.gain_range != gain_range) {
 
 		gamma->primary_data->sb_param.gain[gain_r] = gain[gain_r];
 		gamma->primary_data->sb_param.gain[gain_g] = gain[gain_g];
@@ -1692,6 +1714,11 @@ int mtk_gamma_set_silky_brightness_gain(struct mtk_ddp_comp *comp, struct cmdq_p
 		if (support_gamma_gain) {
 			if (mtk_gamma_set_gain(comp, handle, &gamma->primary_data->sb_param) < 0)
 				return -EFAULT;
+			if (comp->mtk_crtc && comp->mtk_crtc->is_dual_pipe && gamma->companion) {
+				if (mtk_gamma_set_gain(gamma->companion, handle,
+						       &gamma->primary_data->sb_param) < 0)
+					return -EFAULT;
+			}
 		} else {
 			DDPPR_ERR("%s: Not Support Set Gamma Gain\n", __func__);
 

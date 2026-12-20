@@ -4642,15 +4642,19 @@ static void check_is_mml_layer(const int disp_idx,
 			mml_dc_layers = true;
 	}
 
-	if (mtk_crtc->mml_cfg_dc && mml_dc_layers == false) {
-		for (i = 0; i < MML_MAX_OUTPUTS; i++)
-			kfree(mtk_crtc->mml_cfg_dc->pq_param[i]);
-		kfree(mtk_crtc->mml_cfg_dc->job);
-		kfree(mtk_crtc->mml_cfg_dc);
-		mtk_crtc->mml_cfg_dc = NULL;
-		DDPINFO("%s, dc:%d, cap:0x%x w/o 0x%x destroy mml_cfg_dc\n",
-			__func__, mtk_crtc->is_mml_dc, c->layer_caps,
-			MTK_MML_DISP_DECOUPLE_LAYER);
+	if (mml_dc_layers == false) {
+		DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+		if (mtk_crtc->mml_cfg_dc) {
+			for (i = 0; i < MML_MAX_OUTPUTS; i++)
+				kfree(mtk_crtc->mml_cfg_dc->pq_param[i]);
+			kfree(mtk_crtc->mml_cfg_dc->job);
+			kfree(mtk_crtc->mml_cfg_dc);
+			mtk_crtc->mml_cfg_dc = NULL;
+			DDPINFO("%s, dc:%d, cap:0x%x w/o 0x%x destroy mml_cfg_dc\n",
+				__func__, mtk_crtc->is_mml_dc, c->layer_caps,
+				MTK_MML_DISP_DECOUPLE_LAYER);
+		}
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 	}
 
 	if (disp_info->gles_head[disp_idx] != -1) {

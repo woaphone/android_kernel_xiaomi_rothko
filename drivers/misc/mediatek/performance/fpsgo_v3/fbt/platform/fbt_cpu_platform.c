@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/mod_devicetable.h>
 #include <linux/sched/cputime.h>
+#include <linux/rothko_metis.h>
 #include <sched/sched.h>
 #include <uapi/linux/sched/types.h>
 #include <mt-plat/fpsgo_common.h>
@@ -481,7 +482,20 @@ out:
 	return ret;
 }
 
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER)
+#ifdef ROTHKO_TASK_POLICY
+int fbt_set_soft_affinity(int pid, int set, unsigned int prefer_type)
+{
+	u64 prefer = 0;
+
+	if (set) {
+		if (!mask_done || prefer_type >= FPSGO_PREFER_TOTAL)
+			return -EINVAL;
+		prefer = (u32)mask_int[prefer_type];
+	}
+	return metis_fbt_update(pid, prefer << METIS_SOFT_SHIFT,
+				GENMASK_ULL(39, METIS_SOFT_SHIFT));
+}
+#elif IS_REACHABLE(CONFIG_MTK_SCHEDULER)
 int fbt_set_soft_affinity(int pid, int set, unsigned int prefer_type)
 {
 	int ret = 0;

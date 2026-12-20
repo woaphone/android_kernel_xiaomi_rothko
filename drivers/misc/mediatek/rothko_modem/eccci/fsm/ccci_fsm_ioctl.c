@@ -7,6 +7,7 @@
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
+#include <linux/sched/signal.h>
 #include <linux/power_supply.h>
 #if IS_ENABLED(CONFIG_OF)
 #include <linux/of.h>
@@ -171,14 +172,17 @@ static int fsm_md_data_ioctl(unsigned int cmd, unsigned long arg)
 	char buffer[64];
 	unsigned int sim_slot_cfg[4];
 	char ap_platform[5];
-	int md_gen;
+	int md_gen = 0;
 	struct device_node *node = NULL;
 	struct ccci_per_md *per_md_data = ccci_get_per_md_data();
 
 	node = of_find_compatible_node(NULL, NULL,
 		"mediatek,mddriver");
-	of_property_read_u32(node,
-		"mediatek,md-generation", &md_gen);
+	if (node) {
+		of_property_read_u32(node,
+			"mediatek,md-generation", &md_gen);
+		of_node_put(node);
+	}
 
 	switch (cmd) {
 	case CCCI_IOC_GET_MD_PROTOCOL_TYPE:
@@ -368,8 +372,15 @@ static int fsm_md_data_ioctl(unsigned int cmd, unsigned long arg)
 		} else {
 			CCCI_BOOTUP_LOG(0, FSM,
 				"CCCI_IOC_GET_MD_IMG_EXIST: waiting set\n");
-			while (per_md_data->md_img_type_is_set == 0)
-				msleep(200);
+			while (READ_ONCE(per_md_data->md_img_type_is_set) == 0) {
+				if (msleep_interruptible(200) ||
+				    signal_pending(current)) {
+					ret = -EINTR;
+					break;
+				}
+			}
+			if (ret)
+				break;
 		}
 		CCCI_BOOTUP_LOG(0, FSM,
 			"CCCI_IOC_GET_MD_IMG_EXIST: waiting set done!\n");

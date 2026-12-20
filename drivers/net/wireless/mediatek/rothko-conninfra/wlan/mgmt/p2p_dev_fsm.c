@@ -945,8 +945,15 @@ p2pDevFsmRunEventChnlGrant(struct ADAPTER *prAdapter,
 			== prChnlReqInfo->ucReqChnlNum);
 		ASSERT(prMsgChGrant->eReqType
 			== prChnlReqInfo->eChnlReqType);
-		ASSERT(prMsgChGrant->u4GrantInterval
-			== prChnlReqInfo->u4MaxInterval);
+		/* Firmware may grant less time than the requested maximum. */
+		if (!prMsgChGrant->u4GrantInterval ||
+		    prMsgChGrant->u4GrantInterval > prChnlReqInfo->u4MaxInterval) {
+			DBGLOG(P2P, WARN,
+			       "Invalid channel grant interval %u (requested %u)\n",
+			       prMsgChGrant->u4GrantInterval,
+			       prChnlReqInfo->u4MaxInterval);
+			break;
+		}
 
 		prChnlReqInfo->u4MaxInterval = prMsgChGrant->u4GrantInterval;
 

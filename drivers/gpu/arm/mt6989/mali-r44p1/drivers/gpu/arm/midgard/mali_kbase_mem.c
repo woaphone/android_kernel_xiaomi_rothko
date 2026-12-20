@@ -235,7 +235,7 @@ static struct kbase_va_region *find_region_enclosing_range_rbtree(
 }
 
 #if IS_ENABLED(CONFIG_MALI_MTK_PAGE_TABLE_CLUSTERING)
-noinline int __is_rank_0(phys_addr_t p, struct alloc_pages_ctx *apc) {
+static noinline int __is_rank_0(phys_addr_t p, struct alloc_pages_ctx *apc) {
 	return apc->kbdev ? (p < apc->kbdev->rank_boundary) : 1;
 }
 
@@ -3468,7 +3468,7 @@ void kbase_mem_kref_free(struct kref *kref)
 			WARN_ONCE(alloc->imported.umm.current_mapping_usage_count != 1,
 					"WARNING: expected excatly 1 mapping, got %d",
 					alloc->imported.umm.current_mapping_usage_count);
-			dma_buf_unmap_attachment(
+			dma_buf_unmap_attachment_unlocked(
 					alloc->imported.umm.dma_attachment,
 					alloc->imported.umm.sgt,
 					DMA_BIDIRECTIONAL);

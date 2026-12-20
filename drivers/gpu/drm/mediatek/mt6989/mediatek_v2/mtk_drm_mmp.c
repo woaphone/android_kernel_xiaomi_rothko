@@ -468,8 +468,8 @@ static void *mtk_drm_buffer_map_kernel(struct drm_framebuffer *fb, struct iosys_
 	}
 
 	gem_obj = mtk_fb_get_gem_obj(fb);
-	if (!gem_obj) {
-		DDPINFO("%s, [MMP]gem is null\n", __func__);
+	if (!gem_obj || !gem_obj->import_attach) {
+		DDPINFO("%s, [MMP]gem or import_attach is null\n", __func__);
 		return 0;
 	}
 
@@ -479,7 +479,7 @@ static void *mtk_drm_buffer_map_kernel(struct drm_framebuffer *fb, struct iosys_
 		return 0;
 	}
 
-	ret = dma_buf_vmap(dmabuf, map);
+	ret = dma_buf_vmap_unlocked(dmabuf, map);
 	if (ret) {
 		DDPINFO("%s, [MMP]get dma_va fail\n", __func__);
 		return 0;
@@ -496,9 +496,11 @@ static int mtk_drm_buffer_unmap_kernel(struct drm_framebuffer *fb, struct iosys_
 	struct dma_buf *dmabuf;
 
 	gem_obj = mtk_fb_get_gem_obj(fb);
+	if (!gem_obj || !gem_obj->import_attach || !gem_obj->import_attach->dmabuf)
+		return 0;
 	dmabuf = gem_obj->import_attach->dmabuf;
 
-	dma_buf_vunmap(dmabuf, map);
+	dma_buf_vunmap_unlocked(dmabuf, map);
 
 	return 0;
 }

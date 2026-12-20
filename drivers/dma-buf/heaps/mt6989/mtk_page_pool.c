@@ -11,7 +11,11 @@
 #include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/sched/signal.h>
+#include <linux/export.h>
 #include "mtk_page_pool.h"
+
+unsigned int mtk_dmabuf_orders[NUM_ORDERS] = {8, 4, 0};
+EXPORT_SYMBOL_GPL(mtk_dmabuf_orders);
 
 #ifdef CONFIG_CONT_PTE_HUGEPAGE
 #include "../../../../../kernel-6.1/mm/chp_ext.h"

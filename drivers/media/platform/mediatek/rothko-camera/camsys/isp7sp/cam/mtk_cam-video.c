@@ -595,10 +595,10 @@ static void mtk_cam_vb2_buf_cleanup(struct vb2_buffer *vb)
 
 	/* meta input only */
 	buf = mtk_cam_vb2_buf_to_dev_buf(vb);
-	dma_unmap_page_attrs(dev, buf->daddr,
-			     vb->planes[0].length,
-			     DMA_BIDIRECTIONAL,
-			     DMA_ATTR_SKIP_CPU_SYNC);
+	dma_unmap_resource(dev, buf->daddr,
+			   vb->planes[0].length,
+			   DMA_BIDIRECTIONAL,
+			   DMA_ATTR_SKIP_CPU_SYNC);
 }
 
 static void mtk_cam_vb2_request_complete(struct vb2_buffer *vb)
@@ -878,6 +878,15 @@ static int mtk_video_init_format(struct mtk_cam_video_device *video)
 	return 0;
 }
 
+static int mtk_cam_video_link_validate(struct media_link *link)
+{
+	return 0;
+}
+
+static const struct media_entity_operations mtk_cam_video_entity_ops = {
+	.link_validate = mtk_cam_video_link_validate,
+};
+
 int mtk_cam_video_register(struct mtk_cam_video_device *video,
 			   struct v4l2_device *v4l2_dev)
 {
@@ -981,7 +990,7 @@ int mtk_cam_video_register(struct mtk_cam_video_device *video,
 	}
 
 	vdev->entity.function = MEDIA_ENT_F_IO_V4L;
-	vdev->entity.ops = NULL;
+	vdev->entity.ops = &mtk_cam_video_entity_ops;
 	vdev->fops = &mtk_cam_v4l2_fops;
 	vdev->device_caps = video->desc.cap | V4L2_CAP_STREAMING;
 	vdev->v4l2_dev = v4l2_dev;

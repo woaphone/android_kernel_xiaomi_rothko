@@ -3678,6 +3678,30 @@ exports_files([
     "arch/arm64/configs/rothko_pstore_200m_defconfig",
 ])
 
+# Hardware compatibility settings only; leave standard security defaults.
+filegroup(
+    name = "rothko_pmsg_standard_defconfigs",
+    srcs = ["arch/arm64/configs/rothko_pmsg_standard_defconfig"],
+)
+
+filegroup(
+    name = "rothko_pmsg_ksu_defconfigs",
+    srcs = [
+        ":rothko_pmsg_standard_defconfigs",
+        "arch/arm64/configs/rothko_kernelsu_defconfig",
+        "arch/arm64/configs/rothko_pmsg_ksu_defconfig",
+    ],
+)
+
+# Keep the complete v33 board profile and exclude only optional KSU hiding.
+filegroup(
+    name = "rothko_pmsg_ksu_v33_defconfigs",
+    srcs = [
+        ":rothko_nogz_vhe_n12_165_rekernel_defconfigs",
+        "arch/arm64/configs/rothko_pmsg_ksu_defconfig",
+    ],
+)
+
 filegroup(
     name = "rothko_permissive_diagnostic_defconfigs",
     srcs = [

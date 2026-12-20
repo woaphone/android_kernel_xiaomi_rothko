@@ -26,8 +26,9 @@
  */
 
 #define MTK_TUI_NOTIFY_CMD            13U
-#define MTK_TUI_NOTIFY_CONNECT_BIT    BIT_ULL(40)  /* 0x0000000100000000 */
-#define MTK_TUI_NOTIFY_SIGNAL_BIT     BIT_ULL(41)  /* 0x0000000200000000 */
+#define MTK_TUI_NOTIFY_CONNECT_BIT    BIT_ULL(40)                   /* 0x0000010000000000ULL */
+#define MTK_TUI_NOTIFY_SIGNAL_BIT     (BIT_ULL(41) | BIT_ULL(48))   /* 0x0001020000000000ULL */
+#define MTK_TUI_RPC_CMD_CALLBACK      0x5aU
 #define MTK_TUI_CB_POISON             0xdeadU
 
 /* Callback key pair, mirroring state+24 / state+28 in the stock module. */

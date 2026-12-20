@@ -543,6 +543,8 @@ struct adapter_device *adapter_device_register(const char *name,
 	adapter_dev->dev.release = adapter_device_release;
 	dev_set_name(&adapter_dev->dev, name);
 	dev_set_drvdata(&adapter_dev->dev, devdata);
+	adapter_dev_set_drvdata(adapter_dev, devdata);
+	adapter_dev->ops = ops;
 
 	/* Copy properties */
 	if (props) {
@@ -551,10 +553,9 @@ struct adapter_device *adapter_device_register(const char *name,
 	}
 	rc = device_register(&adapter_dev->dev);
 	if (rc) {
-		kfree(adapter_dev);
+		put_device(&adapter_dev->dev);
 		return ERR_PTR(rc);
 	}
-	adapter_dev->ops = ops;
 	return adapter_dev;
 }
 EXPORT_SYMBOL(adapter_device_register);

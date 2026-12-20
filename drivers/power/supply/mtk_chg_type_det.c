@@ -214,8 +214,11 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			    old_state == TYPEC_ATTACHED_CUSTOM_SRC ||
 			    old_state == TYPEC_ATTACHED_DBGACC_SNK ||
 			    old_state == TYPEC_ATTACHED_AUDIO) &&
-			    new_state == TYPEC_UNATTACHED) {
-			dev_info(mci->dev, "%s Charger plug out\n", __func__);
+			   (new_state == TYPEC_UNATTACHED ||
+			    new_state == TYPEC_ATTACHED_SRC ||
+			    new_state == TYPEC_ATTACHED_DEBUG)) {
+			dev_info(mci->dev, "%s Charger plug out (old=%u new=%u)\n",
+				 __func__, old_state, new_state);
 			handle_typec_pd_attach(mci, idx, ATTACH_TYPE_NONE);
 		}
 		break;

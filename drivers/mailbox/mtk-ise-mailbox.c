@@ -380,7 +380,7 @@ static int ise_mbox_probe(struct platform_device *pdev)
 	uint8_t status;
 	int ret;
 
-	if (IS_ERR(node)) {
+	if (!node) {
 		pr_err(PFX "%s: cannot find device node\n", __func__);
 		return -ENODEV;
 	}

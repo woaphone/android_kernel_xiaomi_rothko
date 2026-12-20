@@ -6,11 +6,13 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/rothko_pstore.h>
 #include <linux/suspend.h>
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
@@ -1123,6 +1125,81 @@ static int mtk_hwv_is_disable_done(struct scp_domain *scpd)
 	return 0;
 }
 
+static bool scpsys_vcp_resume_timeout;
+static DEFINE_SPINLOCK(scpsys_mminfra_vote_lock);
+static int scpsys_mminfra_vote_cnt;
+#define SCPSYS_MMINFRA_PWR_VOTE_BIT	28
+
+static int mtk_mminfra_hwv_is_enable_done(struct scp_domain *scpd);
+static int scpsys_wait_vcp_ready(struct scp_domain *mminfra_hwv);
+
+static int scpsys_mminfra_bus_vote(struct scp *scp, bool on)
+{
+	struct scp_domain *mminfra = scp ? scp->mminfra_hwv : NULL;
+	unsigned long flags;
+	u32 vote_msk = BIT(SCPSYS_MMINFRA_PWR_VOTE_BIT);
+	u32 vote_ofs, vote_ack, val = 0;
+	int tmp = 0, ret = 0, i = 0;
+
+	if (!mminfra || !mminfra->hwv_regmap)
+		return 0;
+
+	/* Wait for VCP readiness outside the IRQ-off spinlock to avoid hardlockup. */
+	if (on) {
+		ret = scpsys_wait_vcp_ready(mminfra);
+		if (ret < 0)
+			return ret;
+	}
+
+	spin_lock_irqsave(&scpsys_mminfra_vote_lock, flags);
+	if (on) {
+		if (++scpsys_mminfra_vote_cnt > 1) {
+			spin_unlock_irqrestore(&scpsys_mminfra_vote_lock, flags);
+			return 0;
+		}
+		vote_ofs = mminfra->data->hwv_set_ofs;
+		vote_ack = vote_msk;
+	} else {
+		if (scpsys_mminfra_vote_cnt <= 0) {
+			spin_unlock_irqrestore(&scpsys_mminfra_vote_lock, flags);
+			return 0;
+		}
+		if (--scpsys_mminfra_vote_cnt > 0) {
+			spin_unlock_irqrestore(&scpsys_mminfra_vote_lock, flags);
+			return 0;
+		}
+		vote_ofs = mminfra->data->hwv_clr_ofs;
+		vote_ack = 0;
+	}
+
+	regmap_write(mminfra->hwv_regmap, vote_ofs, vote_msk);
+	do {
+		regmap_write(mminfra->hwv_regmap, vote_ofs, vote_msk);
+		regmap_read(mminfra->hwv_regmap, mminfra->data->hwv_ofs, &val);
+		if ((val & vote_msk) == vote_ack)
+			break;
+		if (i++ > MTK_POLL_HWV_PREPARE_CNT) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		udelay(MTK_POLL_HWV_PREPARE_US);
+	} while (1);
+
+	if (!ret && on) {
+		tmp = 0;
+		ret = readx_poll_timeout_atomic(mtk_mminfra_hwv_is_enable_done,
+						mminfra, tmp, tmp > 0,
+						MTK_POLL_DELAY_US,
+						MTK_POLL_300MS_TIMEOUT);
+	}
+
+	if (ret && on)
+		scpsys_mminfra_vote_cnt--;
+
+	spin_unlock_irqrestore(&scpsys_mminfra_vote_lock, flags);
+	return ret;
+}
+
 static bool scpsys_may_defer_vcp(void)
 {
 #ifdef CONFIG_SUSPEND
@@ -1130,6 +1207,48 @@ static bool scpsys_may_defer_vcp(void)
 #else
 	return true;
 #endif
+}
+
+static int scpsys_attach_vcp_consumer(struct generic_pm_domain *genpd,
+				      struct device *dev)
+{
+	struct scp_domain *scpd = container_of(genpd, struct scp_domain, genpd);
+	struct scp_domain *mminfra = scpd->scp->mminfra_hwv;
+
+	if (READ_ONCE(system_state) >= SYSTEM_RUNNING || !scpsys_may_defer_vcp())
+		return 0;
+
+	if (!dev_is_platform(dev) || !dev->driver || device_is_bound(dev) ||
+	    to_platform_driver(dev->driver)->prevent_deferred_probe)
+		return 0;
+
+	if (!dev->of_node || of_count_phandle_with_args(dev->of_node, "power-domains",
+							"#power-domain-cells") != 1)
+		return 0;
+
+	if (mminfra && !mtk_check_vcp_is_ready(mminfra))
+		return -EPROBE_DEFER;
+
+	return 0;
+}
+
+static int scpsys_wait_vcp_ready(struct scp_domain *mminfra_hwv)
+{
+	int tmp = 0, ret;
+
+	if (scpsys_may_defer_vcp()) {
+		WRITE_ONCE(scpsys_vcp_resume_timeout, false);
+	} else if (READ_ONCE(scpsys_vcp_resume_timeout)) {
+		if (!mtk_check_vcp_is_ready(mminfra_hwv))
+			return -ETIMEDOUT;
+		WRITE_ONCE(scpsys_vcp_resume_timeout, false);
+	}
+
+	ret = readx_poll_timeout_atomic(mtk_check_vcp_is_ready, mminfra_hwv,
+			tmp, tmp > 0, MTK_POLL_DELAY_US, MTK_POLL_1S_TIMEOUT);
+	if (ret < 0 && !scpsys_may_defer_vcp())
+		WRITE_ONCE(scpsys_vcp_resume_timeout, true);
+	return ret;
 }
 
 static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
@@ -1141,11 +1260,7 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 	int ret = 0;
 	int tmp;
 	int i = 0;
-
-	/* During system resume, wait for READY instead of deferring a callback. */
-	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_WAIT_VCP) && scpsys_may_defer_vcp() &&
-	    !mtk_check_vcp_is_ready(scp->mminfra_hwv))
-		return -EPROBE_DEFER;
+	bool mminfra_voted = false;
 
 	if (scpd->hwv_regmap)
 		hwv_regmap = scpd->hwv_regmap;
@@ -1157,14 +1272,69 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 
 	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_WAIT_VCP)) {
 		/* Wait for firmware before accessing the MM bus. */
-		ret = readx_poll_timeout_atomic(mtk_check_vcp_is_ready, scp->mminfra_hwv,
-				tmp, tmp > 0, MTK_POLL_DELAY_US, MTK_POLL_1S_TIMEOUT);
+		ret = scpsys_wait_vcp_ready(scp->mminfra_hwv);
 		if (ret < 0) {
 			if (MTK_SCPD_CAPS(scpd, MTK_SCPD_INFRA_REQ_OPT))
 				turn_onoff_infra(INFRA_OFF);
 			dev_err(scp->dev, "VCP not ready for domain %s: %d\n", genpd->name, ret);
 			return ret;
 		}
+
+		if (!scpsys_may_defer_vcp() && scp->base) {
+			u32 mm_con = readl_relaxed(scp->base + 0xea8);
+			u32 hfrp_con = readl_relaxed(scp->base + 0xeac);
+			u32 vcp_sta = 0;
+			unsigned int attempt = rothko_s2idle_attempt();
+			const u32 ack_mask = PWR_ACK | PWR_ACK_2ND;
+
+			if (scp->mminfra_hwv && scp->mminfra_hwv->hwv_regmap)
+				regmap_read(scp->mminfra_hwv->hwv_regmap,
+					    scp->mminfra_hwv->data->hwv_done_ofs, &vcp_sta);
+			if (attempt) {
+				rothko_pstore_suspend_stage(attempt, "scpsys resume vcp_sta",
+							    (int)vcp_sta);
+				rothko_pstore_suspend_stage(attempt, "scpsys resume mm_hfrp_ack",
+							    (int)(((mm_con >> 28) << 4) |
+								  ((hfrp_con >> 28) & 0xf)));
+			}
+			if ((mm_con & ack_mask) != ack_mask ||
+			    (hfrp_con & ack_mask) != ack_mask) {
+				int poll;
+
+				for (poll = 0; poll < 5000; poll++) {
+					udelay(10);
+					mm_con = readl_relaxed(scp->base + 0xea8);
+					hfrp_con = readl_relaxed(scp->base + 0xeac);
+					if ((mm_con & ack_mask) == ack_mask &&
+					    (hfrp_con & ack_mask) == ack_mask)
+						break;
+				}
+				if (attempt)
+					rothko_pstore_suspend_stage(attempt, "scpsys resume mm_hfrp_wait",
+								    (int)(((mm_con >> 28) << 4) |
+									  ((hfrp_con >> 28) & 0xf)));
+				if ((mm_con & ack_mask) != ack_mask ||
+				    (hfrp_con & ack_mask) != ack_mask) {
+					if (MTK_SCPD_CAPS(scpd, MTK_SCPD_INFRA_REQ_OPT))
+						turn_onoff_infra(INFRA_OFF);
+					dev_err(scp->dev,
+						"MM/HFRP off on resume for %s (mm=0x%x hfrp=0x%x vcp=0x%x)\n",
+						genpd->name, mm_con, hfrp_con, vcp_sta);
+					return -ETIMEDOUT;
+				}
+			}
+		}
+
+		/* Pin MM_INFRA on before touching MMINFRA / MM-HW-CCF registers. */
+		ret = scpsys_mminfra_bus_vote(scp, true);
+		if (ret < 0) {
+			if (MTK_SCPD_CAPS(scpd, MTK_SCPD_INFRA_REQ_OPT))
+				turn_onoff_infra(INFRA_OFF);
+			dev_err(scp->dev, "MMINFRA vote failed for %s: %d\n",
+				genpd->name, ret);
+			return ret;
+		}
+		mminfra_voted = true;
 
 		/* Check the infra -> mminfra -> mmup bus state for SError. */
 		val = readl(scp->hwvdbg_infra_base + 0x870);
@@ -1214,6 +1384,9 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 
 	scpsys_clk_disable(scpd->lp_clk, MAX_CLKS);
 
+	if (mminfra_voted)
+		scpsys_mminfra_bus_vote(scp, false);
+
 	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_INFRA_REQ_OPT))
 		turn_onoff_infra(INFRA_OFF);
 
@@ -1226,12 +1399,19 @@ err_hwv_vote:
 err_hwv_prepare:
 	regmap_read(hwv_regmap, scpd->data->hwv_done_ofs, &val);
 	dev_err(scp->dev, "Failed to hwv prepare timeout %s(%d %x)\n", genpd->name, ret, val);
+	scpsys_clk_disable(scpd->lp_clk, MAX_CLKS);
 err_lp_clk:
 	dev_err(scp->dev, "Failed to enable lp clk %s(%d)\n", genpd->name, ret);
+	scpsys_clk_disable(scpd->clk, MAX_CLKS);
 err_clk:
 	dev_err(scp->dev, "Failed to enable clk %s(%d)\n", genpd->name, ret);
+	scpsys_regulator_disable(scpd);
 err_regulator:
 	dev_err(scp->dev, "Failed to power on domain %s(%d)\n", genpd->name, ret);
+	if (mminfra_voted)
+		scpsys_mminfra_bus_vote(scp, false);
+	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_INFRA_REQ_OPT))
+		turn_onoff_infra(INFRA_OFF);
 
 	return ret;
 }
@@ -1245,6 +1425,7 @@ static int scpsys_hwv_power_off(struct generic_pm_domain *genpd)
 	int ret = 0;
 	int tmp;
 	int i = 0;
+	bool mminfra_voted = false;
 
 	if (scpd->hwv_regmap)
 		hwv_regmap = scpd->hwv_regmap;
@@ -1260,6 +1441,10 @@ static int scpsys_hwv_power_off(struct generic_pm_domain *genpd)
 				tmp, tmp > 0, MTK_POLL_DELAY_US, MTK_POLL_1S_TIMEOUT);
 		if (ret < 0)
 			goto err_vcp_ready;
+		ret = scpsys_mminfra_bus_vote(scp, true);
+		if (ret < 0)
+			goto err_vcp_ready;
+		mminfra_voted = true;
 	}
 
 	ret = scpsys_clk_enable(scpd->lp_clk, MAX_CLKS);
@@ -1304,6 +1489,9 @@ static int scpsys_hwv_power_off(struct generic_pm_domain *genpd)
 	if (ret < 0)
 		goto err_regulator;
 
+	if (mminfra_voted)
+		scpsys_mminfra_bus_vote(scp, false);
+
 	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_INFRA_REQ_OPT))
 		turn_onoff_infra(INFRA_OFF);
 
@@ -1323,6 +1511,10 @@ err_hwv_prepare:
 	scpsys_clk_disable(scpd->lp_clk, MAX_CLKS);
 err_lp_clk:
 	dev_err(scp->dev, "Failed to power off domain %s(%d)\n", genpd->name, ret);
+	if (mminfra_voted)
+		scpsys_mminfra_bus_vote(scp, false);
+	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_INFRA_REQ_OPT))
+		turn_onoff_infra(INFRA_OFF);
 
 	return ret;
 }
@@ -1358,8 +1550,7 @@ int mt6989_scpsys_mminfra_hwv_power_ctrl(struct scp_domain *scpd, struct regmap 
 
 	/* wait until vcp is ready, check 0x1c00091c[1] = 1 */
 	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_WAIT_VCP)) {
-		ret = readx_poll_timeout_atomic(mtk_check_vcp_is_ready, scpd, tmp, tmp > 0,
-				MTK_POLL_DELAY_US, MTK_POLL_1S_TIMEOUT);
+		ret = scpsys_wait_vcp_ready(scpd);
 		if (ret < 0)
 			goto err_vcp_ready;
 	}
@@ -1376,10 +1567,10 @@ int mt6989_scpsys_mminfra_hwv_power_ctrl(struct scp_domain *scpd, struct regmap 
 	}
 
 	/* write twice to prevent clk idle */
-	regmap_write(regmap, vote_ofs, val);
+	regmap_write(regmap, vote_ofs, vote_msk);
 
 	do {
-		regmap_write(regmap, vote_ofs, val);
+		regmap_write(regmap, vote_ofs, vote_msk);
 		regmap_read(regmap, vote_sta, &val);
 		if ((val & vote_msk) == vote_ack)
 			break;
@@ -1421,10 +1612,6 @@ static int scpsys_mminfra_hwv_power_on(struct generic_pm_domain *genpd)
 {
 	struct scp_domain *scpd = container_of(genpd, struct scp_domain, genpd);
 	struct scp *scp = scpd->scp;
-
-	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_WAIT_VCP) && scpsys_may_defer_vcp() &&
-	    !mtk_check_vcp_is_ready(scpd))
-		return -EPROBE_DEFER;
 
 	return mt6989_scpsys_mminfra_hwv_power_ctrl(scpd, scpd->hwv_regmap,
 			scp->dev, genpd->name, true);
@@ -1728,6 +1915,10 @@ struct scp *mt6989_init_scp(struct platform_device *pdev,
 		}
 
 		genpd->name = data->name;
+		if (IS_REACHABLE(CONFIG_MTK_TINYSYS_VCP_SUPPORT) &&
+		    MTK_SCPD_CAPS(scpd, MTK_SCPD_WAIT_VCP))
+			genpd->attach_dev = scpsys_attach_vcp_consumer;
+
 		if (MTK_SCPD_CAPS(scpd, MTK_SCPD_MD_OPS)) {
 			genpd->power_off = scpsys_md_power_off;
 			genpd->power_on = scpsys_md_power_on;

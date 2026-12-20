@@ -61,7 +61,6 @@ static int g_max_temp = CONN_PWR_MAX_TEMP_HIGH;
 static int g_connsys_temp = CONN_PWR_INVALID_TEMP;
 static unsigned int g_customer_level;
 static unsigned long long g_radio_last_updated_time[CONN_PWR_DRV_MAX];
-static int g_thermal_level;
 
 /* device node related */
 static int gConnPwrMajor = CONN_PWR_DEV_MAJOR;
@@ -178,17 +177,15 @@ int conn_pwr_set_battery_level(int level)
 
 int conn_pwr_set_thermal_level(int level)
 {
-	struct conn_pwr_update_info info;
+	struct conn_pwr_update_info info = {
+		.reason = CONN_PWR_ARB_THERMAL_LEVEL,
+		.thermal_level = level,
+	};
 
-	pr_info("%s level = %d\n", __func__, level);
-	if (level < CONN_PWR_THER_LV_0 || level >= CONN_PWR_THER_LV_MAX) {
-		pr_info("invalid level %d\n", level);
-		return -1;
-	}
-	g_thermal_level = level;
-	info.reason = CONN_PWR_ARB_THERMAL_LEVEL;
-	conn_pwr_arbitrate(&info);
-	return 0;
+	if (level < CONN_PWR_THER_LV_0 || level >= CONN_PWR_THER_LV_MAX)
+		return -EINVAL;
+
+	return conn_pwr_arbitrate(&info);
 }
 EXPORT_SYMBOL(conn_pwr_set_thermal_level);
 
@@ -270,7 +267,7 @@ int conn_pwr_get_plat_level(enum conn_pwr_plat_type type, int *data)
 	else if (type == CONN_PWR_PLAT_CUSTOMER)
 		*data = g_customer_level;
 	else if (type == CONN_PWR_PLAT_THERMAL_LEVEL)
-		*data = g_thermal_level;
+		return conn_pwr_get_platform_level(type, data);
 	else {
 		pr_info("type %d is out of range.\n", type);
 		return -2;

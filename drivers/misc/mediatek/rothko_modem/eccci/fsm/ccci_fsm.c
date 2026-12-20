@@ -1484,6 +1484,7 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 			0, 0, 0, 0, 0, 0, &res);
 		CCCI_NORMAL_LOG(MD_SYS1, FSM, "%s [CCIF_CLK_RELEASE] res = 0x%lX\n",
 			__func__, res.a0);
+		__pm_relax(ctl->wakelock);
 		return;
 	}
 	/* 4. check result, finish command */

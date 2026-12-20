@@ -7,8 +7,12 @@
 #include <linux/compat.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/gfp.h>
 #include <linux/limits.h>
 #include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/poll.h>
+#include <linux/wait.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -20,6 +24,16 @@
 
 #define THP_IC_MAX_WORDS	256
 
+static_assert(sizeof(struct xiaomi_touch_request) == 520);
+static_assert(sizeof(struct xiaomi_touch_info) == 214);
+
+struct xiaomi_touch_mode_entry {
+	s32 cur;
+	s32 def;
+	s32 min;
+	s32 max;
+};
+
 struct xiaomi_touch_backend {
 	struct class *class;
 	struct device *sysdev;
@@ -27,11 +41,29 @@ struct xiaomi_touch_backend {
 	const struct xiaomi_touch_ops *ops;
 	void *data;
 	u32 factor;
+	u8 selected_touch_id;
 	bool fod_pressed;
 	bool touch_raw_enabled;
 	u32 thp_cmd;
 	u32 thp_out[THP_IC_MAX_WORDS];
 	size_t thp_out_len;
+	struct xiaomi_touch_mode_entry modes[XIAOMI_TOUCH_MODE_COUNT];
+	s32 thp_modes[XIAOMI_TOUCH_MODE_THP_COUNT];
+	s32 thp_ic_modes[XIAOMI_TOUCH_MODE_THP_IC_COUNT];
+	s32 edge_values[128];
+	u16 edge_length;
+	struct {
+		u16 mode;
+		s32 val;
+		bool used;
+	} ext_modes[64];
+	void *mmap_page;
+	wait_queue_head_t poll_wq;
+};
+
+struct xiaomi_touch_fd {
+	u8 touch_id;
+	u8 mmap_cmd;
 };
 
 /* Also serializes unbind against open descriptors and backend requests. */
@@ -197,13 +229,17 @@ static ssize_t touch_thp_ic_cmd_data_store(struct device *dev,
 		return -EOPNOTSUPP;
 	if (count > THP_IC_MAX_WORDS * 12)
 		return -EINVAL;
-	copy = memdup_user_nul(buf, count);
-	if (IS_ERR(copy))
-		return PTR_ERR(copy);
+	copy = kmemdup_nul(buf, count, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
 
 	tok = strim(copy);
 	while (tok && *tok && in_len < ARRAY_SIZE(in)) {
 		unsigned long val;
+
+		sep = strpbrk(tok, ", \t\n");
+		if (sep)
+			*sep = '\0';
 
 		ret = kstrtoul(tok, 0, &val);
 		if (ret)
@@ -213,10 +249,11 @@ static ssize_t touch_thp_ic_cmd_data_store(struct device *dev,
 			goto out;
 		}
 		in[in_len++] = (u32)val;
-		sep = strpbrk(tok, ", \t\n");
 		if (!sep)
 			break;
-		tok = skip_spaces(sep + 1);
+		tok = sep + 1;
+		while (*tok && strchr(", \t\n", *tok))
+			tok++;
 	}
 	if (!in_len) {
 		ret = -EINVAL;
@@ -273,14 +310,353 @@ static const struct attribute_group xiaomi_touch_group = {
 };
 __ATTRIBUTE_GROUPS(xiaomi_touch);
 
-static long xiaomi_touch_ioctl(struct file *file, unsigned int cmd,
-			       unsigned long arg)
+static void xiaomi_touch_init_modes(struct xiaomi_touch_backend *backend)
+{
+	static const struct xiaomi_touch_mode_entry defaults[XIAOMI_TOUCH_MODE_COUNT] = {
+		[XIAOMI_TOUCH_MODE_GAME_MODE]          = { 0, 0, 0, 1 },
+		[XIAOMI_TOUCH_MODE_ACTIVE_MODE]        = { 0, 0, 0, 1 },
+		[XIAOMI_TOUCH_MODE_UP_THRESHOLD]       = { 3, 3, 0, 4 },
+		[XIAOMI_TOUCH_MODE_TOLERANCE]          = { 2, 2, 0, 4 },
+		[XIAOMI_TOUCH_MODE_AIM_SENSITIVITY]    = { 2, 2, 0, 4 },
+		[XIAOMI_TOUCH_MODE_TAP_STABILITY]      = { 2, 2, 0, 4 },
+		[XIAOMI_TOUCH_MODE_EXPERT_MODE]        = { 1, 1, 1, 3 },
+		[XIAOMI_TOUCH_MODE_EDGE_FILTER]        = { 2, 2, 0, 3 },
+		[XIAOMI_TOUCH_MODE_PANEL_ORIENTATION]  = { 0, 0, 0, 3 },
+		[XIAOMI_TOUCH_MODE_REPORT_RATE_LEGACY] = { 0, 0, 0, 1 },
+		[XIAOMI_TOUCH_MODE_FOD_ENABLE]         = { 0, 0, 0, 3 },
+		[XIAOMI_TOUCH_MODE_AOD_ENABLE]         = { 0, 0, 0, 1 },
+		[XIAOMI_TOUCH_MODE_RESIST_RF]          = { 0, 0, 0, 1 },
+		[XIAOMI_TOUCH_MODE_IDLE_TIME]          = { 0, 0, 0, 100 },
+		[XIAOMI_TOUCH_MODE_DOUBLETAP]          = { 0, 0, 0, 1 },
+		[XIAOMI_TOUCH_MODE_GRIP_MODE]          = { 0, 0, 0, 100 },
+		[XIAOMI_TOUCH_MODE_FOD_ICON]           = { 0, 0, 0, 1 },
+		[XIAOMI_TOUCH_MODE_NONUI]              = { 0, 0, 0, 2 },
+		[XIAOMI_TOUCH_MODE_DEBUG_LEVEL]        = { 0, 0, 0, 4 },
+		[XIAOMI_TOUCH_MODE_POWER_STATUS]       = { 0, 0, 0, 1 },
+	};
+	size_t i;
+
+	memcpy(backend->modes, defaults, sizeof(defaults));
+	for (i = XIAOMI_TOUCH_MODE_THP_MIN; i < XIAOMI_TOUCH_MODE_COUNT; i++) {
+		backend->modes[i].cur = 0;
+		backend->modes[i].def = 0;
+		backend->modes[i].min = 0;
+		backend->modes[i].max = 1;
+	}
+}
+
+static bool xiaomi_touch_is_thp_mode(u16 mode)
+{
+	return mode >= XIAOMI_TOUCH_MODE_THP_MIN && mode <= XIAOMI_TOUCH_MODE_THP_MAX;
+}
+
+static bool xiaomi_touch_is_thp_ic_mode(u16 mode)
+{
+	return mode >= XIAOMI_TOUCH_MODE_THP_IC_BASE &&
+	       mode < XIAOMI_TOUCH_MODE_THP_IC_BASE + XIAOMI_TOUCH_MODE_THP_IC_COUNT;
+}
+
+static bool xiaomi_touch_is_ext_mode(u16 mode)
+{
+	return (mode >= 1000 && mode < 2000) || (mode >= 10000 && mode < 12000);
+}
+
+static void xiaomi_touch_ext_set(struct xiaomi_touch_backend *backend,
+				 u16 mode, s32 val)
+{
+	size_t i, empty = ARRAY_SIZE(backend->ext_modes);
+
+	for (i = 0; i < ARRAY_SIZE(backend->ext_modes); i++) {
+		if (backend->ext_modes[i].used &&
+		    backend->ext_modes[i].mode == mode) {
+			backend->ext_modes[i].val = val;
+			return;
+		}
+		if (!backend->ext_modes[i].used && empty == ARRAY_SIZE(backend->ext_modes))
+			empty = i;
+	}
+	if (empty < ARRAY_SIZE(backend->ext_modes)) {
+		backend->ext_modes[empty].mode = mode;
+		backend->ext_modes[empty].val = val;
+		backend->ext_modes[empty].used = true;
+	}
+}
+
+static s32 xiaomi_touch_ext_get(struct xiaomi_touch_backend *backend, u16 mode)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(backend->ext_modes); i++) {
+		if (backend->ext_modes[i].used &&
+		    backend->ext_modes[i].mode == mode)
+			return backend->ext_modes[i].val;
+	}
+	return 0;
+}
+
+static void xiaomi_touch_cache_cur(struct xiaomi_touch_backend *backend,
+				   u16 mode, s32 val)
+{
+	if (mode < XIAOMI_TOUCH_MODE_COUNT)
+		backend->modes[mode].cur = val;
+	if (xiaomi_touch_is_thp_mode(mode))
+		backend->thp_modes[mode - XIAOMI_TOUCH_MODE_THP_MIN] = val;
+	else if (xiaomi_touch_is_thp_ic_mode(mode))
+		backend->thp_ic_modes[mode - XIAOMI_TOUCH_MODE_THP_IC_BASE] = val;
+	else if (xiaomi_touch_is_ext_mode(mode))
+		xiaomi_touch_ext_set(backend, mode, val);
+}
+
+static int xiaomi_touch_read_cached(struct xiaomi_touch_backend *backend,
+				    u8 command, u16 mode, s32 *out)
+{
+	if (mode < XIAOMI_TOUCH_MODE_COUNT) {
+		const struct xiaomi_touch_mode_entry *e = &backend->modes[mode];
+
+		switch (command) {
+		case XIAOMI_TOUCH_CMD_GET_CUR_VALUE:
+		case XIAOMI_TOUCH_CMD_GET_THP_IC_CUR_VALUE:
+			*out = e->cur;
+			return 0;
+		case XIAOMI_TOUCH_CMD_GET_DEF_VALUE:
+			*out = e->def;
+			return 0;
+		case XIAOMI_TOUCH_CMD_GET_MIN_VALUE:
+			*out = e->min;
+			return 0;
+		case XIAOMI_TOUCH_CMD_GET_MAX_VALUE:
+			*out = e->max;
+			return 0;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
+	if (xiaomi_touch_is_thp_mode(mode)) {
+		switch (command) {
+		case XIAOMI_TOUCH_CMD_GET_CUR_VALUE:
+		case XIAOMI_TOUCH_CMD_GET_THP_IC_CUR_VALUE:
+			*out = backend->thp_modes[mode - XIAOMI_TOUCH_MODE_THP_MIN];
+			return 0;
+		case XIAOMI_TOUCH_CMD_GET_DEF_VALUE:
+		case XIAOMI_TOUCH_CMD_GET_MIN_VALUE:
+			*out = 0;
+			return 0;
+		case XIAOMI_TOUCH_CMD_GET_MAX_VALUE:
+			*out = 1;
+			return 0;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
+	if (xiaomi_touch_is_thp_ic_mode(mode) &&
+	    (command == XIAOMI_TOUCH_CMD_GET_CUR_VALUE ||
+	     command == XIAOMI_TOUCH_CMD_GET_THP_IC_CUR_VALUE)) {
+		*out = backend->thp_ic_modes[mode - XIAOMI_TOUCH_MODE_THP_IC_BASE];
+		return 0;
+	}
+	if (xiaomi_touch_is_ext_mode(mode)) {
+		switch (command) {
+		case XIAOMI_TOUCH_CMD_GET_CUR_VALUE:
+		case XIAOMI_TOUCH_CMD_GET_THP_IC_CUR_VALUE:
+			*out = xiaomi_touch_ext_get(backend, mode);
+			return 0;
+		case XIAOMI_TOUCH_CMD_GET_DEF_VALUE:
+		case XIAOMI_TOUCH_CMD_GET_MIN_VALUE:
+			*out = 0;
+			return 0;
+		case XIAOMI_TOUCH_CMD_GET_MAX_VALUE:
+			*out = 1000;
+			return 0;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
+	return -EOPNOTSUPP;
+}
+
+static int xiaomi_touch_handle_request(struct xiaomi_touch_backend *backend,
+				       struct xiaomi_touch_request *req)
+{
+	u16 mode = req->mode;
+	int ret = -EOPNOTSUPP;
+	s32 val;
+
+	switch (req->command) {
+	case XIAOMI_TOUCH_CMD_SET_CUR_VALUE:
+		val = req->values[0];
+		if (xiaomi_touch_is_thp_mode(mode)) {
+			xiaomi_touch_cache_cur(backend, mode, val);
+			return 0;
+		}
+		if (backend->ops && backend->ops->request)
+			ret = backend->ops->request(backend->data, req);
+		if (!ret) {
+			xiaomi_touch_cache_cur(backend, mode, val);
+			return 0;
+		}
+		if (ret == -EOPNOTSUPP &&
+		    (mode < XIAOMI_TOUCH_MODE_COUNT ||
+		     xiaomi_touch_is_thp_ic_mode(mode) ||
+		     xiaomi_touch_is_ext_mode(mode))) {
+			xiaomi_touch_cache_cur(backend, mode, val);
+			return 0;
+		}
+		return ret;
+
+	case XIAOMI_TOUCH_CMD_GET_CUR_VALUE:
+	case XIAOMI_TOUCH_CMD_GET_DEF_VALUE:
+	case XIAOMI_TOUCH_CMD_GET_MIN_VALUE:
+	case XIAOMI_TOUCH_CMD_GET_MAX_VALUE:
+		if (backend->ops && backend->ops->request)
+			ret = backend->ops->request(backend->data, req);
+		if (!ret) {
+			if (req->command == XIAOMI_TOUCH_CMD_GET_CUR_VALUE &&
+			    req->length >= 1)
+				xiaomi_touch_cache_cur(backend, mode, req->values[0]);
+			return 0;
+		}
+		if (ret != -EOPNOTSUPP)
+			return ret;
+		ret = xiaomi_touch_read_cached(backend, req->command, mode, &val);
+		if (ret)
+			return ret;
+		req->values[0] = val;
+		req->length = 1;
+		return 0;
+
+	case XIAOMI_TOUCH_CMD_GET_MODE_ALL:
+		if (backend->ops && backend->ops->request)
+			ret = backend->ops->request(backend->data, req);
+		if (!ret)
+			return 0;
+		if (ret != -EOPNOTSUPP)
+			return ret;
+		if (mode < XIAOMI_TOUCH_MODE_COUNT) {
+			const struct xiaomi_touch_mode_entry *e = &backend->modes[mode];
+
+			req->values[0] = e->cur;
+			req->values[1] = e->def;
+			req->values[2] = e->min;
+			req->values[3] = e->max;
+			req->length = 4;
+			return 0;
+		}
+		if (xiaomi_touch_is_thp_mode(mode)) {
+			req->values[0] = backend->thp_modes[mode - XIAOMI_TOUCH_MODE_THP_MIN];
+			req->values[1] = 0;
+			req->values[2] = 0;
+			req->values[3] = 1;
+			req->length = 4;
+			return 0;
+		}
+		return -EOPNOTSUPP;
+
+	case XIAOMI_TOUCH_CMD_RESET_MODE:
+		if (mode < XIAOMI_TOUCH_MODE_COUNT) {
+			s32 def = backend->modes[mode].def;
+
+			xiaomi_touch_cache_cur(backend, mode, def);
+			if (mode == XIAOMI_TOUCH_MODE_GRIP_MODE) {
+				memset(backend->edge_values, 0, sizeof(backend->edge_values));
+				backend->edge_length = 0;
+			}
+			if (xiaomi_touch_is_thp_mode(mode))
+				return 0;
+			if (backend->ops && backend->ops->request) {
+				req->command = XIAOMI_TOUCH_CMD_SET_CUR_VALUE;
+				req->length = 1;
+				req->values[0] = def;
+				ret = backend->ops->request(backend->data, req);
+				req->command = XIAOMI_TOUCH_CMD_RESET_MODE;
+				if (ret && ret != -EOPNOTSUPP)
+					return ret;
+			}
+			return 0;
+		}
+		if (xiaomi_touch_is_thp_mode(mode)) {
+			backend->thp_modes[mode - XIAOMI_TOUCH_MODE_THP_MIN] = 0;
+			return 0;
+		}
+		if (xiaomi_touch_is_ext_mode(mode)) {
+			xiaomi_touch_ext_set(backend, mode, 0);
+			return 0;
+		}
+		if (backend->ops && backend->ops->request)
+			return backend->ops->request(backend->data, req);
+		return -EOPNOTSUPP;
+
+	case XIAOMI_TOUCH_CMD_SET_LONG_VALUE:
+		if (req->length == 0 || req->length > ARRAY_SIZE(req->values))
+			return -EINVAL;
+		if (mode == XIAOMI_TOUCH_MODE_GRIP_MODE) {
+			memcpy(backend->edge_values, req->values,
+			       req->length * sizeof(req->values[0]));
+			backend->edge_length = req->length;
+			backend->modes[XIAOMI_TOUCH_MODE_GRIP_MODE].cur = req->values[0];
+		}
+		if (backend->ops && backend->ops->request)
+			ret = backend->ops->request(backend->data, req);
+		if (!ret)
+			return 0;
+		if (ret == -EOPNOTSUPP &&
+		    (mode == XIAOMI_TOUCH_MODE_GRIP_MODE ||
+		     xiaomi_touch_is_thp_mode(mode) ||
+		     xiaomi_touch_is_ext_mode(mode))) {
+			xiaomi_touch_cache_cur(backend, mode, req->values[0]);
+			return 0;
+		}
+		return ret;
+
+	case XIAOMI_TOUCH_CMD_SET_THP_IC_CUR_VALUE:
+		val = req->values[0];
+		if (backend->ops && backend->ops->request)
+			ret = backend->ops->request(backend->data, req);
+		if (!ret || ret == -EOPNOTSUPP) {
+			xiaomi_touch_cache_cur(backend, mode, val);
+			return 0;
+		}
+		return ret;
+
+	case XIAOMI_TOUCH_CMD_GET_THP_IC_CUR_VALUE:
+		if (backend->ops && backend->ops->request)
+			ret = backend->ops->request(backend->data, req);
+		if (!ret) {
+			if (req->length >= 1)
+				xiaomi_touch_cache_cur(backend, mode, req->values[0]);
+			return 0;
+		}
+		if (ret != -EOPNOTSUPP)
+			return ret;
+		ret = xiaomi_touch_read_cached(backend, req->command, mode, &val);
+		if (ret)
+			return ret;
+		req->values[0] = val;
+		req->length = 1;
+		return 0;
+
+	case XIAOMI_TOUCH_CMD_COMMON_DATA:
+		return 0;
+
+	case XIAOMI_TOUCH_CMD_SET_PALM:
+		val = req->length >= 1 ? (req->values[0] != 0) : 0;
+		if (backend->ops && backend->ops->write_palm) {
+			ret = backend->ops->write_palm(backend->data, val != 0);
+			if (ret)
+				return ret;
+		}
+		xiaomi_touch_cache_cur(backend, XIAOMI_TOUCH_MODE_PALM_SENSOR, val);
+		return 0;
+
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static long xiaomi_touch_ioctl_mode(unsigned int cmd, unsigned long arg)
 {
 	struct xiaomi_touch_request request;
 	int ret;
 
-	if (_IOC_TYPE(cmd) != 'T' || _IOC_NR(cmd) != 0)
-		return -ENOTTY;
 	if (_IOC_SIZE(cmd) != sizeof(request))
 		return -EINVAL;
 	if (copy_from_user(&request, (void __user *)arg, sizeof(request)))
@@ -290,10 +666,8 @@ static long xiaomi_touch_ioctl(struct file *file, unsigned int cmd,
 	mutex_lock(&xiaomi_touch_lock);
 	if (!xiaomi_touch)
 		ret = -ENODEV;
-	else if (!xiaomi_touch->ops->request)
-		ret = -EOPNOTSUPP;
 	else
-		ret = xiaomi_touch->ops->request(xiaomi_touch->data, &request);
+		ret = xiaomi_touch_handle_request(xiaomi_touch, &request);
 	mutex_unlock(&xiaomi_touch_lock);
 	if (ret)
 		return ret;
@@ -302,9 +676,160 @@ static long xiaomi_touch_ioctl(struct file *file, unsigned int cmd,
 	return 0;
 }
 
+static long xiaomi_touch_ioctl_get_info(unsigned int cmd, unsigned long arg)
+{
+	struct xiaomi_touch_info info;
+
+	if (_IOC_SIZE(cmd) != sizeof(info))
+		return -EINVAL;
+	memset(&info, 0, sizeof(info));
+	mutex_lock(&xiaomi_touch_lock);
+	if (!xiaomi_touch) {
+		mutex_unlock(&xiaomi_touch_lock);
+		return -ENODEV;
+	}
+	info.x_resolution = 1220;
+	info.y_resolution = 2712;
+	info.rx_num = 18;
+	info.tx_num = 39;
+	info.super_resolution_factor = (u8)min_t(u32, xiaomi_touch->factor, U8_MAX);
+	info.frame_page_size = 1;
+	info.frame_buf_cnt = 1;
+	info.common_page_size = 1;
+	info.common_buf_cnt = 1;
+	strscpy(info.driver_version, "rothko-6.18", sizeof(info.driver_version));
+	mutex_unlock(&xiaomi_touch_lock);
+	if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+		return -EFAULT;
+	return 0;
+}
+
+static long xiaomi_touch_ioctl_select_id(unsigned int cmd, unsigned long arg)
+{
+	unsigned int size = _IOC_SIZE(cmd);
+	u8 touch_id;
+
+	if (size == 0) {
+		if (arg > 1)
+			return -EINVAL;
+		touch_id = (u8)arg;
+	} else if (size == sizeof(s32)) {
+		s32 id32;
+
+		if (copy_from_user(&id32, (void __user *)arg, sizeof(id32)))
+			return -EFAULT;
+		if (id32 < 0 || id32 > 1)
+			return -EINVAL;
+		touch_id = (u8)id32;
+	} else if (size == sizeof(u8)) {
+		if (copy_from_user(&touch_id, (void __user *)arg, sizeof(touch_id)))
+			return -EFAULT;
+		if (touch_id > 1)
+			return -EINVAL;
+	} else {
+		return -EINVAL;
+	}
+
+	mutex_lock(&xiaomi_touch_lock);
+	if (!xiaomi_touch) {
+		mutex_unlock(&xiaomi_touch_lock);
+		return -ENODEV;
+	}
+	xiaomi_touch->selected_touch_id = touch_id;
+	mutex_unlock(&xiaomi_touch_lock);
+	return 0;
+}
+
+static int xiaomi_touch_dev_open(struct inode *inode, struct file *file)
+{
+	struct xiaomi_touch_fd *fd;
+
+	fd = kzalloc(sizeof(*fd), GFP_KERNEL);
+	if (!fd)
+		return -ENOMEM;
+	file->private_data = fd;
+	return 0;
+}
+
+static int xiaomi_touch_dev_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	file->private_data = NULL;
+	return 0;
+}
+
+static __poll_t xiaomi_touch_dev_poll(struct file *file, poll_table *wait)
+{
+	struct xiaomi_touch_backend *backend;
+
+	mutex_lock(&xiaomi_touch_lock);
+	backend = xiaomi_touch;
+	if (backend)
+		poll_wait(file, &backend->poll_wq, wait);
+	mutex_unlock(&xiaomi_touch_lock);
+
+	return backend ? 0 : (EPOLLHUP | EPOLLERR);
+}
+
+static int xiaomi_touch_dev_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct xiaomi_touch_fd *fd = file->private_data;
+	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long pfn;
+	int ret = -EINVAL;
+
+	if (!fd || !size || size > PAGE_SIZE)
+		return -EINVAL;
+	if (fd->mmap_cmd < 1 || fd->mmap_cmd > 3)
+		return -EINVAL;
+
+	mutex_lock(&xiaomi_touch_lock);
+	if (!xiaomi_touch || !xiaomi_touch->mmap_page) {
+		ret = -ENODEV;
+	} else {
+		pfn = page_to_pfn(virt_to_page(xiaomi_touch->mmap_page));
+		ret = remap_pfn_range(vma, vma->vm_start, pfn, size,
+				      vma->vm_page_prot);
+	}
+	mutex_unlock(&xiaomi_touch_lock);
+	return ret;
+}
+
+static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
+				   unsigned long arg)
+{
+	struct xiaomi_touch_fd *fd = file->private_data;
+
+	if (_IOC_TYPE(cmd) != 'T')
+		return -ENOTTY;
+
+	switch (_IOC_NR(cmd)) {
+	case 0:
+		return xiaomi_touch_ioctl_mode(cmd, arg);
+	case 1:
+		return xiaomi_touch_ioctl_get_info(cmd, arg);
+	case 2:
+		if (fd)
+			fd->mmap_cmd = (u8)arg;
+		return 0;
+	case 3:
+		if (fd && _IOC_SIZE(cmd) == 0 && arg <= 1)
+			fd->touch_id = (u8)arg;
+		return xiaomi_touch_ioctl_select_id(cmd, arg);
+	case 5:
+		return -EAGAIN;
+	default:
+		return -ENOTTY;
+	}
+}
+
 static const struct file_operations xiaomi_touch_fops = {
 	.owner = THIS_MODULE,
-	.unlocked_ioctl = xiaomi_touch_ioctl,
+	.open = xiaomi_touch_dev_open,
+	.release = xiaomi_touch_dev_release,
+	.poll = xiaomi_touch_dev_poll,
+	.mmap = xiaomi_touch_dev_mmap,
+	.unlocked_ioctl = xiaomi_touch_dev_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
 
@@ -317,7 +842,10 @@ static void xiaomi_touch_unregister(void *arg)
 	mutex_lock(&xiaomi_touch_fod_lock);
 	xiaomi_touch = NULL;
 	mutex_unlock(&xiaomi_touch_fod_lock);
+	wake_up_interruptible_all(&backend->poll_wq);
 	mutex_unlock(&xiaomi_touch_lock);
+	if (backend->mmap_page)
+		free_page((unsigned long)backend->mmap_page);
 	device_unregister(backend->sysdev);
 	class_destroy(backend->class);
 }
@@ -343,6 +871,11 @@ int devm_xiaomi_touch_register(struct device *dev,
 	backend->ops = ops;
 	backend->data = data;
 	backend->factor = resolution_factor;
+	init_waitqueue_head(&backend->poll_wq);
+	backend->mmap_page = (void *)get_zeroed_page(GFP_KERNEL);
+	if (!backend->mmap_page)
+		return -ENOMEM;
+	xiaomi_touch_init_modes(backend);
 	backend->misc.minor = MISC_DYNAMIC_MINOR;
 	backend->misc.name = "xiaomi-touch";
 	backend->misc.fops = &xiaomi_touch_fops;
@@ -381,6 +914,8 @@ int devm_xiaomi_touch_register(struct device *dev,
 
 out_unlock:
 	mutex_unlock(&xiaomi_touch_lock);
+	if (backend->mmap_page)
+		free_page((unsigned long)backend->mmap_page);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(devm_xiaomi_touch_register);

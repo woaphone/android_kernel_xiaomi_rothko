@@ -12,6 +12,7 @@
  *  See http://www.gnu.org/licenses/gpl-2.0.html for more details.
  */
 
+#include <linux/mutex.h>
 #include "btmtk_main.h"
 #include "btmtk_chip_if.h"
 #include "btmtk_fw_log.h"
@@ -74,6 +75,7 @@ static struct device *BT_dev;
 static uint8_t i_buf[BT_BUFFER_SIZE]; /* Input buffer for read */
 static uint8_t o_buf[BT_BUFFER_SIZE]; /* Output buffer for write */
 static uint8_t ioc_buf[IOCTL_BT_HOST_INTTRX_SIZE];
+static DEFINE_MUTEX(bt_ioc_buf_lock);
 
 extern struct btmtk_dev *g_sbdev;
 extern void bthost_debug_init(void);
@@ -439,6 +441,8 @@ OUT:
 
 static int _ioctl_copy_evt_to_buf(uint8_t *buf, int len)
 {
+	if (!buf || len < 0 || len > (int)sizeof(ioc_buf) - 1)
+		return -EINVAL;
 	memset(ioc_buf, 0x00, sizeof(ioc_buf));
 	ioc_buf[0] = 0x04; // evt packet type
 	memcpy(ioc_buf + 1, buf, len); // copy evt to ioctl buffer
@@ -451,6 +455,7 @@ static long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long
 	int32_t retval = 0;
 
 	BTMTK_DBG("%s: cmd[0x%08x]", __func__, cmd);
+	mutex_lock(&bt_ioc_buf_lock);
 	memset(ioc_buf, 0x00, sizeof(ioc_buf));
 	switch (cmd) {
 	case COMBO_IOCTL_BT_HOST_DEBUG:
@@ -458,11 +463,15 @@ static long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long
 		 * input: arg(buf_size = 32): id[0:3], value[4:7], desc[8:31]
 		 * output: none
 		 */
-		if (copy_from_user(ioc_buf, (uint8_t __user *)arg, IOCTL_BT_HOST_DEBUG_BUF_SIZE))
+		if (IOCTL_BT_HOST_DEBUG_BUF_SIZE > sizeof(ioc_buf)) {
+			retval = -EINVAL;
+		} else if (copy_from_user(ioc_buf, (uint8_t __user *)arg,
+					  IOCTL_BT_HOST_DEBUG_BUF_SIZE)) {
 			retval = -EFAULT;
-		else {
+		} else {
 			uint32_t *pint32 = (uint32_t *)&ioc_buf[0];
 
+			ioc_buf[IOCTL_BT_HOST_DEBUG_BUF_SIZE - 1] = '\0';
 			BTMTK_INFO_LIMITTED("%s: id[%x], value[0x%08x], desc[%s]", __func__, pint32[0], pint32[1], &ioc_buf[8]);
 			bthost_debug_save(pint32[0], pint32[1], (char *)&ioc_buf[8]);
 		}
@@ -472,9 +481,15 @@ static long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long
 		 * input: arg(buf_size = 128): hci cmd raw data
 		 * output: arg(buf_size = 128): hci evt raw data
 		 */
-		if (copy_from_user(ioc_buf, (uint8_t __user *)arg, IOCTL_BT_HOST_INTTRX_SIZE))
+		if (!g_sbdev) {
+			retval = -ENODEV;
+			break;
+		}
+		if (copy_from_user(ioc_buf, (uint8_t __user *)arg, sizeof(ioc_buf))) {
 			retval = -EFAULT;
-		else {
+		} else if ((size_t)ioc_buf[3] + 4 > sizeof(ioc_buf)) {
+			retval = -EINVAL;
+		} else {
 			BTMTK_DBG_RAW(ioc_buf, ioc_buf[3] + 4, "%s: len[%d] TX: ", __func__, ioc_buf[3] + 4);
 			/* DynamicAdjustTxPower function */
 			if (ioc_buf[0] == 0x01 && ioc_buf[1] == 0x2D && ioc_buf[2] == 0xFC) {
@@ -482,7 +497,7 @@ static long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long
 					btmtk_query_tx_power(g_sbdev, _ioctl_copy_evt_to_buf);
 				else
 					btmtk_set_tx_power(g_sbdev, ioc_buf[5], _ioctl_copy_evt_to_buf);
-				if (copy_to_user((uint8_t __user *)arg, ioc_buf, IOCTL_BT_HOST_INTTRX_SIZE))
+				if (copy_to_user((uint8_t __user *)arg, ioc_buf, sizeof(ioc_buf)))
 					retval = -EFAULT;
 			} else
 				retval = -EFAULT;
@@ -491,6 +506,7 @@ static long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long
 	default:
 		break;
 	}
+	mutex_unlock(&bt_ioc_buf_lock);
 
 	return retval;
 }

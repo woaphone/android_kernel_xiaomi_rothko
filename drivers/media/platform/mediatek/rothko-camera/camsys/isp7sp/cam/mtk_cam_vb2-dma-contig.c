@@ -80,7 +80,7 @@ static void *mtk_cam_vb2_vaddr(struct vb2_buffer *vb, void *buf_priv)
 
 	MTK_CAM_TRACE_FUNC_BEGIN(BUFFER);
 	if (!buf->vaddr && buf->db_attach)
-		ret = dma_buf_vmap(buf->db_attach->dmabuf, &buf->map);
+		ret = dma_buf_vmap_unlocked(buf->db_attach->dmabuf, &buf->map);
 
 	if(buf->sync)
 		buf->vaddr = WARN_ON(ret) ? NULL : buf->map.vaddr;
@@ -158,7 +158,7 @@ static int mtk_cam_vb2_map_dmabuf(void *mem_priv)
 	MTK_CAM_TRACE_FUNC_BEGIN(BUFFER);
 
 	/* get the associated scatterlist for this buffer */
-	sgt = dma_buf_map_attachment(buf->db_attach, buf->dma_dir);
+	sgt = dma_buf_map_attachment_unlocked(buf->db_attach, buf->dma_dir);
 	if (IS_ERR(sgt)) {
 		pr_info("Error getting dmabuf scatterlist\n");
 		return -EINVAL;
@@ -169,7 +169,7 @@ static int mtk_cam_vb2_map_dmabuf(void *mem_priv)
 	if (contig_size < buf->size) {
 		pr_info("contiguous chunk is too small %lu/%lu\n",
 		       contig_size, buf->size);
-		dma_buf_unmap_attachment(buf->db_attach, sgt, buf->dma_dir);
+		dma_buf_unmap_attachment_unlocked(buf->db_attach, sgt, buf->dma_dir);
 		return -EFAULT;
 	}
 
@@ -199,10 +199,10 @@ static void mtk_cam_vb2_unmap_dmabuf(void *mem_priv)
 	MTK_CAM_TRACE_FUNC_BEGIN(BUFFER);
 
 	if (buf->vaddr) {
-		dma_buf_vunmap(buf->db_attach->dmabuf, &buf->map);
+		dma_buf_vunmap_unlocked(buf->db_attach->dmabuf, &buf->map);
 		buf->vaddr = NULL;
 	}
-	dma_buf_unmap_attachment(buf->db_attach, sgt, buf->dma_dir);
+	dma_buf_unmap_attachment_unlocked(buf->db_attach, sgt, buf->dma_dir);
 
 	buf->dma_addr = 0;
 	buf->dma_sgt = NULL;

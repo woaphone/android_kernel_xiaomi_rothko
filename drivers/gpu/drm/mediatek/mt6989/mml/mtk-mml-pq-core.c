@@ -2419,11 +2419,9 @@ static int mml_pq_aal_readback_ioctl(unsigned long data)
 
 	remove_sub_task(chan, new_sub_task);
 	atomic_dec_if_positive(&new_sub_task->queued);
-	mml_pq_put_pq_task(new_pq_task);
-
-
 	dump_sub_task(new_sub_task, new_job_id, readback->is_dual, readback->cut_pos_x,
 		AAL_HIST_NUM + AAL_DUAL_INFO_NUM);
+	mml_pq_put_pq_task(new_pq_task);
 	mml_pq_msg("%s end job_id[%d]\n", __func__, job->new_job_id);
 	kfree(job);
 	kfree(readback);
@@ -2432,10 +2430,10 @@ static int mml_pq_aal_readback_ioctl(unsigned long data)
 wake_up_aal_readback_task:
 	remove_sub_task(chan, new_sub_task);
 	atomic_dec_if_positive(&new_sub_task->queued);
+	cancel_sub_task(new_sub_task);
 	mml_pq_put_pq_task(new_pq_task);
 	kfree(readback);
 	kfree(job);
-	cancel_sub_task(new_sub_task);
 	mml_pq_msg("%s end %d", __func__, ret);
 	return ret;
 }
@@ -2572,10 +2570,10 @@ static int mml_pq_hdr_readback_ioctl(unsigned long data)
 wake_up_hdr_readback_task:
 	remove_sub_task(chan, new_sub_task);
 	atomic_dec_if_positive(&new_sub_task->queued);
+	cancel_sub_task(new_sub_task);
 	mml_pq_put_pq_task(new_pq_task);
 	kfree(job);
 	kfree(readback);
-	cancel_sub_task(new_sub_task);
 	mml_pq_msg("%s end %d\n", __func__, ret);
 	return ret;
 }
@@ -2653,9 +2651,9 @@ static int mml_pq_wrot_callback_ioctl(unsigned long data)
 wake_up_wrot_callback_task:
 	remove_sub_task(chan, new_sub_task);
 	atomic_dec_if_positive(&new_sub_task->queued);
+	cancel_sub_task(new_sub_task);
 	mml_pq_put_pq_task(new_pq_task);
 	kfree(job);
-	cancel_sub_task(new_sub_task);
 	mml_pq_msg("%s end %d\n", __func__, ret);
 	return ret;
 }
@@ -2802,10 +2800,10 @@ static int mml_pq_clarity_readback_ioctl(unsigned long data)
 wake_up_clarity_readback_task:
 	remove_sub_task(chan, new_sub_task);
 	atomic_dec_if_positive(&new_sub_task->queued);
+	cancel_sub_task(new_sub_task);
 	mml_pq_put_pq_task(new_pq_task);
 	kfree(job);
 	kfree(readback);
-	cancel_sub_task(new_sub_task);
 	mml_pq_msg("%s end %d\n", __func__, ret);
 	return ret;
 }
@@ -2943,10 +2941,10 @@ static int mml_pq_dc_readback_ioctl(unsigned long data)
 wake_up_dc_readback_task:
 	remove_sub_task(chan, new_sub_task);
 	atomic_dec_if_positive(&new_sub_task->queued);
+	cancel_sub_task(new_sub_task);
 	mml_pq_put_pq_task(new_pq_task);
 	kfree(job);
 	kfree(readback);
-	cancel_sub_task(new_sub_task);
 	mml_pq_msg("%s end %d\n", __func__, ret);
 	return ret;
 }

@@ -415,7 +415,8 @@ int mtk_vcodec_dec_irq_setup(struct platform_device *pdev,
 	}
 
 	for (i = 0; i < MTK_VDEC_IRQ_NUM; i++) {
-		dev->dec_irq[i] = platform_get_irq(pdev, i);
+		dev->dec_irq[i] = (i == 0) ? platform_get_irq(pdev, i) :
+					     platform_get_irq_optional(pdev, i);
 		if (dev->dec_irq[i] < 0) {
 			if (i == 0) {
 				mtk_v4l2_err("Failed to platform_get_irq (%d)",

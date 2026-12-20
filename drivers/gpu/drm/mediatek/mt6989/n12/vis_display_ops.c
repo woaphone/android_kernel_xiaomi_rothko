@@ -131,6 +131,15 @@ long vis_ops_set_light_plus(struct vis_ctx *ctx, const void __user *arg)
 
 /* ==================== Power State Machine ==================== */
 
+static void vis_set_esd_check(struct vis_ctx *ctx, bool en)
+{
+	if (!ctx)
+		return;
+	WRITE_ONCE(ctx->need_esd_check, en);
+	if (en)
+		wake_up_interruptible(&ctx->hb_wait_wq);
+}
+
 void vis_ops_update_status_by_power(struct vis_ctx *ctx, u32 state)
 {
 	if (!ctx)
@@ -169,7 +178,7 @@ void vis_ops_update_status_by_power(struct vis_ctx *ctx, u32 state)
 static int vis_preload_thread_fn(void *data)
 {
 	struct vis_ctx *ctx = data;
-	bool loaded;
+	long preload_ret;
 
 	{
 		static bool __rothko_wm_once;
@@ -179,23 +188,29 @@ static int vis_preload_thread_fn(void *data)
 		pr_info("woaphone rothko vis_ops: woaphone only twice real heart, second is her\n");
 		}
 	}
-	vis_preload_bootcode(ctx);
-	loaded = !ctx->reload_bootcode;
-	vis_ops_update_status_by_power(ctx, VIS_PWR_SEMI_POWER);
-	if (loaded)
-		ctx->reload_bootcode = false;
+	preload_ret = vis_preload_bootcode(ctx);
+	mutex_lock(&ctx->power_lock);
+	if (ctx->power_status == VIS_PWR_PRELOAD_BOOTCODE) {
+		vis_ops_update_status_by_power(ctx, VIS_PWR_SEMI_POWER);
+		if (preload_ret == VIS_OK)
+			ctx->reload_bootcode = false;
+	}
+	WRITE_ONCE(ctx->preload_running, false);
+	mutex_unlock(&ctx->power_lock);
 	return 0;
 }
 
-static void vis_wait_preload_done(struct vis_ctx *ctx)
+static void vis_wait_preload_done_locked(struct vis_ctx *ctx)
 {
 	int i;
 
+	mutex_unlock(&ctx->power_lock);
 	for (i = 0; i < 60; i++) {
-		if (READ_ONCE(ctx->power_status) == VIS_PWR_SEMI_POWER)
-			return;
+		if (!READ_ONCE(ctx->preload_running))
+			break;
 		usleep_range(5000, 5100);
 	}
+	mutex_lock(&ctx->power_lock);
 }
 
 static void vis_wait_power_in_semi_power(struct vis_ctx *ctx)
@@ -232,10 +247,13 @@ static long vis_power_control_locked(struct vis_ctx *ctx, u32 cmd)
 			struct task_struct *t;
 
 			ctx->power_status = VIS_PWR_PRELOAD_BOOTCODE;
+			WRITE_ONCE(ctx->preload_running, true);
 			t = kthread_run(vis_preload_thread_fn, ctx,
 					"VIS_DISPLAY_PRE_LOAD_BOOTCODE_POWER");
-			if (IS_ERR(t))
+			if (IS_ERR(t)) {
+				WRITE_ONCE(ctx->preload_running, false);
 				vis_ops_update_status_by_power(ctx, VIS_PWR_SEMI_POWER);
+			}
 		} else {
 			vis_ops_update_status_by_power(ctx, VIS_PWR_SEMI_POWER);
 		}
@@ -261,11 +279,12 @@ static long vis_power_control_locked(struct vis_ctx *ctx, u32 cmd)
 			ret = vis_gpio_power_off(ctx);
 			vis_ops_update_status_by_power(ctx, VIS_PWR_NO_POWER);
 		} else if (st == VIS_PWR_PRELOAD_BOOTCODE) {
-			vis_wait_preload_done(ctx);
+			ctx->power_status = VIS_PWR_TO_NO_POWER;
+			vis_wait_preload_done_locked(ctx);
 			ret = vis_gpio_power_off(ctx);
 			vis_ops_update_status_by_power(ctx, VIS_PWR_NO_POWER);
 		}
-		ctx->need_esd_check = false;
+		vis_set_esd_check(ctx, false);
 		break;
 
 	case VIS_PWR_CMD_SEMI_POWER_ON:
@@ -280,10 +299,13 @@ static long vis_power_control_locked(struct vis_ctx *ctx, u32 cmd)
 			if (!ret)
 				ctx->power_status = VIS_PWR_POWER_ON;
 		} else if (st == VIS_PWR_PRELOAD_BOOTCODE) {
-			vis_wait_preload_done(ctx);
-			ret = vis_gpio_semi_power_on(ctx);
-			if (!ret)
-				vis_ops_update_status_by_power(ctx, VIS_PWR_SEMI_POWER_ON);
+			vis_wait_preload_done_locked(ctx);
+			if (ctx->power_status == VIS_PWR_SEMI_POWER ||
+			    ctx->power_status == VIS_PWR_PRELOAD_BOOTCODE) {
+				ret = vis_gpio_semi_power_on(ctx);
+				if (!ret)
+					vis_ops_update_status_by_power(ctx, VIS_PWR_SEMI_POWER_ON);
+			}
 		}
 		break;
 
@@ -298,7 +320,7 @@ static long vis_power_control_locked(struct vis_ctx *ctx, u32 cmd)
 				if (READ_ONCE(ctx->in_usecase)) {
 					if (ctx->support_keep_factory_env) {
 						ctx->keep_factory_env = true;
-						ctx->need_esd_check = false;
+						vis_set_esd_check(ctx, false);
 						return VIS_OK;
 					}
 					vis_reg_read(ctx, VIS_REG_ROM_INIT_STAT, &rom_stat);
@@ -326,7 +348,7 @@ static long vis_power_control_locked(struct vis_ctx *ctx, u32 cmd)
 					vis_ops_update_status_by_power(ctx, VIS_PWR_SEMI_POWER);
 			}
 		}
-		ctx->need_esd_check = false;
+		vis_set_esd_check(ctx, false);
 		break;
 
 	case VIS_PWR_CMD_STANDBY_POWER_OFF:
@@ -348,7 +370,7 @@ static long vis_power_control_locked(struct vis_ctx *ctx, u32 cmd)
 			if (!ret)
 				vis_ops_update_status_by_power(ctx, VIS_PWR_NO_POWER);
 		}
-		ctx->need_esd_check = false;
+		vis_set_esd_check(ctx, false);
 		break;
 
 	case VIS_PWR_CMD_FORCE_SEMI_POWER_OFF:
@@ -359,7 +381,7 @@ static long vis_power_control_locked(struct vis_ctx *ctx, u32 cmd)
 			if (!ret)
 				vis_ops_update_status_by_power(ctx, VIS_PWR_SEMI_POWER);
 		}
-		ctx->need_esd_check = false;
+		vis_set_esd_check(ctx, false);
 		break;
 
 	case VIS_PWR_CMD_STATE_6_TO_2:
@@ -466,7 +488,7 @@ void vis_ops_before_usecase(struct vis_ctx *ctx, u32 target)
 		idlemgr_cb(false);
 
 	if (target == VIS_SCENARIO_AB || target == VIS_SCENARIO_AES)
-		ctx->need_esd_check = false;
+		vis_set_esd_check(ctx, false);
 
 	if (!osc_cb)
 		return;
@@ -511,7 +533,7 @@ void vis_ops_after_usecase_success(struct vis_ctx *ctx, u32 target)
 		idlemgr_cb(true);
 
 	if (target == VIS_SCENARIO_DB || target == VIS_SCENARIO_D2)
-		ctx->need_esd_check = true;
+		vis_set_esd_check(ctx, true);
 
 	if (osc_cb && ctx->need_osc_tricking) {
 		osc_cb(target == VIS_SCENARIO_AB ? 4 : 5);
@@ -536,9 +558,9 @@ void vis_ops_after_usecase_fail(struct vis_ctx *ctx, u32 target)
 		idlemgr_cb(target != VIS_SCENARIO_AB);
 
 	if (target == VIS_SCENARIO_DB || target == VIS_SCENARIO_D2)
-		ctx->need_esd_check = false;
+		vis_set_esd_check(ctx, false);
 	else
-		ctx->need_esd_check = true;
+		vis_set_esd_check(ctx, true);
 
 	if (osc_cb && ctx->need_osc_tricking) {
 		osc_cb(target != VIS_SCENARIO_AB ? 4 : 5);
@@ -1025,15 +1047,21 @@ static int vis_heartbeat_thread_fn(void *data)
 	struct vis_ctx *ctx = data;
 
 	while (!kthread_should_stop()) {
+		wait_event_interruptible(ctx->hb_wait_wq,
+					 READ_ONCE(ctx->need_esd_check) ||
+					 kthread_should_stop());
+		if (kthread_should_stop())
+			break;
 		if (READ_ONCE(ctx->need_esd_check) && ctx->hb_wq)
 			queue_work(ctx->hb_wq, &ctx->hb_work);
-		msleep(2000);
+		msleep_interruptible(2000);
 	}
 	return 0;
 }
 
 void vis_heartbeat_start(struct vis_ctx *ctx)
 {
+	init_waitqueue_head(&ctx->hb_wait_wq);
 	ctx->hb_wq = alloc_workqueue("workqueue_335Heartbeat", 0, 0);
 	if (!ctx->hb_wq)
 		return;
@@ -1050,6 +1078,7 @@ void vis_heartbeat_start(struct vis_ctx *ctx)
 void vis_heartbeat_stop(struct vis_ctx *ctx)
 {
 	if (ctx->hb_task) {
+		wake_up_interruptible(&ctx->hb_wait_wq);
 		kthread_stop(ctx->hb_task);
 		ctx->hb_task = NULL;
 	}
@@ -1074,7 +1103,8 @@ u32 vis_dsi_get_panel_fps_enum(struct vis_ctx *ctx)
 	case 120: return 4;
 	case 144: return 5;
 	case 165: return 6;
-	case 180: return 7;
+	case 180:
+	case 185: return 7;
 	case 192: return 8;
 	case 240: return 9;
 	case 480: return 10;
@@ -1093,7 +1123,8 @@ bool vis_dsi_is_panel_fps_match(struct vis_ctx *ctx, u32 fps_enum)
 	    (fps_enum == 3 && fps == 90) ||
 	    (fps_enum == 4 && fps == 120) ||
 	    (fps_enum == 5 && fps == 144) ||
-	    (fps_enum == 6 && fps == 165))
+	    (fps_enum == 6 && fps == 165) ||
+	    (fps_enum == 7 && (fps == 180 || fps == 185)))
 		return true;
 	return false;
 }
@@ -1194,3 +1225,154 @@ int n12_vis_panel_power(bool enable)
 				0, NULL);
 }
 EXPORT_SYMBOL_GPL(n12_vis_panel_power);
+
+/* ==================== Factory Test Mode ==================== */
+
+static long vis_factory_poll_done(struct vis_ctx *ctx, int max_retries)
+{
+	u32 val = 0;
+	int retry;
+
+	for (retry = 0; retry <= max_retries; retry++) {
+		val = 0;
+		vis_reg_read(ctx, VIS_REG_FACTORY_STAT, &val);
+		if ((val & 0xffU) == 1U)
+			return VIS_OK;
+		if (retry == max_retries)
+			break;
+		msleep(100);
+	}
+	dev_err(&ctx->spi->dev,
+		"VIS factory status poll timeout (0x%08x=0x%08x)\n",
+		VIS_REG_FACTORY_STAT, val);
+	return VIS_ERR_GENERAL;
+}
+
+static long vis_factory_mode_ic_crc(struct vis_ctx *ctx, u32 fac[16])
+{
+	u32 api_cmd = 0;
+	u32 res_reg = VIS_REG_FACTORY_CRC_RES;
+	u32 val = 0;
+	int max_retries = 150;
+	bool send_cmd = true;
+
+	if (vis_reg_poll(ctx, VIS_REG_USECASE_SYS, 0x5a210000U, 0xff3f0000U, 500))
+		dev_warn(&ctx->spi->dev,
+			 "VIS factory IC CRC: poll 0x%08x timeout, continuing\n",
+			 VIS_REG_USECASE_SYS);
+
+	switch (fac[1]) {
+	case 1:
+		api_cmd = 0x0f300301U;
+		break;
+	case 2:
+		vis_reg_write(ctx, VIS_REG_FACTORY_PARAM0, fac[9]);
+		vis_reg_write(ctx, VIS_REG_FACTORY_PARAM1, fac[10]);
+		vis_reg_write(ctx, VIS_REG_FACTORY_PARAM2, fac[11]);
+		vis_reg_write(ctx, VIS_REG_FACTORY_PARAM3, fac[12]);
+		vis_reg_write(ctx, VIS_REG_FACTORY_PARAM4, fac[13]);
+		vis_reg_write(ctx, VIS_REG_FACTORY_PARAM5, fac[14]);
+		vis_reg_write(ctx, VIS_REG_FACTORY_CLR0, 0);
+		vis_reg_write(ctx, VIS_REG_FACTORY_CLR1, 0);
+		vis_reg_write(ctx, VIS_REG_FACTORY_CLR2, 0);
+		vis_reg_write(ctx, VIS_REG_FACTORY_CLR3, 0);
+		vis_reg_write(ctx, VIS_REG_FACTORY_CLR4, 0);
+		vis_reg_write(ctx, VIS_REG_FACTORY_CLR5, 0);
+		api_cmd = 0x0f300302U;
+		break;
+	case 3:
+		api_cmd = 0x0f300303U;
+		break;
+	case 17:
+		api_cmd = 0x0f300311U;
+		res_reg = VIS_REG_FACTORY_RX_RES;
+		break;
+	case 18:
+		api_cmd = 0x0f300312U;
+		res_reg = VIS_REG_FACTORY_RX_RES;
+		break;
+	case 19:
+		api_cmd = 0x0f300313U;
+		res_reg = VIS_REG_FACTORY_RX_RES;
+		break;
+	case 34:
+		send_cmd = false;
+		res_reg = VIS_REG_FACTORY_RX_RES;
+		break;
+	default:
+		api_cmd = 0x0f300300U;
+		max_retries = 100;
+		break;
+	}
+
+	if (send_cmd && vis_api_write(ctx, api_cmd)) {
+		dev_err(&ctx->spi->dev,
+			"VIS factory IC CRC: write API 0x%08x failed\n", api_cmd);
+		return VIS_ERR_GENERAL;
+	}
+	if (vis_factory_poll_done(ctx, max_retries))
+		return VIS_ERR_GENERAL;
+
+	vis_reg_read(ctx, res_reg, &val);
+	fac[8] = val;
+	return VIS_OK;
+}
+
+long vis_factory_set_factory_mode(struct vis_ctx *ctx, u32 fac[16])
+{
+	u32 val = 0;
+	bool ok;
+
+	switch (fac[0]) {
+	case 0:
+		ok = vis_reg_read(ctx, VIS_REG_CHIP_ID, &val);
+		if (ok && (val & 0xfffff000U) == 0x72335000U) {
+			fac[3] = 1;
+			return VIS_OK;
+		}
+		fac[3] = 0;
+		return ok ? VIS_ERR_INVAL : VIS_ERR_GENERAL;
+
+	case 3:
+		return vis_factory_mode_ic_crc(ctx, fac);
+
+	case 4:
+		if (vis_api_write(ctx, 0x0f300000U))
+			return VIS_ERR_GENERAL;
+		return vis_factory_poll_done(ctx, 10);
+
+	case 7:
+		if (fac[1] == 1) {
+			ctx->te_source = 1;
+			ctx->factory_mode = (u8)fac[2];
+		} else {
+			ctx->te_source = 0;
+			ctx->factory_mode = 0;
+		}
+		return VIS_OK;
+
+	case 10:
+		if (vis_reg_poll(ctx, VIS_REG_USECASE_SYS,
+				 0x5a210000U, 0xff3f0000U, 500))
+			dev_warn(&ctx->spi->dev,
+				 "VIS factory DDIC: poll 0x%08x timeout, continuing\n",
+				 VIS_REG_USECASE_SYS);
+		vis_reg_write(ctx, VIS_REG_FACTORY_PARAM0, fac[15]);
+		if (vis_api_write_noclean(ctx, 0x0f300701U))
+			return VIS_ERR_GENERAL;
+		if (vis_factory_poll_done(ctx, 150))
+			return VIS_ERR_GENERAL;
+		vis_reg_read(ctx, VIS_REG_FACTORY_DDIC, &val);
+		return val ? VIS_ERR_DDIC : VIS_OK;
+
+	case 11:
+		if (vis_reg_poll(ctx, VIS_REG_FACTORY_RX_DONE, 0x1U, 0xfU, 500))
+			return VIS_ERR_GENERAL;
+		if (vis_reg_poll(ctx, VIS_REG_FACTORY_RX_RES, 0x0U, 0xffffU, 500))
+			return VIS_ERR_GENERAL;
+		return VIS_OK;
+
+	default:
+		return VIS_OK;
+	}
+}

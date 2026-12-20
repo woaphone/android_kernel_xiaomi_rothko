@@ -1332,28 +1332,21 @@ static struct device_node *parse_interconnects(struct device_node *np,
 
 	if (IS_ENABLED(CONFIG_INTERCONNECT_MTK)) {
 		const __be32 *list;
-		int size, i;
+		int size;
 
 		list = of_get_property(np, "interconnects", &size);
-		if (list) {
-			for (i = 0; i < size / sizeof(*list); i++) {
-				struct device_node *provider;
-				u32 p = be32_to_cpup(list + i);
+		if (list && size >= sizeof(*list)) {
+			u32 p = be32_to_cpup(list);
+			struct device_node *provider = p ?
+				of_find_node_by_phandle(p) : NULL;
 
-				if (!p)
-					continue;
-
-				provider = of_find_node_by_phandle(p);
-				if (!provider)
-					continue;
-
+			if (provider) {
 				if (!of_property_present(provider,
 							 "#interconnect-cells") &&
 				    of_property_present(provider,
 							"#mtk-interconnect-cells"))
 					cells_name = "#mtk-interconnect-cells";
 				of_node_put(provider);
-				break;
 			}
 		}
 	}

@@ -156,9 +156,17 @@ static int hans_handler(struct sk_buff *skb, struct genl_info *info)
 	return 0;
 }
 
+static const struct nla_policy hans_genl_policy[HANS_ATTR_MSG_MAX + 1] = {
+	[HANS_ATTR_MSG_GENL] = NLA_POLICY_RANGE(
+		NLA_BINARY,
+		sizeof(struct hans_message) - sizeof(int),
+		sizeof(struct hans_message)),
+};
+
 static const struct genl_ops hans_genl_ops[] = {
 	{
 		.cmd = HANS_CMD_GENL,
+		.flags = GENL_ADMIN_PERM,
 		.doit = hans_handler,
 	},
 };
@@ -168,6 +176,7 @@ static struct genl_family hans_genl_family = {
 	.name		= HANS_FAMILY,
 	.version	= HANS_FAMILY_VERSION,
 	.maxattr	= HANS_ATTR_MSG_MAX,
+	.policy		= hans_genl_policy,
 	.ops		= hans_genl_ops,
 	.n_ops		= ARRAY_SIZE(hans_genl_ops),
 	.resv_start_op	= HANS_CMD_GENL + 1,

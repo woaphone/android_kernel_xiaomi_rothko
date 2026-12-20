@@ -42,6 +42,8 @@ unsigned int sysctl_devalloc_threshold = 2000;
  * Register the sysctl to set threshold of allocing skb from kernel.
  */
 
+static struct ctl_table_header *devalloc_sysctl_header;
+
 static const struct ctl_table devalloc_threshold_table[] = {
 	{
 		.procname	= "devalloc_threshold",
@@ -49,12 +51,16 @@ static const struct ctl_table devalloc_threshold_table[] = {
 		.maxlen		= sizeof(unsigned int),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
 	},
 };
 
 static void register_devalloc_threshold_sysctl(void)
 {
-	if (!register_sysctl("net", devalloc_threshold_table))
+	if (devalloc_sysctl_header)
+		return;
+	devalloc_sysctl_header = register_sysctl("net", devalloc_threshold_table);
+	if (!devalloc_sysctl_header)
 		pr_info("CCCI:dpmaif:register devalloc_threshold failed\n");
 }
 

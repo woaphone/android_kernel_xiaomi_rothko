@@ -950,15 +950,17 @@ static void free_trusty_kthread(struct trusty_ctx *tctx)
 		atomic_set(&task_info->task_num, 0);
 		complete_all(&task_info->run);
 
-		for (task_cnt = 0 ; task_cnt < task_max ; task_cnt++) {
-			if (IS_ERR(task_info->fd[task_cnt]))
-				continue;
+		if (task_info->fd) {
+			for (task_cnt = 0 ; task_cnt < task_max ; task_cnt++) {
+				if (IS_ERR_OR_NULL(task_info->fd[task_cnt]))
+					continue;
 
-			dev_info(tctx->dev, "%s tee%d task[%d][%d] stop\n",
-				__func__, tctx->tee_id, task_id, task_cnt);
-			ret = kthread_stop(task_info->fd[task_cnt]);
-			dev_info(tctx->dev, "%s tee%d task[%d][%d] ret=%d\n",
-				__func__, tctx->tee_id, task_id, task_cnt, ret);
+				dev_info(tctx->dev, "%s tee%d task[%d][%d] stop\n",
+					__func__, tctx->tee_id, task_id, task_cnt);
+				ret = kthread_stop(task_info->fd[task_cnt]);
+				dev_info(tctx->dev, "%s tee%d task[%d][%d] ret=%d\n",
+					__func__, tctx->tee_id, task_id, task_cnt, ret);
+			}
 		}
 
 		kfree(task_info->rdy);
@@ -1132,14 +1134,14 @@ static void trusty_virtio_remove(struct platform_device *pdev)
 	/* remove virtio devices */
 	trusty_virtio_remove_devices(tctx);
 
+	/* stop worker kthreads before unmapping/freeing shared area */
+	free_trusty_kthread(tctx);
+
 	/* notify remote that shared area goes away */
 	trusty_virtio_stop(tctx, tctx->shared_va, tctx->shared_sz);
 
 	/* free shared area */
 	free_pages_exact(tctx->shared_va, tctx->shared_sz);
-
-	/* kthread exit */
-	free_trusty_kthread(tctx);
 
 	/* free context */
 	kfree(tctx);

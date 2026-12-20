@@ -3,8 +3,10 @@
  * Copyright (C) 2016 MediaTek Inc.
  */
 
+#include <linux/mutex.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
+#include <linux/sizes.h>
 #include <linux/vmalloc.h>
 
 #include "ccci_dpmaif_debug.h"
@@ -197,46 +199,65 @@ _func_exit_:
 	spin_unlock_irqrestore(&g_debug_buf.dbg_lock, flags);
 }
 
+static DEFINE_MUTEX(g_debug_buf_mutex);
+
 static ssize_t dpmaif_debug_read(struct file *file, char __user *buf,
 		size_t size, loff_t *ppos)
 {
-	unsigned int read_len;
+	unsigned int read_len, rd, wr, buf_len;
+	unsigned long flags;
 	int ret, len;
 
-	if (g_debug_buf.data == NULL)
+	mutex_lock(&g_debug_buf_mutex);
+	spin_lock_irqsave(&g_debug_buf.dbg_lock, flags);
+	if (g_debug_buf.data == NULL || g_debug_buf_len == 0) {
+		spin_unlock_irqrestore(&g_debug_buf.dbg_lock, flags);
+		mutex_unlock(&g_debug_buf_mutex);
 		return 0;
+	}
+	rd = g_debug_buf.rd;
+	wr = g_debug_buf.wr;
+	buf_len = g_debug_buf_len;
+	spin_unlock_irqrestore(&g_debug_buf.dbg_lock, flags);
 
-	read_len = get_ringbuf_used_cnt(g_debug_buf_len, g_debug_buf.rd, g_debug_buf.wr);
-	if (read_len == 0)
+	read_len = get_ringbuf_used_cnt(buf_len, rd, wr);
+	if (read_len == 0) {
+		mutex_unlock(&g_debug_buf_mutex);
 		return 0;
+	}
 
 	if (read_len > size)
 		read_len = size;
 
-	if ((g_debug_buf.rd + read_len) > g_debug_buf_len) {
-		len = g_debug_buf_len - g_debug_buf.rd;
+	if ((rd + read_len) > buf_len) {
+		len = buf_len - rd;
 
-		ret = copy_to_user(buf, g_debug_buf.data + g_debug_buf.rd, len);
+		ret = copy_to_user(buf, g_debug_buf.data + rd, len);
 		if (ret) {
 			CCCI_ERROR_LOG(-1, TAG,
 				"[%s] error: copy_to_user() fail; len: %d(%d)\n",
 				__func__, len, ret);
+			mutex_unlock(&g_debug_buf_mutex);
 			return 0;
 		}
 
 		ret = copy_to_user(buf + len, g_debug_buf.data, read_len - len);
 
 	} else
-		ret = copy_to_user(buf, g_debug_buf.data + g_debug_buf.rd, read_len);
+		ret = copy_to_user(buf, g_debug_buf.data + rd, read_len);
 
 	if (ret) {
 		CCCI_ERROR_LOG(-1, TAG,
 			"[%s] error: copy_to_user() fail; read_len: %d(%d)\n",
 			__func__, read_len, ret);
+		mutex_unlock(&g_debug_buf_mutex);
 		return 0;
 	}
 
-	g_debug_buf.rd = get_ringbuf_next_idx(g_debug_buf_len, g_debug_buf.rd, read_len);
+	spin_lock_irqsave(&g_debug_buf.dbg_lock, flags);
+	g_debug_buf.rd = get_ringbuf_next_idx(buf_len, rd, read_len);
+	spin_unlock_irqrestore(&g_debug_buf.dbg_lock, flags);
+	mutex_unlock(&g_debug_buf_mutex);
 
 	return read_len;
 }
@@ -287,25 +308,30 @@ static void dpmaif_sysfs_parse(char *buf, int size)
 		pname = psub;
 	}
 
-	if ((debug_buf_len > 0) && (g_debug_buf_len != debug_buf_len)) {
-		spin_lock_irqsave(&g_debug_buf.dbg_lock, flags);
+	if (debug_buf_len > SZ_4M)
+		debug_buf_len = SZ_4M;
 
-		pdata = g_debug_buf.data;
-		g_debug_buf.data = NULL;
-		g_debug_buf.rd  = 0;
-		g_debug_buf.wr  = 0;
-		g_debug_buf.pre_call_wq = 0;
-		g_debug_buf_len = debug_buf_len;
+	if (debug_buf_len > 0) {
+		mutex_lock(&g_debug_buf_mutex);
+		if (g_debug_buf_len != debug_buf_len) {
+			char *new_data = vmalloc(debug_buf_len);
 
-		spin_unlock_irqrestore(&g_debug_buf.dbg_lock, flags);
+			spin_lock_irqsave(&g_debug_buf.dbg_lock, flags);
+			pdata = g_debug_buf.data;
+			g_debug_buf.data = new_data;
+			g_debug_buf.rd  = 0;
+			g_debug_buf.wr  = 0;
+			g_debug_buf.pre_call_wq = 0;
+			g_debug_buf_len = new_data ? debug_buf_len : 0;
+			spin_unlock_irqrestore(&g_debug_buf.dbg_lock, flags);
 
-		if (pdata)
-			vfree(pdata);
+			if (pdata)
+				vfree(pdata);
 
-		g_debug_buf.data = vmalloc(g_debug_buf_len);
-		CCCI_NORMAL_LOG(-1, TAG, "[%s] vmalloc(%u): %p\n",
-			__func__, g_debug_buf_len, g_debug_buf.data);
-
+			CCCI_NORMAL_LOG(-1, TAG, "[%s] vmalloc(%u): %p\n",
+				__func__, debug_buf_len, new_data);
+		}
+		mutex_unlock(&g_debug_buf_mutex);
 	}
 }
 

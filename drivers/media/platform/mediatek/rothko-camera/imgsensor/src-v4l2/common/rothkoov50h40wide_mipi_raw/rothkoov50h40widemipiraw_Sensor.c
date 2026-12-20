@@ -3497,7 +3497,7 @@ static int vsync_notify(struct subdrv_ctx *ctx, unsigned int sof_cnt)
 	kal_uint16 sensor_output_cnt;
 
 	sensor_output_cnt = subdrv_i2c_rd_u8(ctx, ctx->s_ctx.reg_addr_frame_count);
-	DRV_LOG_MUST(ctx, "sensormode(%d) sof_cnt(%d) sensor_output_cnt(%d)\n",
+	DRV_LOG(ctx, "sensormode(%d) sof_cnt(%d) sensor_output_cnt(%d)\n",
 		ctx->current_scenario_id, sof_cnt, sensor_output_cnt);
 
 	if (ctx->fast_mode_on && (sof_cnt > ctx->ref_sof_cnt)) {

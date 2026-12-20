@@ -12,6 +12,7 @@
 #include <linux/tee_core.h>
 #include "optee_private.h"
 #include "optee_rpc_cmd.h"
+#include "tui_notify.h"
 
 static void handle_rpc_func_cmd_get_time(struct optee_msg_arg *arg)
 {
@@ -410,10 +411,32 @@ out:
 	rpmb_dev_put(rdev);
 }
 
+static void handle_rpc_func_cmd_tui_callback(struct optee *optee,
+					     struct optee_msg_arg *arg)
+{
+	u32 tui_cmd = 0;
+	int rc;
+
+	if (arg->num_params >= 1) {
+		u32 attr = arg->params[0].attr & OPTEE_MSG_ATTR_TYPE_MASK;
+
+		if (attr == OPTEE_MSG_ATTR_TYPE_VALUE_INPUT ||
+		    attr == OPTEE_MSG_ATTR_TYPE_VALUE_INOUT)
+			tui_cmd = (u32)arg->params[0].u.value.a;
+	}
+
+	rc = mtk_tui_rpc_dispatch(MTK_TUI_RPC_CMD_CALLBACK,
+				  &tui_cmd, sizeof(tui_cmd));
+	arg->ret = rc ? TEEC_ERROR_COMMUNICATION : TEEC_SUCCESS;
+}
+
 void optee_rpc_cmd(struct tee_context *ctx, struct optee *optee,
 		   struct optee_msg_arg *arg)
 {
 	switch (arg->cmd) {
+	case OPTEE_RPC_CMD_TUI_CALLBACK:
+		handle_rpc_func_cmd_tui_callback(optee, arg);
+		break;
 	case OPTEE_RPC_CMD_GET_TIME:
 		handle_rpc_func_cmd_get_time(arg);
 		break;

@@ -271,16 +271,20 @@ static void miwill_tx_management(struct miwill *mw, u8 subtype)
 	__be32 ip;
 	int i;
 
-	rcu_read_lock();
+	rcu_read_lock_bh();
 	for (i = 0; i < MIWILL_PORTS; i++)
-		port[i] = rcu_dereference(mw->port[i]);
+		port[i] = rcu_dereference_bh(mw->port[i]);
 	out = miwill_port_ready(port[0]) ? port[0] : port[1];
-	if (!miwill_port_ready(out))
-		goto unlock;
+	if (!miwill_port_ready(out)) {
+		rcu_read_unlock_bh();
+		return;
+	}
 
 	if (subtype == MIWILL_MGMT_HELLO) {
-		if (!port[0] || !port[1])
-			goto unlock;
+		if (!port[0] || !port[1]) {
+			rcu_read_unlock_bh();
+			return;
+		}
 		for (i = 0; i < MIWILL_PORTS; i++)
 			memcpy(addresses[i], port[i]->dev_addr, ETH_ALEN);
 		payload = addresses;
@@ -291,11 +295,16 @@ static void miwill_tx_management(struct miwill *mw, u8 subtype)
 		len = sizeof(ip);
 	}
 
+	dev_hold(out);
+	rcu_read_unlock_bh();
+
 	headroom = LL_RESERVED_SPACE(out);
 	skb = alloc_skb(headroom + ETH_HLEN + sizeof(struct miwill_hdr) + len,
 			GFP_ATOMIC);
-	if (!skb)
-		goto unlock;
+	if (!skb) {
+		dev_put(out);
+		return;
+	}
 	skb_reserve(skb, headroom);
 	skb_put(skb, ETH_HLEN + sizeof(struct miwill_hdr));
 	skb_put_data(skb, payload, len);
@@ -303,8 +312,7 @@ static void miwill_tx_management(struct miwill *mw, u8 subtype)
 	miwill_header(mw, out, skb, MIWILL_MANAGEMENT, subtype,
 		      atomic_inc_return(&mw->mgmt_seq) - 1, htons(MIWILL_ETHERTYPE));
 	dev_queue_xmit(skb);
-unlock:
-	rcu_read_unlock();
+	dev_put(out);
 }
 
 static void miwill_hello_timer(struct timer_list *timer)

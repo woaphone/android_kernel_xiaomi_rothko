@@ -27,6 +27,7 @@
 #include <linux/sched.h>
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
+#include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/semaphore.h>
 #include <linux/workqueue.h>
@@ -214,6 +215,13 @@ static long ged_dispatch(struct file *pFile,
 
 	/* We make sure the both size are GE 0 integer.
 	 */
+	if (psBridgePackageKM->i32InBufferSize > SZ_1M ||
+		psBridgePackageKM->i32OutBufferSize > SZ_1M) {
+		GED_LOGE("Buffer size too large: in=%d out=%d\n",
+			psBridgePackageKM->i32InBufferSize,
+			psBridgePackageKM->i32OutBufferSize);
+		return -EINVAL;
+	}
 	if (psBridgePackageKM->i32InBufferSize > 0 &&
 		psBridgePackageKM->i32OutBufferSize > 0) {
 		int32_t inputBufferSize =

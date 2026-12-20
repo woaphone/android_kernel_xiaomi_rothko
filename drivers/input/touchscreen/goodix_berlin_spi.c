@@ -10,6 +10,8 @@
 #include <linux/unaligned.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/spi/spi.h>
 #include <linux/input.h>
@@ -125,6 +127,41 @@ static const struct input_id goodix_berlin_spi_input_id = {
 	.bustype = BUS_SPI,
 };
 
+/*
+ * On Rothko, 0a (CSOT) panels use Goodix GT9916 while 0b (Tianma) panels use
+ * FocalTech FT3683 on the same shared "xiaomi,touch-spi" node. Skip probing
+ * Goodix only when the Tianma 0b panel node is active and the CSOT 0a node is
+ * not, avoiding blind SPI/regulator probing on 0b without affecting 0a.
+ */
+static bool goodix_berlin_rothko_is_focaltech_panel(struct device *dev)
+{
+	struct device_node *np;
+	bool has_0b = false;
+	bool has_0a = false;
+
+	if (!device_is_compatible(dev, "xiaomi,touch-spi"))
+		return false;
+
+	for_each_compatible_node(np, NULL, "n12_36_02_0b_dsc_cmd,lcm") {
+		if (of_device_is_available(np)) {
+			has_0b = true;
+			of_node_put(np);
+			break;
+		}
+	}
+	if (!has_0b)
+		return false;
+
+	for_each_compatible_node(np, NULL, "n12_42_02_0a_dsc_cmd,lcm") {
+		if (of_device_is_available(np)) {
+			has_0a = true;
+			of_node_put(np);
+			break;
+		}
+	}
+	return !has_0a;
+}
+
 static int goodix_berlin_spi_probe(struct spi_device *spi)
 {
 	const struct goodix_berlin_ic_data *ic_data = spi_get_device_match_data(spi);
@@ -132,6 +169,11 @@ static int goodix_berlin_spi_probe(struct spi_device *spi)
 	struct regmap *regmap;
 	size_t max_size;
 	int error = 0;
+
+	if (goodix_berlin_rothko_is_focaltech_panel(&spi->dev)) {
+		dev_info(&spi->dev, "skipping Goodix probe on Tianma 0b panel\n");
+		return -ENODEV;
+	}
 
 	spi->mode = SPI_MODE_0;
 	spi->bits_per_word = 8;

@@ -138,11 +138,7 @@ static void transceiver_super_notify_func(struct sensor_comm_notify *n,
 
 static bool transceiver_wakeup_check(uint8_t action, uint8_t sensor_type)
 {
-	/*
-	 * Rothko's sensor HAL marks IDs 105 (screen_down), 108 (als_raw)
-	 * and 110 (offhand) as non-wakeup. The upstream private enum names
-	 * for those IDs describe different sensors on other boards.
-	 */
+	/* Xiaomi MTK 6.1 wakeup sensor set (keeps 105/108/110 non-wakeup). */
 	if (action == DATA_ACTION && (sensor_type == SENSOR_TYPE_PROXIMITY ||
 			sensor_type == SENSOR_TYPE_STEP_DETECTOR ||
 			sensor_type == SENSOR_TYPE_SIGNIFICANT_MOTION ||
@@ -153,29 +149,11 @@ static bool transceiver_wakeup_check(uint8_t action, uint8_t sensor_type)
 			sensor_type == SENSOR_TYPE_MOTION_DETECT ||
 			sensor_type == SENSOR_TYPE_IN_POCKET ||
 			sensor_type == SENSOR_TYPE_ANSWER_CALL ||
+			sensor_type == SENSOR_TYPE_FOD ||
+			sensor_type == SENSOR_TYPE_AOD ||
+			sensor_type == SENSOR_TYPE_NONUI ||
 			sensor_type == SENSOR_TYPE_FLAT ||
-//#ifdef OPLUS_SENSOR_FEATURE add for oplus virtual sensor
-			sensor_type == SENSOR_TYPE_SENSOR_MONITOR ||
-			sensor_type == SENSOR_TYPE_LUX_AOD ||
-			sensor_type == SENSOR_TYPE_PICKUP_DETECT ||
-			sensor_type == SENSOR_TYPE_FP_DISPLAY ||
-			sensor_type == SENSOR_TYPE_PHONE_PROX ||
-			sensor_type == SENSOR_TYPE_GESTURE_PROX ||
-			sensor_type == SENSOR_TYPE_AMBIENTE_PROX ||
-			sensor_type == SENSOR_TYPE_AP_TIMER ||
-			sensor_type == SENSOR_TYPE_POCKET ||
-			sensor_type == SENSOR_TYPE_ULTRASOUND_PROX ||
-			sensor_type == SENSOR_TYPE_FREE_FALL ||
-			sensor_type == SENSOR_TYPE_SHAKING_DETECT ||
-			sensor_type == SENSOR_TYPE_FLIGHT_DETECT ||
-			sensor_type == SENSOR_TYPE_PALM_DETECT ||
-			sensor_type == SENSOR_TYPE_OPLUS_SLEEP ||
-			sensor_type == SENSOR_TYPE_FLIGHT_SCENE ||
-			sensor_type == SENSOR_TYPE_BACKCLIP_DETECT ||
-			sensor_type == SENSOR_TYPE_HILL_SCENE ||
-			sensor_type == SENSOR_TYPE_CHOP_DETECT ||
-			sensor_type == SENSOR_TYPE_OPLUS_FLAT))
-//#endif
+			sensor_type == SENSOR_TYPE_ELLIPTIC_FUSION))
 		return true;
 
 	return false;
@@ -238,14 +216,6 @@ static void transceiver_update_config(struct transceiver_device *dev,
 	case SENSOR_TYPE_GYROSCOPE:
 		transceiver_copy_config(dst, src, payload_len, 12, 12, 24);
 		break;
-/* #ifdef OPLUS_FEATURE_SENSOR */
-	case SENSOR_TYPE_SUB_ACCELEROMETER:
-		transceiver_copy_config(dst, src, payload_len, 12, 12, 0);
-		break;
-	case SENSOR_TYPE_SUB_GYROSCOPE:
-		transceiver_copy_config(dst, src, payload_len, 12, 12, 24);
-		break;
-/* #endif */
 	default:
 		/*
 		 * NOTE: default branch only handle CALI_ACTION.
@@ -1139,9 +1109,9 @@ static void transceiver_remove(struct platform_device *pdev)
 	debug_exit();
 	sensor_list_exit();
 	sensor_comm_exit();
+	transceiver_destroy_manager(dev);
 	hf_device_unregister(&dev->hf_dev);
 	wakeup_source_unregister(dev->wakeup_src);
-	transceiver_destroy_manager(dev);
 }
 
 static int __init transceiver_init(void)

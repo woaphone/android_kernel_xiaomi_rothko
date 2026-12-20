@@ -36,6 +36,9 @@
 #include "rothko_pd_cp.h"
 #include "mtk_battery_daemon.h"
 #include "mtk_battery_table.h"
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_USB_POWER_SUPPLY) && IS_REACHABLE(CONFIG_TCPC_CLASS)
+#include "../../usb/typec/mtk-tcpc/inc/tcpm.h"
+#endif
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
 #include <linux/gpio.h>
@@ -1360,6 +1363,221 @@ static int battery_psy_property_is_writeable(struct power_supply *psy,
 	}
 }
 
+static DEFINE_MUTEX(rothko_xiaomi_batt_lock);
+static int rothko_smart_chg;
+static int rothko_smart_batt;
+static int rothko_smart_fv;
+static int rothko_night_charging;
+static int rothko_input_suspend;
+
+static int rothko_battery_sync_input_suspend(bool disable_chg)
+{
+	struct power_supply *chg_psy;
+	union power_supply_propval prop;
+	int ret;
+
+	chg_psy = power_supply_get_by_name("mtk-master-charger");
+	if (!chg_psy)
+		return -ENODEV;
+	prop.intval = disable_chg ? 1 : 0;
+	ret = power_supply_set_property(chg_psy,
+					POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+					&prop);
+	power_supply_put(chg_psy);
+	return ret;
+}
+
+static ssize_t smart_chg_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	int val;
+
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	val = rothko_smart_chg;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	return sysfs_emit(buf, "%d\n", val);
+}
+
+static ssize_t smart_chg_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	char tmp[32];
+	size_t len;
+	int val;
+
+	if (count == 0)
+		return -EINVAL;
+	len = min_t(size_t, count, sizeof(tmp) - 1);
+	memcpy(tmp, buf, len);
+	tmp[len] = '\0';
+	if (kstrtoint(strim(tmp), 0, &val) && sscanf(tmp, "%d", &val) != 1)
+		return -EINVAL;
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	rothko_smart_chg = val;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	return count;
+}
+static DEVICE_ATTR(smart_chg, 0664, smart_chg_show, smart_chg_store);
+
+static ssize_t smart_batt_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	int val;
+
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	val = rothko_smart_batt;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	return sysfs_emit(buf, "%d\n", val);
+}
+
+static ssize_t smart_batt_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	int val, ret;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	rothko_smart_batt = val;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	return count;
+}
+static DEVICE_ATTR(smart_batt, 0664, smart_batt_show, smart_batt_store);
+
+static ssize_t smart_fv_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	int val;
+
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	val = rothko_smart_fv;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	return sysfs_emit(buf, "%d\n", val);
+}
+
+static ssize_t smart_fv_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	int val, ret;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	rothko_smart_fv = val;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	return count;
+}
+static DEVICE_ATTR(smart_fv, 0664, smart_fv_show, smart_fv_store);
+
+static ssize_t night_charging_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	int val;
+
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	val = rothko_night_charging;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	return sysfs_emit(buf, "%d\n", val);
+}
+
+static ssize_t night_charging_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	int val, ret;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	ret = rothko_battery_sync_input_suspend(rothko_input_suspend || val);
+	if (!ret)
+		rothko_night_charging = !!val;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR(night_charging, 0664, night_charging_show, night_charging_store);
+
+static ssize_t input_suspend_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	int val;
+
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	val = rothko_input_suspend;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	return sysfs_emit(buf, "%d\n", val);
+}
+
+static ssize_t input_suspend_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	int val, ret;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	mutex_lock(&rothko_xiaomi_batt_lock);
+	ret = rothko_battery_sync_input_suspend(val || rothko_night_charging);
+	if (!ret)
+		rothko_input_suspend = !!val;
+	mutex_unlock(&rothko_xiaomi_batt_lock);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR(input_suspend, 0664, input_suspend_show, input_suspend_store);
+
+static ssize_t support_batt_manager_4p0_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+static DEVICE_ATTR_RO(support_batt_manager_4p0);
+
+static ssize_t cell1_volt_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = to_power_supply(dev);
+	union power_supply_propval val = { .intval = 0 };
+	int ret;
+
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%d\n", val.intval / 1000);
+}
+static DEVICE_ATTR_RO(cell1_volt);
+
+static struct attribute *rothko_xiaomi_battery_attrs[] = {
+	&dev_attr_smart_chg.attr,
+	&dev_attr_smart_batt.attr,
+	&dev_attr_smart_fv.attr,
+	&dev_attr_night_charging.attr,
+	&dev_attr_input_suspend.attr,
+	&dev_attr_support_batt_manager_4p0.attr,
+	&dev_attr_cell1_volt.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(rothko_xiaomi_battery);
+
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_USB_POWER_SUPPLY) && IS_REACHABLE(CONFIG_TCPC_CLASS)
+static const struct attribute_group *rothko_battery_otg_groups[] = {
+	&rothko_xiaomi_battery_group,
+	&rothko_otg_attr_group,
+	NULL,
+};
+#endif
+
 static void battery_service_data_init(struct mtk_battery *gm)
 {
 	struct battery_data *bs_data;
@@ -1380,6 +1598,11 @@ static void battery_service_data_init(struct mtk_battery *gm)
 	bs_data->psd.external_power_changed =
 		mtk_battery_external_power_changed;
 	bs_data->psy_cfg.drv_data = gm;
+	bs_data->psy_cfg.attr_grp = rothko_xiaomi_battery_groups;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_USB_POWER_SUPPLY) && IS_REACHABLE(CONFIG_TCPC_CLASS)
+	if (of_machine_is_compatible("mediatek,MT6989"))
+		bs_data->psy_cfg.attr_grp = rothko_battery_otg_groups;
+#endif
 
 	bs_data->bat_status = POWER_SUPPLY_STATUS_DISCHARGING,
 	bs_data->bat_health = POWER_SUPPLY_HEALTH_GOOD,
@@ -1559,7 +1782,8 @@ int force_get_tbat_internal(struct mtk_battery *gm)
 	static int pre_fg_current_state;
 	static int pre_fg_r_value;
 	static int pre_bat_temperature_val2;
-	ktime_t ctime = 0, dtime = 0, pre_time = 0;
+	ktime_t ctime = 0, dtime = 0;
+	static ktime_t pre_time;
 	struct timespec64 tmp_time;
 	int ret = 0;
 
@@ -2444,103 +2668,73 @@ static int fg_read_dts_val_by_idx(const struct device_node *np,
 	return 0;
 }
 
-static void fg_custom_parse_table(struct mtk_battery *gm,
-		const struct device_node *np,
+static int fg_custom_parse_table(const struct device_node *np,
 		const char *node_srting,
-		struct fuelgauge_profile_struct *profile_struct, int column)
+		struct fuel_gauge_table *table, int column)
 {
-	int mah = 0, voltage = 0, resistance = 0, idx, saddles;
-	int i = 0, charge_rdc[MAX_CHARGE_RDC] = {0};
-	struct fuelgauge_profile_struct *profile_p;
+	int row, column_index, element_count, ret;
+	u32 values[3 + MAX_CHARGE_RDC];
+	struct fuelgauge_profile_struct *profile;
 	int s_len = strnlen(node_srting, MAX_PROP_NAME_LEN);
 	char *temp = kmalloc(s_len + 1, GFP_KERNEL);
-	if (temp == NULL)
-		return;
 
-	idx = 0;
+	if (temp == NULL)
+		return -ENOMEM;
+
 	strncpy(temp, node_srting, s_len + 1);
 	fg_convert_prop_tolower(temp);
 
-	if (!of_property_read_u32_index(np, temp, idx, &mah))
+	if (of_property_present(np, temp))
 		node_srting = temp;
 
-	profile_p = profile_struct;
-
-	saddles = gm->fg_table_cust_data.fg_profile[0].size;
-	idx = 0;
-
-	bm_debug("%s: %s, %d, column:%d\n",
-		__func__,
-		node_srting, saddles, column);
-
-	while (!of_property_read_u32_index(np, node_srting, idx, &mah)) {
-		idx++;
-		if (!of_property_read_u32_index(
-			np, node_srting, idx, &voltage)) {
-		}
-		idx++;
-		if (!of_property_read_u32_index(
-				np, node_srting, idx, &resistance)) {
-		}
-		idx++;
-
-		if (column == 3) {
-			for (i = 0; i < MAX_CHARGE_RDC; i++)
-				charge_rdc[i] = resistance;
-		} else if (column >= 4) {
-			if (!of_property_read_u32_index(
-				np, node_srting, idx, &charge_rdc[0]))
-				idx++;
-		}
-
-		/* read more for column >4 case */
-		if (column > 4) {
-			for (i = 1; i <= column - 4; i++) {
-				if (!of_property_read_u32_index(
-					np, node_srting, idx, &charge_rdc[i]))
-					idx++;
-			}
-		}
-
-		bm_debug("%s: mah: %d, voltage: %d, resistance: %d, rdc0:%d rdc:%d %d %d %d\n",
-			__func__, mah, voltage, resistance, charge_rdc[0],
-			charge_rdc[1], charge_rdc[2], charge_rdc[3],
-			charge_rdc[4]);
-
-		profile_p->mah = mah;
-		profile_p->voltage = voltage;
-		profile_p->resistance = resistance;
-
-		for (i = 0; i < MAX_CHARGE_RDC; i++)
-			profile_p->charge_r.rdc[i] = charge_rdc[i];
-
-		profile_p++;
-
-		if (idx >= (saddles * column))
-			break;
-	}
-
-	if (idx == 0) {
+	if (!of_property_present(np, node_srting)) {
 		bm_err("[%s] cannot find %s in dts\n",
 			__func__, node_srting);
 		kvfree(temp);
-		return;
+		return 0;
 	}
 
-	profile_p--;
+	element_count = of_property_count_u32_elems(np, node_srting);
+	if (table->size <= 0 || table->size > ARRAY_SIZE(table->fg_profile) ||
+	    column < 3 || column > ARRAY_SIZE(values) ||
+	    element_count < table->size * column || element_count % column ||
+	    element_count > ARRAY_SIZE(table->fg_profile) * column) {
+		bm_err("[%s] invalid %s: rows=%d columns=%d elements=%d\n",
+			__func__, node_srting, table->size, column, element_count);
+		kvfree(temp);
+		return -EINVAL;
+	}
 
-	while (idx < (100 * column)) {
-		profile_p++;
-		profile_p->mah = mah;
-		profile_p->voltage = voltage;
-		profile_p->resistance = resistance;
+	for (row = 0; row < table->size; row++) {
+		for (column_index = 0; column_index < column; column_index++) {
+			ret = of_property_read_u32_index(np, node_srting,
+				row * column + column_index, &values[column_index]);
+			if (ret) {
+				bm_err("[%s] failed to read %s row %d: %d\n",
+					__func__, node_srting, row, ret);
+				kvfree(temp);
+				return ret;
+			}
+		}
 
-		for (i = 0; i < MAX_CHARGE_RDC; i++)
-			profile_p->charge_r.rdc[i] = charge_rdc[i];
+		profile = &table->fg_profile[row];
+		profile->mah = values[0];
+		profile->voltage = values[1];
+		profile->resistance = values[2];
+		for (column_index = 0; column_index < MAX_CHARGE_RDC; column_index++)
+			profile->charge_r.rdc[column_index] = column == 3 ? values[2] :
+				column_index < column - 3 ? values[column_index + 3] : 0;
+	}
 
-		idx = idx + column;
+	for (; row < ARRAY_SIZE(table->fg_profile); row++) {
+		profile = &table->fg_profile[row];
+		profile->mah = table->fg_profile[table->size - 1].mah;
+		profile->voltage = table->fg_profile[table->size - 1].voltage;
+		profile->resistance = table->fg_profile[table->size - 1].resistance;
+		profile->charge_r = table->fg_profile[table->size - 1].charge_r;
 	}
 	kvfree(temp);
+	return 0;
 }
 
 static void fg_check_bat_type(struct platform_device *dev,
@@ -2560,7 +2754,7 @@ static void fg_check_bat_type(struct platform_device *dev,
 		__func__, gm->battery_id, bat_dect);
 }
 
-static void fg_custom_init_from_dts(struct platform_device *dev,
+static int fg_custom_init_from_dts(struct platform_device *dev,
 	struct mtk_battery *gm)
 {
 	struct device_node *np = dev->dev.of_node;
@@ -2593,6 +2787,19 @@ static void fg_custom_init_from_dts(struct platform_device *dev,
 	if (gm->ptim_lk_i == 0) {
 		fg_read_dts_val(np, "fg_swocv_i", &(lk_i), 1);
 		gm->ptim_lk_i = lk_i;
+	}
+
+	/*
+	 * Reject stale/uninitialized LK swocv values from DT so the daemon
+	 * falls back to live PMIC PTIM sampling instead of poisoning OCV.
+	 */
+	if (gm->ptim_lk_v != 0 &&
+	    (gm->ptim_lk_v < 1800 || gm->ptim_lk_v > 50000 ||
+	     gm->ptim_lk_i < -200000 || gm->ptim_lk_i > 200000)) {
+		bm_err("%s ignore invalid swocv_v:%d swocv_i:%d, fallback to live PTIM\n",
+		       __func__, gm->ptim_lk_v, gm->ptim_lk_i);
+		gm->ptim_lk_v = 0;
+		gm->ptim_lk_i = 0;
 	}
 
 	if (gm->pl_shutdown_time == 0) {
@@ -3026,6 +3233,14 @@ static void fg_custom_init_from_dts(struct platform_device *dev,
 		fg_table_cust_data->active_table_number = 4;
 #endif
 
+	if (fg_table_cust_data->active_table_number < 1 ||
+	    fg_table_cust_data->active_table_number >
+			ARRAY_SIZE(fg_table_cust_data->fg_profile)) {
+		bm_err("invalid active battery table count: %d\n",
+			fg_table_cust_data->active_table_number);
+		return -EINVAL;
+	}
+
 	bm_err("fg active table:%d\n",
 		fg_table_cust_data->active_table_number);
 	/* low bat bound*/
@@ -3181,6 +3396,12 @@ static void fg_custom_init_from_dts(struct platform_device *dev,
 		&(r_pseudo100_raw), 1);
 	fg_read_dts_val(np, "g_FG_charge_PSEUDO100_col",
 		&(r_pseudo100_col), 1);
+	if (r_pseudo100_raw < 0 || r_pseudo100_raw >= MAX_CHARGE_RDC ||
+	    r_pseudo100_col < 0 || r_pseudo100_col > MAX_TABLE) {
+		bm_err("invalid charge pseudo100 dimensions: %d x %d\n",
+			r_pseudo100_raw, r_pseudo100_col);
+		return -EINVAL;
+	}
 
 	/* init for pseudo100 */
 	for (i = 0; i < MAX_TABLE; i++) {
@@ -3259,6 +3480,13 @@ static void fg_custom_init_from_dts(struct platform_device *dev,
 		if (ret >= 0)
 			fg_read_dts_val(np, node_name,
 				&(fg_table_cust_data->fg_profile[i].size), 1);
+		if (fg_table_cust_data->fg_profile[i].size < 1 ||
+		    fg_table_cust_data->fg_profile[i].size >
+			ARRAY_SIZE(fg_table_cust_data->fg_profile[i].fg_profile)) {
+			bm_err("invalid battery table %d size: %d\n", i,
+				fg_table_cust_data->fg_profile[i].size);
+			return -EINVAL;
+		}
 
 		/* compatiable with old dtsi table*/
 		ret = sprintf(node_name, "battery%d_profile_t%d_col", bat_id, i);
@@ -3272,14 +3500,16 @@ static void fg_custom_init_from_dts(struct platform_device *dev,
 		if (column < 3 || column > 8) {
 			bm_err("%s, %s,column:%d ERROR!",
 				__func__, node_name, column);
-			/* correction */
-			column = 3;
+			return -EINVAL;
 		}
 
 		ret = sprintf(node_name, "battery%d_profile_t%d", bat_id, i);
-		if (ret >= 0)
-			fg_custom_parse_table(gm, np, node_name,
-				fg_table_cust_data->fg_profile[i].fg_profile, column);
+		if (ret >= 0) {
+			ret = fg_custom_parse_table(np, node_name,
+				&fg_table_cust_data->fg_profile[i], column);
+			if (ret)
+				return ret;
+		}
 	}
 
 	fg_read_dts_val(np, "DYNAMIC_SHUTDOWN_COND",
@@ -3348,6 +3578,7 @@ static void fg_custom_init_from_dts(struct platform_device *dev,
 			fg_table_cust_data->fg_profile[0].pmic_min_vol,
 			fg_table_cust_data->fg_profile[0].qmax_sys_vol);
 	}
+	return 0;
 }
 
 #endif	/* end of CONFIG_OF */
@@ -3359,13 +3590,22 @@ static void battery_update_psd(struct mtk_battery *gm)
 {
 	struct battery_data *bat_data = &gm->bs_data;
 
-	if (gm->disableGM30)
+	if (gm->disableGM30) {
+		/*
+		 * GM30 is disabled: gauge reads (incl. force_get_tbat) fail
+		 * with -EOPNOTSUPP/-EHOSTDOWN and the force-refresh path hits
+		 * the WARN_ON in force_get_tbat_internal(). Keep the last
+		 * cached temperature (falling back to cur_bat_temp, else
+		 * 25C) so bat_batt_temp consumers see a sane stable value.
+		 */
 		bat_data->bat_batt_vol = 4000;
-	else
+		if (!bat_data->bat_batt_temp)
+			bat_data->bat_batt_temp = gm->cur_bat_temp ?: 25;
+	} else {
 		gauge_get_property_control(gm, GAUGE_PROP_BATTERY_VOLTAGE,
 			&bat_data->bat_batt_vol, 0);
-
-	bat_data->bat_batt_temp = force_get_tbat(gm, true);
+		bat_data->bat_batt_temp = force_get_tbat(gm, true);
+	}
 }
 void battery_update(struct mtk_battery *gm)
 {
@@ -4740,24 +4980,29 @@ static int mtk_power_misc_psy_event(
 	struct notifier_block *nb, unsigned long event, void *v)
 {
 	struct power_supply *psy = v;
-	struct shutdown_controller *sdc;
-	struct mtk_battery *gm;
-	int tmp = 0;
+	struct shutdown_controller *sdc = container_of(nb, struct shutdown_controller, psy_nb);
+	struct mtk_battery *gm = container_of(sdc, struct mtk_battery, sdc);
+	union power_supply_propval temp;
+	int ret;
 
-	gm = get_mtk_battery();
-
-	if (strcmp(psy->desc->name, "battery") == 0) {
-		if (gm != NULL) {
-			sdc = container_of(
-				nb, struct shutdown_controller, psy_nb);
-
-			if (gm->cur_bat_temp >= BATTERY_SHUTDOWN_TEMPERATURE) {
-				bm_debug(
-					"%d battery temperature >= %d,shutdown",
-					gm->cur_bat_temp, tmp);
-				wake_up_overheat(sdc);
-			}
+	if (battery_uses_bms(gm)) {
+		if (psy != gm->bs_data.psy && strcmp(psy->desc->name, "bms"))
+			return NOTIFY_DONE;
+		/* battery/TEMP and bms/TEMP both read the pack gauge on this board. */
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP, &temp);
+		if (ret) {
+			dev_warn_ratelimited(&psy->dev, "cannot read pack temperature: %d\n", ret);
+			return NOTIFY_DONE;
 		}
+	} else {
+		if (psy != gm->bs_data.psy)
+			return NOTIFY_DONE;
+		temp.intval = gm->cur_bat_temp * 10;
+	}
+	if (temp.intval >= BATTERY_SHUTDOWN_TEMPERATURE * 10) {
+		bm_err("battery temperature %d deci-C reached shutdown threshold %d deci-C\n",
+		       temp.intval, BATTERY_SHUTDOWN_TEMPERATURE * 10);
+		wake_up_overheat(sdc);
 	}
 
 	return NOTIFY_DONE;
@@ -4871,7 +5116,8 @@ static int fg_check_lk_swocv(struct device *dev, struct mtk_battery *gm)
 		if (prop == NULL) {
 			bm_err("fg_swocv_v prop == NULL, len=%d\n", len);
 		} else {
-			snprintf(temp, (len + 1), "%s", (char *)prop);
+			snprintf(temp, min_t(size_t, len + 1, sizeof(temp)),
+				 "%s", (char *)prop);
 			if (kstrtoint(temp, 10, &gm->ptim_lk_v))
 				return -EINVAL;
 
@@ -4885,7 +5131,8 @@ static int fg_check_lk_swocv(struct device *dev, struct mtk_battery *gm)
 		if (prop == NULL) {
 			bm_err("fg_swocv_i prop == NULL, len=%d\n", len);
 		} else {
-			snprintf(temp, (len + 1), "%s", (char *)prop);
+			snprintf(temp, min_t(size_t, len + 1, sizeof(temp)),
+				 "%s", (char *)prop);
 			if (kstrtoint(temp, 10, &gm->ptim_lk_i))
 				return -EINVAL;
 
@@ -4898,7 +5145,8 @@ static int fg_check_lk_swocv(struct device *dev, struct mtk_battery *gm)
 		if (prop == NULL) {
 			bm_err("shutdown_time prop == NULL, len=%d\n", len);
 		} else {
-			snprintf(temp, (len + 1), "%s", (char *)prop);
+			snprintf(temp, min_t(size_t, len + 1, sizeof(temp)),
+				 "%s", (char *)prop);
 			if (kstrtoint(temp, 10, &gm->pl_shutdown_time))
 				return -EINVAL;
 
@@ -5395,7 +5643,9 @@ int battery_init(struct platform_device *pdev)
 	fg_prop_control_init(gm);
 	fg_check_bat_type(pdev, gm);
 	fg_custom_init_from_header(gm);
-	fg_custom_init_from_dts(pdev, gm);
+	ret = fg_custom_init_from_dts(pdev, gm);
+	if (ret)
+		return ret;
 	gauge_coulomb_service_init(gm);
 	gm->coulomb_plus.callback = fg_coulomb_int_h_handler;
 	gauge_coulomb_consumer_init(&gm->coulomb_plus, &pdev->dev, "car+1%");

@@ -68,7 +68,12 @@ static int mitee_memlog_panic_notify(struct notifier_block *nb,
 	struct mitee_memlog *log = container_of(nb, struct mitee_memlog,
 					       panic_notifier);
 
-	mitee_memlog_wake(log);
+	/*
+	 * Panic notifiers run after secondary CPUs have been stopped; calling
+	 * wake_up_interruptible() here triggers set_task_cpu() warnings and
+	 * truncates the limited ramoops crash dump.
+	 */
+	atomic_inc(&log->event);
 	return NOTIFY_OK;
 }
 

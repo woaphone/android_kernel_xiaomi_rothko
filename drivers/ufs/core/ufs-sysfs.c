@@ -2159,6 +2159,9 @@ static ssize_t dump_health_desc_show(struct device *dev,
 	ssize_t count = 0;
 	int ret;
 
+	if (!hba)
+		return -ENODEV;
+
 	down(&hba->host_sem);
 	if (!ufshcd_is_user_access_allowed(hba)) {
 		ret = -EBUSY;
@@ -2183,8 +2186,243 @@ out:
 }
 static DEVICE_ATTR_RO(dump_health_desc);
 
+static ssize_t dump_device_desc_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u8 *desc_buf;
+	int desc_len = QUERY_DESC_MAX_SIZE;
+	ssize_t count = 0;
+	int ret;
+
+	if (!hba)
+		return -ENODEV;
+
+	desc_buf = kzalloc(QUERY_DESC_MAX_SIZE, GFP_KERNEL);
+	if (!desc_buf)
+		return -ENOMEM;
+
+	down(&hba->host_sem);
+	if (!ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	ufshcd_rpm_get_sync(hba);
+	ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
+					    QUERY_DESC_IDN_DEVICE, 0, 0,
+					    desc_buf, &desc_len);
+	ufshcd_rpm_put_sync(hba);
+	if (ret)
+		goto out;
+
+	if (desc_len > QUERY_DESC_MAX_SIZE)
+		desc_len = QUERY_DESC_MAX_SIZE;
+
+	count += sysfs_emit_at(buf, count,
+		"bLength = 0x%02x\nbDescriptorType = 0x%02x\nbDevice = 0x%02x\n"
+		"bDeviceClass = 0x%02x\nbDeviceSubClass = 0x%02x\nbProtocol = 0x%02x\n"
+		"bNumberLU = 0x%02x\nbNumberWLU = 0x%02x\nbBootEnable = 0x%02x\n"
+		"bDescrAccessEn = 0x%02x\nbInitPowerMode = 0x%02x\n"
+		"bHighPriorityLUN = 0x%02x\nbSecureRemovalType = 0x%02x\n"
+		"bSecurityLU = 0x%02x\nbBackgroundOpsTermLat = 0x%02x\n"
+		"bInitActiveICCLevel = 0x%02x\n",
+		desc_buf[DEVICE_DESC_PARAM_LEN],
+		desc_buf[DEVICE_DESC_PARAM_TYPE],
+		desc_buf[DEVICE_DESC_PARAM_DEVICE_TYPE],
+		desc_buf[DEVICE_DESC_PARAM_DEVICE_CLASS],
+		desc_buf[DEVICE_DESC_PARAM_DEVICE_SUB_CLASS],
+		desc_buf[DEVICE_DESC_PARAM_PRTCL],
+		desc_buf[DEVICE_DESC_PARAM_NUM_LU],
+		desc_buf[DEVICE_DESC_PARAM_NUM_WLU],
+		desc_buf[DEVICE_DESC_PARAM_BOOT_ENBL],
+		desc_buf[DEVICE_DESC_PARAM_DESC_ACCSS_ENBL],
+		desc_buf[DEVICE_DESC_PARAM_INIT_PWR_MODE],
+		desc_buf[DEVICE_DESC_PARAM_HIGH_PR_LUN],
+		desc_buf[DEVICE_DESC_PARAM_SEC_RMV_TYPE],
+		desc_buf[DEVICE_DESC_PARAM_SEC_LU],
+		desc_buf[DEVICE_DESC_PARAM_BKOP_TERM_LT],
+		desc_buf[DEVICE_DESC_PARAM_ACTVE_ICC_LVL]);
+
+	if (desc_len > DEVICE_DESC_PARAM_PRDCT_REV) {
+		count += sysfs_emit_at(buf, count,
+			"wSpecVersion = 0x%04x\nwManufactureDate = 0x%04x\n"
+			"iManufacturerName = 0x%02x\niProductName = 0x%02x\n"
+			"iSerialNumber = 0x%02x\niOemID = 0x%02x\n"
+			"wManufacturerID = 0x%04x\nbUD0BaseOffset = 0x%02x\n"
+			"bUDConfigPLength = 0x%02x\nbDeviceRTTCap = 0x%02x\n"
+			"wPeriodicRTCUpdate = 0x%04x\nbUFSFeaturesSupport = 0x%02x\n"
+			"bQueueDepth = 0x%02x\nwDeviceVersion = 0x%04x\n"
+			"bNumSecureWPArea = 0x%02x\niProductRevisionLevel = 0x%02x\n",
+			get_unaligned_be16(&desc_buf[DEVICE_DESC_PARAM_SPEC_VER]),
+			get_unaligned_be16(&desc_buf[DEVICE_DESC_PARAM_MANF_DATE]),
+			desc_buf[DEVICE_DESC_PARAM_MANF_NAME],
+			desc_buf[DEVICE_DESC_PARAM_PRDCT_NAME],
+			desc_buf[DEVICE_DESC_PARAM_SN],
+			desc_buf[DEVICE_DESC_PARAM_OEM_ID],
+			get_unaligned_be16(&desc_buf[DEVICE_DESC_PARAM_MANF_ID]),
+			desc_buf[DEVICE_DESC_PARAM_UD_OFFSET],
+			desc_buf[DEVICE_DESC_PARAM_UD_LEN],
+			desc_buf[DEVICE_DESC_PARAM_RTT_CAP],
+			get_unaligned_be16(&desc_buf[DEVICE_DESC_PARAM_FRQ_RTC]),
+			desc_buf[DEVICE_DESC_PARAM_UFS_FEAT],
+			desc_buf[DEVICE_DESC_PARAM_Q_DPTH],
+			get_unaligned_be16(&desc_buf[DEVICE_DESC_PARAM_DEV_VER]),
+			desc_buf[DEVICE_DESC_PARAM_NUM_SEC_WPA],
+			desc_buf[DEVICE_DESC_PARAM_PRDCT_REV]);
+	}
+	ret = count;
+out:
+	up(&hba->host_sem);
+	kfree(desc_buf);
+	return ret;
+}
+static DEVICE_ATTR_RO(dump_device_desc);
+
+static ssize_t dump_string_desc_serial_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u8 *desc_buf;
+	u8 index;
+	int desc_len = QUERY_DESC_MAX_SIZE;
+	int ret;
+
+	if (!hba)
+		return -ENODEV;
+
+	desc_buf = kzalloc(QUERY_DESC_MAX_SIZE, GFP_KERNEL);
+	if (!desc_buf)
+		return -ENOMEM;
+
+	down(&hba->host_sem);
+	if (!ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	ufshcd_rpm_get_sync(hba);
+	ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
+					    QUERY_DESC_IDN_DEVICE, 0, 0,
+					    desc_buf, &desc_len);
+	if (ret) {
+		ret = -EINVAL;
+		goto out_rpm;
+	}
+
+	index = desc_buf[DEVICE_DESC_PARAM_SN];
+	kfree(desc_buf);
+	desc_buf = NULL;
+	ret = ufshcd_read_string_desc(hba, index, &desc_buf, SD_ASCII_STD);
+	if (ret < 0)
+		goto out_rpm;
+
+	ret = sysfs_emit(buf, "%s\n", desc_buf ? (const char *)desc_buf : "");
+out_rpm:
+	ufshcd_rpm_put_sync(hba);
+out_unlock:
+	up(&hba->host_sem);
+	kfree(desc_buf);
+	return ret;
+}
+static DEVICE_ATTR_RO(dump_string_desc_serial);
+
+static ssize_t show_hba_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	if (!hba)
+		return -ENODEV;
+
+	return sysfs_emit(buf,
+		"hba->ufshcd_state = %d\n"
+		"hba->curr_dev_pwr_mode = %d\n"
+		"hba->uic_link_state = %d\n"
+		"hba->ufs_version = 0x%x\n"
+		"hba->capabilities = 0x%x\n"
+		"hba->outstanding_reqs = 0x%lx\n"
+		"hba->outstanding_tasks = 0x%lx\n"
+		"hba->pwr_info: gear_rx=%u gear_tx=%u lane_rx=%u lane_tx=%u pwr_rx=%u pwr_tx=%u hs_rate=%u\n",
+		hba->ufshcd_state,
+		hba->curr_dev_pwr_mode,
+		hba->uic_link_state,
+		hba->ufs_version,
+		hba->capabilities,
+		hba->outstanding_reqs,
+		hba->outstanding_tasks,
+		hba->pwr_info.gear_rx,
+		hba->pwr_info.gear_tx,
+		hba->pwr_info.lane_rx,
+		hba->pwr_info.lane_tx,
+		hba->pwr_info.pwr_rx,
+		hba->pwr_info.pwr_tx,
+		hba->pwr_info.hs_rate);
+}
+static DEVICE_ATTR_RO(show_hba);
+
+static ssize_t hr_show(struct device *dev,
+		       struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	if (!hba)
+		return -ENODEV;
+
+	return sysfs_emit(buf,
+		"hibern8_exit_cnt = %u\n"
+		"host_reset_cnt = %llu\n"
+		"dev_reset_cnt = %llu\n"
+		"link_startup_fail_cnt = %llu\n"
+		"fatal_err_cnt = %llu\n"
+		"abort_cnt = %llu\n",
+		hba->ufs_stats.hibern8_exit_cnt,
+		hba->ufs_stats.event[UFS_EVT_HOST_RESET].cnt,
+		hba->ufs_stats.event[UFS_EVT_DEV_RESET].cnt,
+		hba->ufs_stats.event[UFS_EVT_LINK_STARTUP_FAIL].cnt,
+		hba->ufs_stats.event[UFS_EVT_FATAL_ERR].cnt,
+		hba->ufs_stats.event[UFS_EVT_ABORT].cnt);
+}
+static DEVICE_ATTR_RO(hr);
+
+static ssize_t err_state_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	int err;
+
+	if (!hba)
+		return -ENODEV;
+
+	err = (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+	       hba->saved_err || hba->saved_uic_err) ? 1 : 0;
+	return sysfs_emit(buf, "%d\n", err);
+}
+static DEVICE_ATTR_RO(err_state);
+
+static ssize_t err_reason_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	if (!hba)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "saved_err=0x%x saved_uic_err=0x%x state=%d\n",
+			  hba->saved_err, hba->saved_uic_err,
+			  hba->ufshcd_state);
+}
+static DEVICE_ATTR_RO(err_reason);
+
 static struct attribute *rothko_ufs_health_attrs[] = {
 	&dev_attr_dump_health_desc.attr,
+	&dev_attr_dump_device_desc.attr,
+	&dev_attr_dump_string_desc_serial.attr,
+	&dev_attr_show_hba.attr,
+	&dev_attr_hr.attr,
+	&dev_attr_err_state.attr,
+	&dev_attr_err_reason.attr,
 	NULL,
 };
 

@@ -3308,7 +3308,8 @@ int common_open(struct subdrv_ctx *ctx)
 		}
 	} else {
 		DRV_LOG_MUST(ctx, "mi_enable_async(%d), disable async setting : %s\n",
-			ctx->s_ctx.mi_enable_async, adaptor_ctx->subdrv->name);
+			ctx->s_ctx.mi_enable_async,
+			(adaptor_ctx && adaptor_ctx->subdrv) ? adaptor_ctx->subdrv->name : "null");
 	}
 #endif
 
@@ -4216,6 +4217,13 @@ int common_feature_control(struct subdrv_ctx *ctx, MSDK_SENSOR_FEATURE_ENUM feat
 			(enum SENSOR_SCENARIO_ID_ENUM)*(feature_data),
 			(u32 *)((uintptr_t)(*(feature_data + 1))));
 		break;
+	case SENSOR_FEATURE_GET_SENSOR_SYNC_MODE:
+		if (feature_data_32)
+			*feature_data_32 = 0;
+		break;
+	case SENSOR_FEATURE_SET_DESKEW_CTRL:
+	case SENSOR_FEATURE_SET_CPHY_LRTE_MODE:
+		break;
 	default:
 		DRV_LOGE(ctx, "feature_id %u is invalid\n", feature_id);
 		ret = ERROR_INVALID_FEATURE_ID;
@@ -4226,6 +4234,10 @@ int common_feature_control(struct subdrv_ctx *ctx, MSDK_SENSOR_FEATURE_ENUM feat
 
 int common_close(struct subdrv_ctx *ctx)
 {
+#ifdef __XIAOMI_CAMERA__
+	if (ctx && ctx->s_ctx.workqueue)
+		wait_workqueue_done(ctx->s_ctx.workqueue);
+#endif
 	streaming_control(ctx, FALSE);
 	DRV_LOG(ctx, "subdrv closed\n");
 	return ERROR_NONE;

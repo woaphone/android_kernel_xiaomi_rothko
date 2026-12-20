@@ -78,29 +78,22 @@ static void get_hw_info(void)
 	gauge_set_property(GAUGE_PROP_HW_INFO, 0);
 }
 
-static int get_charger_exist(void)
+static bool charger_online(const char *name)
 {
-	struct power_supply *psy;
+	struct power_supply *psy = power_supply_get_by_name(name);
 	union power_supply_propval val;
 	int ret;
 
-	psy = power_supply_get_by_name("ac");
-	if (psy != NULL) {
-		ret = power_supply_get_property(psy,
-			POWER_SUPPLY_PROP_ONLINE, &val);
-		if (val.intval == true)
-			return true;
-	}
+	if (!psy)
+		return false;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
+	power_supply_put(psy);
+	return !ret && val.intval > 0;
+}
 
-	psy = power_supply_get_by_name("usb");
-	if (psy != NULL) {
-		ret = power_supply_get_property(psy,
-			POWER_SUPPLY_PROP_ONLINE, &val);
-		if (val.intval == true)
-			return true;
-	}
-
-	return false;
+static int get_charger_exist(void)
+{
+	return charger_online("ac") || charger_online("usb");
 }
 
 static int __maybe_unused get_charger_status(struct mtk_battery *gm)

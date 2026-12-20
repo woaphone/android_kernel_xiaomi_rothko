@@ -22,7 +22,11 @@
 #include <linux/of_address.h>
 #include <linux/pm_runtime.h>
 #include <sound/soc.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
+#if IS_ENABLED(CONFIG_SPMI)
+#include <linux/spmi.h>
+#endif
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/arm-smccc.h> /* for Kernel Native SMC API */
@@ -59,9 +63,6 @@
 #endif
 #endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
 
-#ifndef OPLUS_ARCH_EXTENDS
-#define OPLUS_ARCH_EXTENDS
-#endif
 
 #include <linux/nvmem-consumer.h>
 
@@ -4976,7 +4977,7 @@ static int mt6989_afe_runtime_suspend(struct device *dev)
 	ret = regmap_read_poll_timeout(afe->regmap,
 				       AUDIO_ENGEN_CON0_MON,
 				       value,
-				       (value & AUDIO_ENGEN_MON_SFT) == 0,
+				       (value & AUDIO_ENGEN_MON_MASK_SFT) == 0,
 				       20,
 				       1 * 1000 * 1000);
 	dev_info(afe->dev, "%s() read_poll ret %d\n", __func__, ret);
@@ -5034,8 +5035,14 @@ static int mt6989_afe_runtime_resume(struct device *dev)
 	}
 
 	regcache_cache_only(afe->regmap, false);
-	regcache_sync(afe->regmap);
-	/* IPM2.0: Clear AUDIO_TOP_CON4 for enabling AP side module clk */
+
+	/*
+	 * IPM2.0: Ungate AP-side module clocks (AUDIO_TOP_CON4 & CON0~3) BEFORE
+	 * regcache_sync(). After VOW barge-in (HW_SRC_0/GASRC0 + CM0) dirties
+	 * non-volatile sub-block regs, syncing regcache while AUDIO_TOP_CON4 is
+	 * still 0x3fff (clock-gated from runtime_suspend) hangs the bus and
+	 * triggers hardware Cold_reset.
+	 */
 	regmap_write(afe->regmap, AUDIO_TOP_CON4, 0x0);
 
 	/* Add to be on for free run */
@@ -5047,29 +5054,13 @@ static int mt6989_afe_runtime_resume(struct device *dev)
 
 	regmap_write(afe->regmap, AUDIO_TOP_CON3, 0x0);
 
+	regcache_sync(afe->regmap);
+
 	regmap_update_bits(afe->regmap, AFE_CBIP_CFG0, 0x1, 0x1);
 
 	/* force cpu use 8_24 format when writing 32bit data */
 	regmap_update_bits(afe->regmap, AFE_MEMIF_CON0,
 			   CPU_HD_ALIGN_MASK_SFT, 0 << CPU_HD_ALIGN_SFT);
-
-#ifdef OPLUS_ARCH_EXTENDS
-	/* set all output port to 32bit */
-	regmap_write(afe->regmap, AFE_CONN_24BIT_0, 0x0);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_1, 0x0);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_2, 0x0);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_3, 0x0);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_4, 0x0);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_5, 0x0);
-#else
-	/* set all output port to 24bit */
-	regmap_write(afe->regmap, AFE_CONN_24BIT_0, 0xffffffff);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_1, 0xffffffff);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_2, 0xffffffff);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_3, 0xffffffff);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_4, 0xffffffff);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_5, 0xffffffff);
-#endif
 
 	/* enable AFE */
 	regmap_update_bits(afe->regmap, AUDIO_ENGEN_CON0, 0x1, 0x1);
@@ -9997,6 +9988,66 @@ static const dai_register_cb dai_register_cbs[] = {
 	mt6989_dai_memif_register,
 };
 
+struct regmap *mt6989_afe_get_pmic_regmap(struct mtk_base_afe *afe)
+{
+	struct mt6989_afe_private *afe_priv = afe->platform_priv;
+	struct regmap *map;
+	struct device_node *np;
+
+	map = READ_ONCE(afe_priv->pmic_regmap);
+	if (map)
+		return map;
+
+	mutex_lock(&afe_priv->pmic_regmap_lock);
+	map = READ_ONCE(afe_priv->pmic_regmap);
+	if (map)
+		goto out_unlock;
+
+#if IS_ENABLED(CONFIG_SPMI)
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6363");
+	if (np) {
+		struct spmi_device *sdev = spmi_find_device_by_of_node(np);
+
+		if (sdev) {
+			map = dev_get_regmap(&sdev->dev, NULL);
+			spmi_device_put(sdev);
+		}
+		of_node_put(np);
+	}
+#endif
+
+	if (!map) {
+		np = of_find_node_by_name(NULL, "pmic");
+		if (np) {
+			struct device_node *child;
+
+			for_each_child_of_node(np, child) {
+				struct platform_device *pmic_pdev;
+
+				pmic_pdev = of_find_device_by_node(child);
+				if (!pmic_pdev)
+					continue;
+				if (pmic_pdev->dev.parent)
+					map = dev_get_regmap(pmic_pdev->dev.parent,
+							     NULL);
+				put_device(&pmic_pdev->dev);
+				if (map) {
+					of_node_put(child);
+					break;
+				}
+			}
+			of_node_put(np);
+		}
+	}
+
+	if (map)
+		WRITE_ONCE(afe_priv->pmic_regmap, map);
+
+out_unlock:
+	mutex_unlock(&afe_priv->pmic_regmap_lock);
+	return map;
+}
+
 static int mt6989_afe_pcm_dev_probe(struct platform_device *pdev)
 {
 	int ret, i;
@@ -10011,9 +10062,6 @@ static int mt6989_afe_pcm_dev_probe(struct platform_device *pdev)
 #if !defined(SKIP_SMCC_SB)
 	struct arm_smccc_res smccc_res;
 #endif
-	struct device_node *np;
-	struct platform_device *pmic_pdev = NULL;
-	struct regmap *map;
 
 	pr_info("+%s()\n", __func__);
 
@@ -10037,6 +10085,7 @@ static int mt6989_afe_pcm_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	afe_priv = afe->platform_priv;
+	mutex_init(&afe_priv->pmic_regmap_lock);
 
 	afe->dev = &pdev->dev;
 	dev = afe->dev;
@@ -10217,22 +10266,10 @@ static int mt6989_afe_pcm_dev_probe(struct platform_device *pdev)
 		dev_info(dev, "afe component err: %d\n", ret);
 		goto err_pm_disable;
 	}
-	/* get pmic6363 regmap */
-	np = of_find_node_by_name(NULL, "pmic");
-	if (!np) {
-		dev_info(&pdev->dev, "pmic node not found\n");
-		goto err_find_pmic;
-	}
-
-	pmic_pdev = of_find_device_by_node(np->child);
-	if (!pmic_pdev) {
-		dev_info(&pdev->dev, "pmic child device not found\n");
-		goto err_find_pmic;
-	}
-
-	map = dev_get_regmap(pmic_pdev->dev.parent, NULL);
-	afe_priv->pmic_regmap = map;
-err_find_pmic:
+	/* get pmic6363 regmap (non-blocking; retried lazily in mt6363_vs1_vote) */
+	if (!mt6989_afe_get_pmic_regmap(afe))
+		dev_info(&pdev->dev,
+			 "mt6363 pmic regmap not ready at probe, will retry lazily\n");
 #if IS_ENABLED(CONFIG_SND_SOC_MTK_AUDIO_DSP)
 	audio_set_dsp_afe(afe);
 #endif

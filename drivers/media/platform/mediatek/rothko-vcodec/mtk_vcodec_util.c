@@ -945,6 +945,7 @@ int mtk_vcodec_alloc_mem(struct vcodec_mem_obj *mem, struct device *dev,
 
 	dbuf = dma_heap_buffer_alloc(dma_heap, alloc_len,
 		O_RDWR | O_CLOEXEC, DMA_HEAP_VALID_HEAP_FLAGS);
+	dma_heap_put(dma_heap);
 	if (IS_ERR_OR_NULL(dbuf)) {
 		mtk_v4l2_err("buffer alloc fail");
 		ret_ptr = (void *)dbuf;

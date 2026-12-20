@@ -950,6 +950,8 @@ static void auxadc_del_irq_chip(void *data)
 	int hwirq;
 
 	free_irq(priv->irq, priv);
+	alarm_cancel(&priv->vbat0_alarm);
+	cancel_work_sync(&priv->vbat0_work);
 
 	for (hwirq = 0; hwirq < NUM_IRQ_REG * 8; hwirq++) {
 		virq = irq_find_mapping(priv->domain, hwirq);
@@ -1268,6 +1270,9 @@ static int mt6375_auxadc_probe(struct platform_device *pdev)
 		return priv->irq;
 	}
 
+	INIT_WORK(&priv->vbat0_work, auxadc_vbat0_poll_work);
+	alarm_init(&priv->vbat0_alarm, ALARM_BOOTTIME, vbat0_alarm_poll_func);
+
 	ret = mt6375_auxadc_add_irq_chip(priv);
 	if (ret) {
 		dev_info(&pdev->dev, "%s, Failed to add irq chip\n", __func__);
@@ -1277,9 +1282,6 @@ static int mt6375_auxadc_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(&pdev->dev, auxadc_del_irq_chip, priv);
 	if (ret)
 		return ret;
-
-	INIT_WORK(&priv->vbat0_work, auxadc_vbat0_poll_work);
-	alarm_init(&priv->vbat0_alarm, ALARM_BOOTTIME, vbat0_alarm_poll_func);
 
 	indio_dev->name = dev_name(&pdev->dev);
 	indio_dev->dev.parent = &pdev->dev;
@@ -1296,6 +1298,8 @@ static void mt6375_auxadc_remove(struct platform_device *pdev)
 	struct mt6375_priv *priv = platform_get_drvdata(pdev);
 
 	if (priv) {
+		alarm_cancel(&priv->vbat0_alarm);
+		cancel_work_sync(&priv->vbat0_work);
 		if (priv->gauge_psy)
 			power_supply_put(priv->gauge_psy);
 

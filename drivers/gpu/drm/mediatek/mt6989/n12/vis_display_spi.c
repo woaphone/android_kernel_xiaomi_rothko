@@ -594,6 +594,7 @@ int vis_gpio_init(struct vis_ctx *ctx)
 		ret = regulator_enable(ctx->reg_ason_1p8);
 		if (ret)
 			return ret;
+		ctx->reg_ason_1p8_en = true;
 	}
 
 	if (ctx->enable_always_on_1p2) {
@@ -606,6 +607,7 @@ int vis_gpio_init(struct vis_ctx *ctx)
 				ret = regulator_enable(ctx->reg_ason_1p2);
 				if (ret)
 					return ret;
+				ctx->reg_ason_1p2_en = true;
 			}
 		}
 	}
@@ -651,8 +653,21 @@ int vis_gpio_set_pin(struct vis_ctx *ctx, u32 pin_type, int val)
 		}
 		if (!ctx->reg_ason_1p8)
 			return VIS_ERR_GENERAL;
-		return on ? regulator_enable(ctx->reg_ason_1p8) :
-			    regulator_disable(ctx->reg_ason_1p8);
+		if (on && !ctx->reg_ason_1p8_en) {
+			int ret = regulator_enable(ctx->reg_ason_1p8);
+
+			if (!ret)
+				ctx->reg_ason_1p8_en = true;
+			return ret;
+		}
+		if (!on && ctx->reg_ason_1p8_en) {
+			int ret = regulator_disable(ctx->reg_ason_1p8);
+
+			if (!ret)
+				ctx->reg_ason_1p8_en = false;
+			return ret;
+		}
+		return 0;
 	case 2:
 		if (ctx->always12) {
 			gpiod_set_raw_value_cansleep(ctx->always12, on);
@@ -660,8 +675,21 @@ int vis_gpio_set_pin(struct vis_ctx *ctx, u32 pin_type, int val)
 		}
 		if (!ctx->reg_ason_1p2)
 			return VIS_ERR_GENERAL;
-		return on ? regulator_enable(ctx->reg_ason_1p2) :
-			    regulator_disable(ctx->reg_ason_1p2);
+		if (on && !ctx->reg_ason_1p2_en) {
+			int ret = regulator_enable(ctx->reg_ason_1p2);
+
+			if (!ret)
+				ctx->reg_ason_1p2_en = true;
+			return ret;
+		}
+		if (!on && ctx->reg_ason_1p2_en) {
+			int ret = regulator_disable(ctx->reg_ason_1p2);
+
+			if (!ret)
+				ctx->reg_ason_1p2_en = false;
+			return ret;
+		}
+		return 0;
 	case 3:
 		if (!ctx->reset_n)
 			return VIS_ERR_GENERAL;

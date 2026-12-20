@@ -5,6 +5,7 @@
 
 #ifndef __PORT_T_H__
 #define __PORT_T_H__
+#include <linux/mutex.h>
 #include "ccci_core.h"
 
 /* packet will be dropped if port's Rx buffer full */
@@ -116,6 +117,7 @@ struct port_t {
 	struct sk_buff_head port_rx_list;
 	atomic_t is_up; /*for ccmni status*/
 	spinlock_t flag_lock;
+	struct mutex read_mutex;
 };
 /****************************************************************************/
 /* API Region called by ccci port object */

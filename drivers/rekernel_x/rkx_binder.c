@@ -49,7 +49,7 @@ static void rkx_binder_alloc_new_buf_locked_vh(void *data, size_t size, struct b
 		rcu_read_lock();
 		p = find_task_by_vpid(alloc->pid);
 		if (p != NULL && rkx_is_frozen(p)) {
-			rkx_log_debug("Binder Free buffer full! from=%d | target=%d\n", task_uid(current).val, task_uid(p).val);
+			rkx_log_debug("Binder Free buffer full! from=%d | target=%d\n", rkx_task_uid(current), rkx_task_uid(p));
 			if (rkx_netlink_ready()) {
 				struct rkx_event event = {
 					.type = RKX_EVT_BINDER,
@@ -57,9 +57,9 @@ static void rkx_binder_alloc_new_buf_locked_vh(void *data, size_t size, struct b
 						.binder_type = RKX_BINDER_FREE_BUFFER_FULL,
 						.oneway = 1,
 						.from_pid = task_tgid_nr(current),
-						.from_uid = task_uid(current).val,
+						.from_uid = rkx_task_uid(current),
 						.target_pid = task_tgid_nr(p),
-						.target_uid = task_uid(p).val,
+						.target_uid = rkx_task_uid(p),
 						.code = -1,
 						.rpc_name = "FREE_BUFFER_FULL",
 					},
@@ -81,19 +81,19 @@ static void rkx_binder_reply_vh(void *data, struct binder_proc *target_proc, str
 	if (target_proc
 		&& (NULL != target_proc->tsk)
 		&& (NULL != proc->tsk)
-		&& (task_uid(target_proc->tsk).val <= RKX_MAX_SYSTEM_UID)
+		&& (rkx_task_uid(target_proc->tsk) <= RKX_MAX_SYSTEM_UID)
 		&& (proc->pid != target_proc->pid)
 		&& rkx_is_frozen(target_proc->tsk)) {
-		rkx_log_debug("Sync Binder Reply! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
+		rkx_log_debug("Sync Binder Reply! from=%d | target=%d\n", rkx_task_uid(proc->tsk), rkx_task_uid(target_proc->tsk));
 		if (rkx_netlink_ready()) {
 			struct rkx_event event = {
 				.type = RKX_EVT_BINDER,
 				.u.binder = {
 					.binder_type = RKX_BINDER_REPLY,
 					.from_pid = task_tgid_nr(proc->tsk),
-					.from_uid = task_uid(proc->tsk).val,
+					.from_uid = rkx_task_uid(proc->tsk),
 					.target_pid = task_tgid_nr(target_proc->tsk),
-					.target_uid = task_uid(target_proc->tsk).val,
+					.target_uid = rkx_task_uid(target_proc->tsk),
 					.code = -1,
 					.rpc_name = "SYNC_BINDER_REPLY",
 				},
@@ -134,19 +134,19 @@ static void rkx_binder_trans_vh(void *data, struct binder_proc *target_proc, str
 		&& target_proc
 		&& (NULL != target_proc->tsk)
 		&& (NULL != proc->tsk)
-		&& (task_uid(target_proc->tsk).val > RKX_MIN_APP_UID)
+		&& (rkx_task_uid(target_proc->tsk) > RKX_MIN_APP_UID)
 		&& (proc->pid != target_proc->pid)
 		&& rkx_is_frozen(target_proc->tsk)) {
-		rkx_log_debug("Sync Binder Transaction! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
+		rkx_log_debug("Sync Binder Transaction! from=%d | target=%d\n", rkx_task_uid(proc->tsk), rkx_task_uid(target_proc->tsk));
 		if (rkx_netlink_ready()) {
 			struct rkx_event event = {
 				.type = RKX_EVT_BINDER,
 				.u.binder = {
 					.binder_type = RKX_BINDER_TRANSACTION,
 					.from_pid = task_tgid_nr(proc->tsk),
-					.from_uid = task_uid(proc->tsk).val,
+					.from_uid = rkx_task_uid(proc->tsk),
 					.target_pid = task_tgid_nr(target_proc->tsk),
-					.target_uid = task_uid(target_proc->tsk).val,
+					.target_uid = rkx_task_uid(target_proc->tsk),
 					.code = -1,
 					.rpc_name = "SYNC_BINDER",
 				},
@@ -159,7 +159,7 @@ static void rkx_binder_trans_vh(void *data, struct binder_proc *target_proc, str
 		&& target_proc
 		&& (NULL != target_proc->tsk)
 		&& (NULL != proc->tsk)
-		&& (task_uid(target_proc->tsk).val > RKX_MIN_APP_UID)
+		&& (rkx_task_uid(target_proc->tsk) > RKX_MIN_APP_UID)
 		&& (proc->pid != target_proc->pid)
 		&& rkx_is_frozen(target_proc->tsk)) {
 		char buf_data[RKX_INTERFACETOKEN_BUFF_SIZE];
@@ -168,34 +168,34 @@ static void rkx_binder_trans_vh(void *data, struct binder_proc *target_proc, str
 		int i = 0, j = 0;
 
 		buf_data_size = tr->data_size > RKX_INTERFACETOKEN_BUFF_SIZE ? RKX_INTERFACETOKEN_BUFF_SIZE : tr->data_size;
-		if (!rk_copy_from_user(buf_data, (char*)tr->data.ptr.buffer, buf_data_size)) {
-			if (buf_data_size > RKX_PARCEL_OFFSET) {
-				char *p = (char *)(buf_data) + RKX_PARCEL_OFFSET;
-				j = RKX_PARCEL_OFFSET + 1;
-				while (i < RKX_INTERFACETOKEN_BUFF_SIZE && j < buf_data_size && *p != '\0') {
-					rpc_name[i++] = *p;
-					j += 2;
-					p += 2;
-				}
-				if (i == RKX_INTERFACETOKEN_BUFF_SIZE) rpc_name[i-1] = '\0';
+		if (!rk_copy_from_user(buf_data, (char *)tr->data.ptr.buffer, buf_data_size) &&
+		    buf_data_size > RKX_PARCEL_OFFSET) {
+			char *p = (char *)(buf_data) + RKX_PARCEL_OFFSET;
+			j = RKX_PARCEL_OFFSET + 1;
+			while (i < RKX_INTERFACETOKEN_BUFF_SIZE && j < buf_data_size && *p != '\0') {
+				rpc_name[i++] = *p;
+				j += 2;
+				p += 2;
 			}
-			rkx_log_debug("ASync Binder Transaction! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
-			if (rkx_netlink_ready()) {
-				struct rkx_event event = {
-					.type = RKX_EVT_BINDER,
-					.u.binder = {
-						.binder_type = RKX_BINDER_TRANSACTION,
-						.oneway = 1,
-						.from_pid = task_tgid_nr(proc->tsk),
-						.from_uid = task_uid(proc->tsk).val,
-						.target_pid = task_tgid_nr(target_proc->tsk),
-						.target_uid = task_uid(target_proc->tsk).val,
-						.code = tr->code,
-					},
-				};
-				strscpy(event.u.binder.rpc_name, rpc_name, sizeof(event.u.binder.rpc_name));
-				rkx_send_message(&event);
-			}
+			if (i == RKX_INTERFACETOKEN_BUFF_SIZE)
+				rpc_name[i - 1] = '\0';
+		}
+		rkx_log_debug("ASync Binder Transaction! from=%d | target=%d\n", rkx_task_uid(proc->tsk), rkx_task_uid(target_proc->tsk));
+		if (rkx_netlink_ready()) {
+			struct rkx_event event = {
+				.type = RKX_EVT_BINDER,
+				.u.binder = {
+					.binder_type = RKX_BINDER_TRANSACTION,
+					.oneway = 1,
+					.from_pid = task_tgid_nr(proc->tsk),
+					.from_uid = rkx_task_uid(proc->tsk),
+					.target_pid = task_tgid_nr(target_proc->tsk),
+					.target_uid = rkx_task_uid(target_proc->tsk),
+					.code = tr->code,
+				},
+			};
+			strscpy(event.u.binder.rpc_name, rpc_name, sizeof(event.u.binder.rpc_name));
+			rkx_send_message(&event);
 		}
 	}
 }

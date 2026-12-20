@@ -8,9 +8,6 @@
 
 #include "mt6989-afe-common.h"
 
-#ifndef OPLUS_ARCH_EXTENDS
-#define OPLUS_ARCH_EXTENDS
-#endif
 
 static const struct snd_pcm_hardware mt6989_hostless_hardware = {
 	.info = (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_INTERLEAVED |

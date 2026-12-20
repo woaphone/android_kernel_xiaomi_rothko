@@ -538,6 +538,9 @@ static int mtk_phy_power_on(struct phy *phy)
 	struct mtk_xsphy *xsphy = dev_get_drvdata(phy->dev.parent);
 
 	if (inst->type == PHY_TYPE_USB2) {
+		if (xsphy->mt6989 && xsphy->tx_chirpK_disable)
+			mtk_phy_set_bits(inst->port_base + XSP_USBPHYA_RESERVEA1,
+					 P2ARA_RG_TX_CHIRPK);
 		if (xsphy->mt6989)
 			mt6989_u2_phy_instance_power_on(xsphy, inst);
 		else
@@ -553,9 +556,6 @@ static int mtk_phy_power_on(struct phy *phy)
 		mt6989_u3_phy_instance_power_on(xsphy, inst);
 		mt6989_u3_phy_props_set(xsphy, inst);
 	}
-	if (xsphy->mt6989 && xsphy->tx_chirpK_disable && inst->type == PHY_TYPE_USB2)
-		mtk_phy_set_bits(inst->port_base + XSP_USBPHYA_RESERVEA1,
-				 P2ARA_RG_TX_CHIRPK);
 
 	return 0;
 }
@@ -595,9 +595,8 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 
 	if (inst->type == PHY_TYPE_USB2) {
 		if (xsphy->mt6989)
-			mt6989_u2_phy_instance_set_mode(xsphy, inst, mode, submode);
-		else
-			u2_phy_instance_set_mode(xsphy, inst, mode);
+			return mt6989_u2_phy_instance_set_mode(xsphy, inst, mode, submode);
+		u2_phy_instance_set_mode(xsphy, inst, mode);
 	}
 
 	return 0;

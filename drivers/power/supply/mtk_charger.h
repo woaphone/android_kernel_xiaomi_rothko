@@ -444,6 +444,7 @@ struct mtk_charger {
 	ktime_t uevent_time_check;
 
 	bool force_disable_pp[CHG2_SETTING + 1];
+	bool plug_in_pp_pending;
 	bool enable_pp[CHG2_SETTING + 1];
 	struct mutex pp_lock[CHG2_SETTING + 1];
 	int cmd_pp;
@@ -479,7 +480,7 @@ extern int mtk_basic_charger_init(struct mtk_charger *info);
 extern int mtk_pulse_charger_init(struct mtk_charger *info);
 extern int get_uisoc(struct mtk_charger *info);
 extern int get_battery_voltage(struct mtk_charger *info);
-extern int get_battery_temperature(struct mtk_charger *info);
+extern int get_battery_temperature(struct mtk_charger *info, int *temperature);
 extern int get_battery_current(struct mtk_charger *info);
 extern int get_vbus(struct mtk_charger *info);
 extern int get_ibat(struct mtk_charger *info);

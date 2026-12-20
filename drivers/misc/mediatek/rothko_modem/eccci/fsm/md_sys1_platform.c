@@ -563,7 +563,7 @@ static void md1_pmic_setting_init(struct platform_device *plat_dev)
 					"%s:get regulator(%s) fail, ret = %d\n",
 					__func__, md_reg_table[idx].reg_name, ret);
 				md_reg_table[idx].reg_vol0 = 0;
-				md_reg_table[idx].reg_vol0 = 0;
+				md_reg_table[idx].reg_vol1 = 0;
 			}
 		} else {
 			/* get regulator success and get value from dts */
@@ -614,7 +614,7 @@ static void md1_pmic_setting_on(void)
 		} else {
 			/* VMODEM+NR+FE->2ms->VSRAM_MD */
 			if (strcmp(md_reg_table[idx].reg_name,
-				"md_vsram") == 0)
+				"md-vsram") == 0)
 				udelay(2000);
 			ret = regulator_set_voltage(md_reg_table[idx].reg_ref,
 				md_reg_table[idx].reg_vol0,

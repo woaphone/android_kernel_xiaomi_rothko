@@ -14,6 +14,9 @@
 #define pr_fmt(fmt) KBUILD_MODNAME "@(%s:%d) " fmt, __func__, __LINE__
 
 #include <linux/firmware.h>
+#include <linux/kernel.h>
+#include <linux/mutex.h>
+#include <linux/preempt.h>
 #include "conninfra_conf.h"
 
 /*******************************************************************************
@@ -44,6 +47,8 @@ struct parse_data {
 */
 
 struct conninfra_conf g_conninfra_conf;
+static DEFINE_MUTEX(g_conninfra_conf_lock);
+static bool g_conninfra_conf_retried;
 
 /******************************************************************************
 *                   F U N C T I O N   D E C L A R A T I O N S
@@ -557,7 +562,7 @@ static int platform_release_firmware(osal_firmware **ppPatch)
 	return 0;
 }
 
-int conninfra_conf_init(void)
+static int conninfra_conf_load_locked(void)
 {
 	int ret = -1;
 	const osal_firmware *conf_inst;
@@ -582,7 +587,8 @@ int conninfra_conf_init(void)
 		    conf_parse((const char *)conf_inst->data,
 				   conf_inst->size)) {
 			/*config file exists */
-			g_conninfra_conf.cfg_exist = 1;
+			smp_wmb();
+			WRITE_ONCE(g_conninfra_conf.cfg_exist, 1);
 			ret = 0;
 		} else {
 			pr_err("conf parsing fail\n");
@@ -592,7 +598,18 @@ int conninfra_conf_init(void)
 		return ret;
 	}
 	pr_err("read %s file fails\n", &(g_conninfra_conf.conf_name[0]));
-	g_conninfra_conf.cfg_exist = 0;
+	WRITE_ONCE(g_conninfra_conf.cfg_exist, 0);
+	return ret;
+}
+
+int conninfra_conf_init(void)
+{
+	int ret;
+
+	mutex_lock(&g_conninfra_conf_lock);
+	g_conninfra_conf_retried = false;
+	ret = conninfra_conf_load_locked();
+	mutex_unlock(&g_conninfra_conf_lock);
 	return ret;
 }
 
@@ -619,9 +636,25 @@ int conninfra_conf_set_cfg_file(const char *name)
 
 const struct conninfra_conf *conninfra_conf_get_cfg(void)
 {
-	if (g_conninfra_conf.cfg_exist == 0)
-		return NULL;
+	if (READ_ONCE(g_conninfra_conf.cfg_exist) == 0) {
+		if (system_state == SYSTEM_RUNNING &&
+		    !READ_ONCE(g_conninfra_conf_retried) &&
+		    in_task() && !irqs_disabled()) {
+			mutex_lock(&g_conninfra_conf_lock);
+			if (!g_conninfra_conf.cfg_exist &&
+			    !g_conninfra_conf_retried) {
+				g_conninfra_conf_retried = true;
+				if (conninfra_conf_load_locked() == 0)
+					pr_info("deferred reload of %s succeeded\n",
+						g_conninfra_conf.conf_name);
+			}
+			mutex_unlock(&g_conninfra_conf_lock);
+		}
+		if (READ_ONCE(g_conninfra_conf.cfg_exist) == 0)
+			return NULL;
+	}
 
+	smp_rmb();
 	return &g_conninfra_conf;
 }
 
@@ -634,7 +667,8 @@ int conninfra_conf_deinit(void)
 
 	for (i = 0; i < NUM_CFG_FIELDS; i++) {
 		const struct parse_data *field = &cfg_fields[i];
-		field->relase_mem(field);
+		if (field->relase_mem)
+			field->relase_mem(field);
 	}
 	g_conninfra_conf.cfg_exist = 0;
 	return 0;

@@ -8,3 +8,7 @@ CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT=y
 CONFIG_DRM_ROTHKO_N12_165_REPLACE_144=y
 CONFIG_EXTRA_FIRMWARE="mali_csffw.bin WIFI_MT6639_PATCH_MCU_dx3_1_hdr.bin WIFI_RAM_CODE_MT6639_dx3_1.bin wifi.cfg txpowerctrl.cfg BT_RAM_CODE_MT6639_dx3_1_hdr.bin lib3a.ccu_dummy remoteproc_scp aw882xx_acf.bin aw8697_haptic.bin aw8697_rtp_1.bin"
 CONFIG_EXTRA_FIRMWARE_DIR="firmware/rothko"
+# DPM watchdog disabled in production to avoid false suspend/resume panics.
+# CONFIG_DPM_WATCHDOG_ENABLED is not set
+CONFIG_DPM_WATCHDOG_TIMEOUT=20
+CONFIG_DPM_WATCHDOG_WARNING_TIMEOUT=12

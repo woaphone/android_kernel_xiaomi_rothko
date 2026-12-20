@@ -33,10 +33,19 @@ struct mt6685_clk {
 	struct mutex lock;
 };
 
-struct mt6685_clk *clk;
+static struct mt6685_clk *mt6685_aud_clk;
+
+static void mt6685_audclk_clear_global(void *data)
+{
+	if (READ_ONCE(mt6685_aud_clk) == data)
+		WRITE_ONCE(mt6685_aud_clk, NULL);
+}
+
 void mt6685_set_dcxo_mode(unsigned int mode)
 {
-	if (!clk || !clk->regmap)
+	struct mt6685_clk *priv = READ_ONCE(mt6685_aud_clk);
+
+	if (!priv || !priv->regmap)
 		return;
 
 	/* set BBCK5 mode to 0
@@ -46,22 +55,24 @@ void mt6685_set_dcxo_mode(unsigned int mode)
 	 * 10: CLK_SEL
 	 */
 
-	regmap_update_bits(clk->regmap, MT6685_DCXO_EXTBUF5_CW0,
+	regmap_update_bits(priv->regmap, MT6685_DCXO_EXTBUF5_CW0,
 			   XO_BBCK5_MODE_MSK_SFT, mode << XO_BBCK5_MODE_SFT);
 }
 EXPORT_SYMBOL(mt6685_set_dcxo_mode);
 
 void mt6685_set_dcxo(bool enable)
 {
-	if (!clk || !clk->regmap)
+	struct mt6685_clk *priv = READ_ONCE(mt6685_aud_clk);
+
+	if (!priv || !priv->regmap)
 		return;
 
 	if (enable) {
-		regmap_update_bits(clk->regmap, MT6685_DCXO_EXTBUF5_CW0,
+		regmap_update_bits(priv->regmap, MT6685_DCXO_EXTBUF5_CW0,
 				   XO_BBCK5_EN_M_MSK_SFT, 0x1 << XO_BBCK5_EN_M_SFT);
 		usleep_range(400, 420);
 	} else {
-		regmap_update_bits(clk->regmap, MT6685_DCXO_EXTBUF5_CW0,
+		regmap_update_bits(priv->regmap, MT6685_DCXO_EXTBUF5_CW0,
 				   XO_BBCK5_EN_M_MSK_SFT, 0x0 << XO_BBCK5_EN_M_SFT);
 	}
 }
@@ -69,17 +80,25 @@ EXPORT_SYMBOL(mt6685_set_dcxo);
 
 static int mt6685_audclk_probe(struct platform_device *pdev)
 {
-	clk = devm_kzalloc(&pdev->dev, sizeof(*clk), GFP_KERNEL);
-	if (!clk)
+	struct mt6685_clk *priv;
+	int ret;
+
+	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
 		return -ENOMEM;
-	clk->regmap = dev_get_regmap(pdev->dev.parent, NULL);
-	if (!clk->regmap) {
+	priv->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+	if (!priv->regmap) {
 		dev_info(&pdev->dev, "failed to get efuse regmap\n");
 		return -ENODEV;
 	}
 
-	mutex_init(&clk->lock);
-	clk->dev = &pdev->dev;
+	mutex_init(&priv->lock);
+	priv->dev = &pdev->dev;
+	ret = devm_add_action_or_reset(&pdev->dev, mt6685_audclk_clear_global, priv);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(mt6685_aud_clk, priv);
 	dev_info(&pdev->dev, "%s done\n", __func__);
 	return 0;
 }

@@ -5,6 +5,10 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
+#include <linux/cpufreq.h>
+#include <linux/pm_qos.h>
+#include <linux/seq_file.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include "powerhal_cpu_ctrl.h"
@@ -354,6 +358,153 @@ static const struct proc_ops setting_ops = {
 	.proc_write = setting_write,
 };
 
+
+#define MT6989_PERF_NR_CLUSTERS 3
+
+struct mt6989_perfserv_cluster {
+	struct freq_qos_request min_req;
+	struct freq_qos_request max_req;
+	bool qos_added;
+	unsigned int min_opp_khz;
+	int min_khz;
+	int max_khz;
+};
+
+static DEFINE_MUTEX(mt6989_perfserv_lock);
+static struct mt6989_perfserv_cluster mt6989_perfserv[MT6989_PERF_NR_CLUSTERS] = {
+	{ .min_khz = -1, .max_khz = -1 },
+	{ .min_khz = -1, .max_khz = -1 },
+	{ .min_khz = -1, .max_khz = -1 },
+};
+
+static int mt6989_perfserv_ensure_qos(unsigned int cluster)
+{
+	static const unsigned int cluster_cpu[MT6989_PERF_NR_CLUSTERS] = { 0, 4, 7 };
+	struct mt6989_perfserv_cluster *c = &mt6989_perfserv[cluster];
+	struct cpufreq_policy *policy;
+	int ret;
+
+	if (c->qos_added)
+		return 0;
+
+	policy = cpufreq_cpu_get(cluster_cpu[cluster]);
+	if (!policy)
+		return -ENODEV;
+
+	ret = freq_qos_add_request(&policy->constraints, &c->min_req,
+				   FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
+	if (ret < 0) {
+		cpufreq_cpu_put(policy);
+		return ret;
+	}
+	ret = freq_qos_add_request(&policy->constraints, &c->max_req,
+				   FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
+	if (ret < 0) {
+		freq_qos_remove_request(&c->min_req);
+		cpufreq_cpu_put(policy);
+		return ret;
+	}
+	c->min_opp_khz = policy->cpuinfo.min_freq;
+	cpufreq_cpu_put(policy);
+	c->qos_added = true;
+	return 0;
+}
+
+static int mt6989_perfserv_freq_show(struct seq_file *m, void *unused)
+{
+	unsigned int i;
+
+	mutex_lock(&mt6989_perfserv_lock);
+	for (i = 0; i < MT6989_PERF_NR_CLUSTERS; i++)
+		seq_printf(m, "%d %d ", mt6989_perfserv[i].min_khz,
+			   mt6989_perfserv[i].max_khz);
+	seq_puts(m, "\n");
+	mutex_unlock(&mt6989_perfserv_lock);
+	return 0;
+}
+
+static int mt6989_perfserv_freq_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mt6989_perfserv_freq_show, NULL);
+}
+
+static ssize_t mt6989_perfserv_freq_write(struct file *file,
+					  const char __user *ubuf,
+					  size_t cnt, loff_t *ppos)
+{
+	char *kbuf;
+	int vals[MT6989_PERF_NR_CLUSTERS * 2];
+	char *p, *tok;
+	int n = 0, ret = 0, is_boosting = 0;
+	unsigned int i;
+
+	if (!cnt)
+		return -EINVAL;
+	kbuf = memdup_user_nul(ubuf, min_t(size_t, cnt, PAGE_SIZE - 1));
+	if (IS_ERR(kbuf))
+		return PTR_ERR(kbuf);
+
+	p = strim(kbuf);
+	while ((tok = strsep(&p, " \t")) != NULL) {
+		if (!*tok)
+			continue;
+		if (n >= (int)ARRAY_SIZE(vals) || kstrtoint(tok, 10, &vals[n])) {
+			kfree(kbuf);
+			return -EINVAL;
+		}
+		n++;
+	}
+	kfree(kbuf);
+	if (n != (int)ARRAY_SIZE(vals))
+		return -EINVAL;
+
+	mutex_lock(&mt6989_perfserv_lock);
+	for (i = 0; i < MT6989_PERF_NR_CLUSTERS; i++) {
+		int min_f = vals[i * 2];
+		int max_f = vals[i * 2 + 1];
+		s32 qos_min = (min_f <= 0) ? FREQ_QOS_MIN_DEFAULT_VALUE : min_f;
+		s32 qos_max = (max_f <= 0) ? FREQ_QOS_MAX_DEFAULT_VALUE : max_f;
+		int err;
+
+		err = mt6989_perfserv_ensure_qos(i);
+		if (err < 0) {
+			ret = err;
+			continue;
+		}
+		err = freq_qos_update_request(&mt6989_perfserv[i].max_req, qos_max);
+		if (err < 0) {
+			ret = err;
+			continue;
+		}
+		err = freq_qos_update_request(&mt6989_perfserv[i].min_req, qos_min);
+		if (err < 0) {
+			ret = err;
+			continue;
+		}
+		mt6989_perfserv[i].min_khz = min_f;
+		mt6989_perfserv[i].max_khz = max_f;
+		if (min_f > (int)mt6989_perfserv[i].min_opp_khz)
+			is_boosting = 1;
+	}
+	mutex_unlock(&mt6989_perfserv_lock);
+
+	if (ret < 0)
+		return ret;
+
+	if (READ_ONCE(sf_hint_low_power_enabled))
+		notify_fpsgo_is_boost(is_boosting);
+
+	return cnt;
+}
+
+static const struct proc_ops mt6989_perfserv_freq_fops = {
+	.proc_open	= mt6989_perfserv_freq_open,
+	.proc_read	= seq_read,
+	.proc_write	= mt6989_perfserv_freq_write,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
 static int __init powerhal_cpu_ctrl_init(void)
 {
 	struct proc_dir_entry *dir = proc_mkdir("powerhal_cpu_ctrl", NULL);
@@ -362,7 +513,8 @@ static int __init powerhal_cpu_ctrl_init(void)
 		return -ENOMEM;
 	if (!proc_create_data("sf_hint_low_power_enabled", 0644, dir, &setting_ops,
 			      &sf_hint_low_power_enabled) ||
-	    !proc_create_data("adpf_enable", 0644, dir, &setting_ops, &adpf_enable)) {
+	    !proc_create_data("adpf_enable", 0644, dir, &setting_ops, &adpf_enable) ||
+	    !proc_create("perfserv_freq", 0664, dir, &mt6989_perfserv_freq_fops)) {
 		proc_remove(dir);
 		return -ENOMEM;
 	}

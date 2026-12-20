@@ -484,7 +484,7 @@ struct dpmaif_ctrl {
 	struct task_struct         *bat_alloc_thread;
 	wait_queue_head_t           skb_alloc_wq;
 	struct task_struct         *skb_alloc_thread;
-	unsigned int                skb_start_alloc;
+	atomic_t                    skb_start_alloc;
 	atomic_t                    bat_need_alloc;
 	atomic_t                    bat_paused_alloc;
 	int                         bat_alloc_running;

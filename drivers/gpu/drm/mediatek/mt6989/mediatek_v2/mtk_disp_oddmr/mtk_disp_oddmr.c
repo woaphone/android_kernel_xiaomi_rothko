@@ -1,3 +1,5 @@
+#include <linux/overflow.h>
+#include <linux/sizes.h>
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2022 MediaTek Inc.
@@ -5033,245 +5035,214 @@ static void mtk_oddmr_dbi_dbv_table_cfg(struct mtk_ddp_comp *comp,
 
 
 
+static void mtk_oddmr_free_dmr_cfg_bufs(struct mtk_drm_dmr_cfg_info *cfg)
+{
+	vfree(cfg->static_cfg.reg_value);
+	vfree(cfg->static_cfg.reg_offset);
+	vfree(cfg->static_cfg.reg_mask);
+	vfree(cfg->fps_dbv_node.DBV_node);
+	vfree(cfg->fps_dbv_node.FPS_node);
+	vfree(cfg->fps_dbv_change_cfg.reg_offset);
+	vfree(cfg->fps_dbv_change_cfg.reg_mask);
+	vfree(cfg->fps_dbv_change_cfg.reg_DC_value);
+	vfree(cfg->fps_dbv_change_cfg.reg_value);
+	vfree(cfg->table_index.DBV_table_idx);
+	vfree(cfg->table_index.FPS_table_idx);
+	vfree(cfg->table_content.table_single_DC);
+	vfree(cfg->table_content.table_single);
+}
+
 static int mtk_oddmr_get_dmr_cfg_data(struct mtk_drm_dmr_cfg_info *cfg_info)
 {
 	void *data[20] = {0};
 	int index = 0;
-	int size;
+	size_t size = 0, tmp = 0, table_bytes = 0;
 	int i;
-	int static_log=10;
-	int change_log=10;
 	int table_log = 10;
 	struct mtk_drm_dmr_cfg_info *dmr_cfg_data = &g_oddmr_priv->dmr_cfg_info;
+	struct mtk_drm_dmr_cfg_info tmp_cfg;
 
 	ODDMRAPI_LOG("+\n");
-	memcpy(dmr_cfg_data, cfg_info, sizeof(struct mtk_drm_dmr_cfg_info));
+	if (!cfg_info)
+		return -EINVAL;
 
-	ODDMRLOW_LOG("basic_info.panel_id_len %d\n", dmr_cfg_data->basic_info.panel_id_len);
-	ODDMRLOW_LOG("basic_info.panel_width %d\n", dmr_cfg_data->basic_info.panel_width);
-	ODDMRLOW_LOG("basic_info.panel_height %d\n", dmr_cfg_data->basic_info.panel_height);
-	ODDMRLOW_LOG("basic_info.catch_bit %d\n", dmr_cfg_data->basic_info.catch_bit);
-	ODDMRLOW_LOG("basic_info.blank_bit %d\n", dmr_cfg_data->basic_info.blank_bit);
-	ODDMRLOW_LOG("basic_info.zero_bit %d\n", dmr_cfg_data->basic_info.zero_bit);
-	ODDMRLOW_LOG("basic_info.h_num %d\n", dmr_cfg_data->basic_info.h_num);
-	ODDMRLOW_LOG("basic_info.v_num %d\n", dmr_cfg_data->basic_info.v_num);
+	memcpy(&tmp_cfg, cfg_info, sizeof(tmp_cfg));
+	/* Clear all pointer fields so user pointers never leak into global state */
+	tmp_cfg.static_cfg.reg_offset = NULL;
+	tmp_cfg.static_cfg.reg_mask = NULL;
+	tmp_cfg.static_cfg.reg_value = NULL;
+	tmp_cfg.fps_dbv_node.DBV_node = NULL;
+	tmp_cfg.fps_dbv_node.FPS_node = NULL;
+	tmp_cfg.fps_dbv_node.remap_reduce_offset_node = NULL;
+	tmp_cfg.fps_dbv_node.remap_reduce_offset_value = NULL;
+	tmp_cfg.fps_dbv_node.remap_dbv_gain_node = NULL;
+	tmp_cfg.fps_dbv_node.remap_dbv_gain_value = NULL;
+	tmp_cfg.fps_dbv_change_cfg.reg_offset = NULL;
+	tmp_cfg.fps_dbv_change_cfg.reg_mask = NULL;
+	tmp_cfg.fps_dbv_change_cfg.reg_value = NULL;
+	tmp_cfg.fps_dbv_change_cfg.reg_DC_value = NULL;
+	tmp_cfg.table_index.DBV_table_idx = NULL;
+	tmp_cfg.table_index.FPS_table_idx = NULL;
+	tmp_cfg.table_content.table_single = NULL;
+	tmp_cfg.table_content.table_single_DC = NULL;
+	tmp_cfg.table_content.table_L_single = NULL;
+	tmp_cfg.table_content.table_L_single_DC = NULL;
+	tmp_cfg.table_content.table_R_single = NULL;
+	tmp_cfg.table_content.table_R_single_DC = NULL;
 
-	if(dmr_cfg_data->static_cfg.reg_num) {
-		size = sizeof(uint32_t) * dmr_cfg_data->static_cfg.reg_num;
+	if (tmp_cfg.basic_info.panel_id_len > sizeof(tmp_cfg.basic_info.panel_id))
+		return -EINVAL;
+
+	if (tmp_cfg.static_cfg.reg_num) {
+		if (check_mul_overflow(sizeof(uint32_t), (size_t)tmp_cfg.static_cfg.reg_num, &size) ||
+		    size == 0 || size > SZ_64M)
+			goto fail;
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-				__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->static_cfg.reg_value, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->static_cfg.reg_value, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->static_cfg.reg_value = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.static_cfg.reg_value = (uint32_t *)data[index++];
 
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->static_cfg.reg_offset, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->static_cfg.reg_offset, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->static_cfg.reg_offset = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.static_cfg.reg_offset = (uint32_t *)data[index++];
 
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->static_cfg.reg_mask, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->static_cfg.reg_mask, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->static_cfg.reg_mask = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.static_cfg.reg_mask = (uint32_t *)data[index++];
 	}
 
-	if(static_log > dmr_cfg_data->static_cfg.reg_num)
-		static_log = dmr_cfg_data->static_cfg.reg_num;
-
-	if(dmr_cfg_data->fps_dbv_node.DBV_num){
-		ODDMRLOW_LOG("dmr copy dbv node: %d", dmr_cfg_data->fps_dbv_node.DBV_num);
-		size = sizeof(uint32_t) * dmr_cfg_data->fps_dbv_node.DBV_num;
+	if (tmp_cfg.fps_dbv_node.DBV_num) {
+		if (check_mul_overflow(sizeof(uint32_t), (size_t)tmp_cfg.fps_dbv_node.DBV_num, &size) ||
+		    size == 0 || size > SZ_64M)
+			goto fail;
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->fps_dbv_node.DBV_node, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->fps_dbv_node.DBV_node, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->fps_dbv_node.DBV_node = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.fps_dbv_node.DBV_node = (uint32_t *)data[index++];
 	}
 
-	if(dmr_cfg_data->fps_dbv_node.FPS_num) {
-		ODDMRLOW_LOG("dmr copy fps node: %d", dmr_cfg_data->fps_dbv_node.FPS_num);
-		size = sizeof(uint32_t) * dmr_cfg_data->fps_dbv_node.FPS_num;
+	if (tmp_cfg.fps_dbv_node.FPS_num) {
+		if (check_mul_overflow(sizeof(uint32_t), (size_t)tmp_cfg.fps_dbv_node.FPS_num, &size) ||
+		    size == 0 || size > SZ_64M)
+			goto fail;
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->fps_dbv_node.FPS_node, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->fps_dbv_node.FPS_node, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->fps_dbv_node.FPS_node = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.fps_dbv_node.FPS_node = (uint32_t *)data[index++];
 	}
 
-	if(dmr_cfg_data->fps_dbv_change_cfg.reg_num){
-		size = sizeof(uint32_t) * dmr_cfg_data->fps_dbv_change_cfg.reg_num;
+	if (tmp_cfg.fps_dbv_change_cfg.reg_num) {
+		if (!tmp_cfg.fps_dbv_node.FPS_num || !tmp_cfg.fps_dbv_node.DBV_num)
+			goto fail;
+		if (check_mul_overflow(sizeof(uint32_t),
+		    (size_t)tmp_cfg.fps_dbv_change_cfg.reg_num, &size) ||
+		    size == 0 || size > SZ_64M)
+			goto fail;
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->fps_dbv_change_cfg.reg_offset, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->fps_dbv_change_cfg.reg_offset, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->fps_dbv_change_cfg.reg_offset = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.fps_dbv_change_cfg.reg_offset = (uint32_t *)data[index++];
 
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->fps_dbv_change_cfg.reg_mask, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->fps_dbv_change_cfg.reg_mask, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->fps_dbv_change_cfg.reg_mask = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.fps_dbv_change_cfg.reg_mask = (uint32_t *)data[index++];
 
-		size = sizeof(uint32_t) * dmr_cfg_data->fps_dbv_node.FPS_num
-			* dmr_cfg_data->fps_dbv_node.DBV_num * dmr_cfg_data->fps_dbv_change_cfg.reg_num;
+		if (check_mul_overflow(size, (size_t)tmp_cfg.fps_dbv_node.FPS_num, &tmp) ||
+		    check_mul_overflow(tmp, (size_t)tmp_cfg.fps_dbv_node.DBV_num, &size) ||
+		    size == 0 || size > SZ_64M)
+			goto fail;
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index])
 			goto fail;
-		}
-
-		if (dmr_cfg_data->fps_dbv_node.DC_flag) {
-			if (copy_from_user(data[index], dmr_cfg_data->fps_dbv_change_cfg.reg_DC_value, size)) {
-				DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
+		if (tmp_cfg.fps_dbv_node.DC_flag) {
+			if (copy_from_user(data[index],
+			    (const void __user *)cfg_info->fps_dbv_change_cfg.reg_DC_value, size))
 				goto fail;
-			}
-			dmr_cfg_data->fps_dbv_change_cfg.reg_DC_value= (uint32_t *)data[index];
-		}else{
-			if (copy_from_user(data[index], dmr_cfg_data->fps_dbv_change_cfg.reg_value, size)) {
-				DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
+			tmp_cfg.fps_dbv_change_cfg.reg_DC_value = (uint32_t *)data[index++];
+		} else {
+			if (copy_from_user(data[index],
+			    (const void __user *)cfg_info->fps_dbv_change_cfg.reg_value, size))
 				goto fail;
-			}
-			dmr_cfg_data->fps_dbv_change_cfg.reg_value= (uint32_t *)data[index];
+			tmp_cfg.fps_dbv_change_cfg.reg_value = (uint32_t *)data[index++];
 		}
-		index++;
 	}
 
-	if(change_log > dmr_cfg_data->fps_dbv_change_cfg.reg_num)
-		change_log = dmr_cfg_data->fps_dbv_change_cfg.reg_num;
-
-	if(dmr_cfg_data->table_index.DBV_table_num){
-		ODDMRLOW_LOG("dmr copy DBV table index: %d", dmr_cfg_data->table_index.DBV_table_num);
-		size = sizeof(uint32_t) * dmr_cfg_data->table_index.DBV_table_num;
+	if (tmp_cfg.table_index.DBV_table_num) {
+		if (check_mul_overflow(sizeof(uint32_t),
+		    (size_t)tmp_cfg.table_index.DBV_table_num, &size) ||
+		    size == 0 || size > SZ_64M)
+			goto fail;
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->table_index.DBV_table_idx, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->table_index.DBV_table_idx, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->table_index.DBV_table_idx = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.table_index.DBV_table_idx = (uint32_t *)data[index++];
 	}
 
-	if (dmr_cfg_data->table_index.FPS_table_num) {
-		ODDMRLOW_LOG("dmr copy FPS table index: %d", dmr_cfg_data->table_index.FPS_table_num);
-		size = sizeof(uint32_t) * dmr_cfg_data->table_index.FPS_table_num;
+	if (tmp_cfg.table_index.FPS_table_num) {
+		if (check_mul_overflow(sizeof(uint32_t),
+		    (size_t)tmp_cfg.table_index.FPS_table_num, &size) ||
+		    size == 0 || size > SZ_64M)
+			goto fail;
 		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+		if (!data[index] || copy_from_user(data[index],
+		    (const void __user *)cfg_info->table_index.FPS_table_idx, size))
 			goto fail;
-		}
-		if (copy_from_user(data[index],
-			dmr_cfg_data->table_index.FPS_table_idx, size)) {
-			DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
-			goto fail;
-		}
-		dmr_cfg_data->table_index.FPS_table_idx = (uint32_t *)data[index];
-		index++;
+		tmp_cfg.table_index.FPS_table_idx = (uint32_t *)data[index++];
 	}
-	if (dmr_cfg_data->table_index.table_byte_num) {
-		size = dmr_cfg_data->table_index.table_byte_num
-			* dmr_cfg_data->table_index.DBV_table_num * dmr_cfg_data->table_index.FPS_table_num;
-		data[index] = vmalloc(size);
-		if (!data[index]) {
-			DDPINFO("%s:%d, param buffer alloc fail\n",
-			__func__, __LINE__);
+
+	if (tmp_cfg.table_index.table_byte_num) {
+		if (!tmp_cfg.table_index.DBV_table_num || !tmp_cfg.table_index.FPS_table_num)
 			goto fail;
-		}
-		if (dmr_cfg_data->table_index.DC_table_flag) {
-			if (copy_from_user(data[index], dmr_cfg_data->table_content.table_single_DC, size)) {
-				DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
+		if (check_mul_overflow((size_t)tmp_cfg.table_index.table_byte_num,
+		    (size_t)tmp_cfg.table_index.DBV_table_num, &tmp) ||
+		    check_mul_overflow(tmp, (size_t)tmp_cfg.table_index.FPS_table_num, &table_bytes) ||
+		    table_bytes == 0 || table_bytes > SZ_64M)
+			goto fail;
+		data[index] = vmalloc(table_bytes);
+		if (!data[index])
+			goto fail;
+		if (tmp_cfg.table_index.DC_table_flag) {
+			if (copy_from_user(data[index],
+			    (const void __user *)cfg_info->table_content.table_single_DC, table_bytes))
 				goto fail;
-			}
-			dmr_cfg_data->table_content.table_single_DC = (unsigned char *)data[index];
-		}else{
-			if (copy_from_user(data[index], dmr_cfg_data->table_content.table_single, size)) {
-				DDPINFO("%s:%d, copy_from_user fail\n", __func__, __LINE__);
+			tmp_cfg.table_content.table_single_DC = (unsigned char *)data[index++];
+		} else {
+			if (copy_from_user(data[index],
+			    (const void __user *)cfg_info->table_content.table_single, table_bytes))
 				goto fail;
-			}
-			dmr_cfg_data->table_content.table_single= (unsigned char *)data[index];
+			tmp_cfg.table_content.table_single = (unsigned char *)data[index++];
 		}
 	}
 
-	if(table_log > dmr_cfg_data->table_index.table_byte_num)
-		table_log = dmr_cfg_data->table_index.table_byte_num;
-	for(i = 0; i < table_log; i++)
-		ODDMRLOW_LOG("table_content %d\n", dmr_cfg_data->table_content.table_single[i]);
+	if (table_log > tmp_cfg.table_index.table_byte_num)
+		table_log = tmp_cfg.table_index.table_byte_num;
+	if (tmp_cfg.table_content.table_single && table_bytes >= (size_t)table_log) {
+		for (i = 0; i < table_log; i++)
+			ODDMRLOW_LOG("table_content %d\n", tmp_cfg.table_content.table_single[i]);
+	}
+
+	mtk_oddmr_free_dmr_cfg_bufs(dmr_cfg_data);
+	*dmr_cfg_data = tmp_cfg;
 	g_oddmr_priv->dmr_state = ODDMR_LOAD_DONE;
 	return 0;
 
 fail:
-	for (i = 0; i<ARRAY_SIZE(data); i++) {
+	for (i = 0; i < ARRAY_SIZE(data); i++) {
 		if (data[i])
 			vfree(data[i]);
-
 	}
 	return -EFAULT;
-
 }
 
 static void *oddmr_realloc_buffer(void *a, int old_size, int new_size)
@@ -5436,8 +5407,20 @@ static int mtk_oddmr_dbi_copy_chg_cfg(struct bitstream_buffer *ret_drm_data,
 		return -1;
 	}
 
-	size = sizeof(uint32_t) * dbi_bin_struct->fps_dbv_node.FPS_num
-		* dbi_bin_struct->fps_dbv_node.DBV_num * dbi_bin_struct->fps_dbv_change_cfg.reg_num;
+	{
+		size_t tmp_sz;
+
+		if (check_mul_overflow((size_t)dbi_bin_struct->fps_dbv_node.FPS_num,
+				       (size_t)dbi_bin_struct->fps_dbv_node.DBV_num, &tmp_sz) ||
+		    check_mul_overflow(tmp_sz, (size_t)dbi_bin_struct->fps_dbv_change_cfg.reg_num,
+				       &tmp_sz) ||
+		    check_mul_overflow(tmp_sz, sizeof(uint32_t), &tmp_sz) ||
+		    !tmp_sz || tmp_sz > SZ_16M) {
+			DDPINFO("%s:%d, invalid dbi chg cfg size\n", __func__, __LINE__);
+			return -EINVAL;
+		}
+		size = (int)tmp_sz;
+	}
 
 	if (dbi_bin_struct->fps_dbv_node.DC_flag) {
 		if (copy_from_user(dbi_bin_struct->fps_dbv_change_cfg.reg_DC_value,
@@ -5595,10 +5578,16 @@ static int mtk_oddmr_dbi_init(struct mtk_drm_dbi_cfg_info *cfg_info)
 
 	/*match panel id */
 	expect_panel_id.len = dbi_cfg_data->basic_info.panel_id_len;
-	if(expect_panel_id.len)
+	if (expect_panel_id.len > sizeof(expect_panel_id.data)) {
+		ODDMRFLOW_LOG("invalid panel_id_len %u\n", expect_panel_id.len);
+		memset(dbi_cfg_data, 0, sizeof(*dbi_cfg_data));
+		return -EINVAL;
+	}
+	if (expect_panel_id.len)
 		memcpy(expect_panel_id.data, dbi_cfg_data->basic_info.panel_id, expect_panel_id.len);
 	if (!mtk_oddmr_match_panelid(&g_panelid, &expect_panel_id)) {
 		ODDMRFLOW_LOG("panelid does not match\n");
+		memset(dbi_cfg_data, 0, sizeof(*dbi_cfg_data));
 		return -1;
 	}
 
@@ -5849,8 +5838,20 @@ static int mtk_oddmr_dbi_init(struct mtk_drm_dbi_cfg_info *cfg_info)
 		dbi_cfg_data->fps_dbv_change_cfg.reg_mask = (uint32_t *)data[index];
 		index++;
 
-		size = sizeof(uint32_t) * dbi_cfg_data->fps_dbv_node.FPS_num
-			* dbi_cfg_data->fps_dbv_node.DBV_num * dbi_cfg_data->fps_dbv_change_cfg.reg_num;
+		{
+			size_t tmp_sz;
+
+			if (check_mul_overflow((size_t)dbi_cfg_data->fps_dbv_node.FPS_num,
+					       (size_t)dbi_cfg_data->fps_dbv_node.DBV_num, &tmp_sz) ||
+			    check_mul_overflow(tmp_sz, (size_t)dbi_cfg_data->fps_dbv_change_cfg.reg_num,
+					       &tmp_sz) ||
+			    check_mul_overflow(tmp_sz, sizeof(uint32_t), &tmp_sz) ||
+			    !tmp_sz || tmp_sz > SZ_16M) {
+				DDPINFO("%s:%d, invalid dbi cfg size\n", __func__, __LINE__);
+				goto fail;
+			}
+			size = (int)tmp_sz;
+		}
 		data[index] = vmalloc(size);
 		if (!data[index]) {
 			DDPINFO("%s:%d, param buffer alloc fail\n",
@@ -5893,8 +5894,20 @@ static int mtk_oddmr_dbi_init(struct mtk_drm_dbi_cfg_info *cfg_info)
 		dbi_cfg_data_tb1->fps_dbv_change_cfg.reg_mask= (uint32_t *)data[index];
 		index++;
 
-		size = sizeof(uint32_t) * dbi_cfg_data->fps_dbv_node.FPS_num
-			* dbi_cfg_data->fps_dbv_node.DBV_num * dbi_cfg_data->fps_dbv_change_cfg.reg_num;
+		{
+			size_t tmp_sz;
+
+			if (check_mul_overflow((size_t)dbi_cfg_data->fps_dbv_node.FPS_num,
+					       (size_t)dbi_cfg_data->fps_dbv_node.DBV_num, &tmp_sz) ||
+			    check_mul_overflow(tmp_sz, (size_t)dbi_cfg_data->fps_dbv_change_cfg.reg_num,
+					       &tmp_sz) ||
+			    check_mul_overflow(tmp_sz, sizeof(uint32_t), &tmp_sz) ||
+			    !tmp_sz || tmp_sz > SZ_16M) {
+				DDPINFO("%s:%d, invalid dbi tb1 cfg size\n", __func__, __LINE__);
+				goto fail;
+			}
+			size = (int)tmp_sz;
+		}
 		data[index] = vmalloc(size);
 		if (!data[index]) {
 			DDPINFO("%s:%d, param buffer alloc fail\n",
@@ -5985,6 +5998,8 @@ fail:
 			vfree(data[i]);
 
 	}
+	memset(dbi_cfg_data, 0, sizeof(*dbi_cfg_data));
+	memset(dbi_cfg_data_tb1, 0, sizeof(*dbi_cfg_data_tb1));
 	return -EFAULT;
 
 
@@ -6034,7 +6049,10 @@ static int mtk_oddmr_dmr_init(struct mtk_drm_dmr_cfg_info *cfg_info)
 	dmr_cfg_data =	&g_oddmr_priv->dmr_cfg_info;
 
 	expect_panel_id.len = dmr_cfg_data->basic_info.panel_id_len;
-	if(expect_panel_id.len)
+	if (expect_panel_id.len > sizeof(expect_panel_id.data) ||
+	    expect_panel_id.len > sizeof(dmr_cfg_data->basic_info.panel_id))
+		return -1;
+	if (expect_panel_id.len)
 		memcpy(expect_panel_id.data, dmr_cfg_data->basic_info.panel_id, expect_panel_id.len);
 
 	if (!mtk_oddmr_match_panelid(&g_panelid, &expect_panel_id)) {

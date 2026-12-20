@@ -33,6 +33,8 @@ struct aol_buf *aol_buffer_alloc(struct aol_buf_pool *pool);
 void aol_buffer_free(struct aol_buf_pool *pool, struct aol_buf *buf);
 void aol_buffer_active_push(struct aol_buf_pool *pool, struct aol_buf *buf);
 struct aol_buf *aol_buffer_active_pop(struct aol_buf_pool *pool);
+struct aol_buf *aol_buffer_active_pop_checked(struct aol_buf_pool *pool,
+					      size_t max_len, int *err);
 bool aol_buffer_active_is_empty(struct aol_buf_pool *pool);
 
 

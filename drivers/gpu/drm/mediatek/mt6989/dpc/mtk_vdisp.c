@@ -11,6 +11,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/suspend.h>
 
 #include "mtk_disp_vidle.h"
 #include "mtk-smi-dbg.h"
@@ -64,7 +65,9 @@ struct mtk_vdisp {
 	struct notifier_block rgu_nb;
 	struct notifier_block pd_nb;
 	enum disp_pd_id pd_id;
+	bool mminfra_voted;
 };
+static bool vdisp_vcp_resume_timeout;
 static struct device *g_dev[DISP_PD_NUM];
 static void __iomem *g_vlp_base;
 
@@ -174,25 +177,44 @@ static void mminfra_hwv_pwr_ctrl(struct mtk_vdisp *priv, bool on)
 	 *   start unvote (keep write til vote rg == unvoting value)
 	 */
 
+	if (!on && !priv->mminfra_voted)
+		return;
+
 	if (vcp_warmboot_support)
 		mask = 0xB;
 	else
 		mask = 0x3;
 
+#ifdef CONFIG_SUSPEND
+	if (pm_suspend_target_state == PM_SUSPEND_ON) {
+		WRITE_ONCE(vdisp_vcp_resume_timeout, false);
+	} else if (READ_ONCE(vdisp_vcp_resume_timeout)) {
+		value = readl(priv->vlp_base + VLP_MMINFRA_DONE_OFS);
+		if ((value & 0x2) != 0x2)
+			return;
+		WRITE_ONCE(vdisp_vcp_resume_timeout, false);
+	}
+#endif
+
 	ret = readl_poll_timeout_atomic(priv->vlp_base + VLP_MMINFRA_DONE_OFS, value,
 					(value & 0x2) == 0x2, POLL_DELAY_US, TIMEOUT_300MS);
 	if (ret < 0) {
-		VDISPERR("failed to wait voter free");
+#ifdef CONFIG_SUSPEND
+		if (pm_suspend_target_state != PM_SUSPEND_ON)
+			WRITE_ONCE(vdisp_vcp_resume_timeout, true);
+#endif
+		VDISPERR("failed to wait voter free (0x%x)", value);
 		return;
 	}
 
 	mtk_vdisp_vlp_disp_vote(priv->pd_id, on);
+	priv->mminfra_voted = on;
 
 	if (on) {
 		ret = readl_poll_timeout_atomic(priv->vlp_base + VLP_MMINFRA_DONE_OFS, value,
 						value == mask, POLL_DELAY_US, TIMEOUT_300MS);
 		if (ret < 0)
-			VDISPERR("failed to power on mminfra");
+			VDISPERR("failed to power on mminfra (0x%x)", value);
 	}
 }
 

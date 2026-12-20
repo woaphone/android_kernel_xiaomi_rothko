@@ -53,10 +53,6 @@ static DEFINE_PER_CPU(unsigned long, psci_idle_suspend_reported);
 static bool psci_cpuidle_use_syscore;
 static bool mt6989_idle_wfi_on_reject __ro_after_init;
 
-/* Firmware can start accepting these requests after platform initialization. */
-static DEFINE_PER_CPU(ktime_t[CPUIDLE_STATE_MAX], mt6989_retry_after);
-#define MT6989_INVALID_STATE_RETRY_MS	32
-
 static __cpuidle int psci_idle_fallback_wfi(void)
 {
 	ct_cpuidle_enter();
@@ -69,7 +65,11 @@ static __cpuidle int psci_idle_fallback_wfi(void)
 static __cpuidle int psci_idle_rejected(struct cpuidle_device *dev, int idx,
 					int err)
 {
-	if (!mt6989_idle_wfi_on_reject || err != -EINVAL ||
+	bool rejected = (err == -EINVAL) ||
+			(err == -EOPNOTSUPP &&
+			 psci_cpu_suspend_last_raw_error() == 0);
+
+	if (!mt6989_idle_wfi_on_reject || !rejected ||
 	    pm_suspend_in_progress() || need_resched() ||
 	    dev->states_usage[0].disable)
 		return -1;
@@ -84,14 +84,19 @@ static void psci_idle_report_suspend_failure(struct cpuidle_device *dev,
 					    bool s2idle)
 {
 	unsigned long bit = BIT(idx + (s2idle ? CPUIDLE_STATE_MAX : 0));
+	int raw = psci_cpu_suspend_last_raw_error();
 
 	if (this_cpu_read(psci_idle_suspend_reported) & bit)
 		return;
 
 	this_cpu_or(psci_idle_suspend_reported, bit);
-	pr_warn("CPU%u idle state %d (%#x), s2idle=%d: PSCI suspend failed: %d (firmware status %d)\n",
-		dev->cpu, idx, state, s2idle, ret,
-		psci_cpu_suspend_last_raw_error());
+	if (mt6989_idle_wfi_on_reject && !s2idle &&
+	    ret == -EINVAL && raw == PSCI_RET_INVALID_PARAMS)
+		pr_debug("CPU%u idle state %d (%#x), s2idle=%d: PSCI suspend failed: %d (firmware status %d)\n",
+			 dev->cpu, idx, state, s2idle, ret, raw);
+	else
+		pr_warn("CPU%u idle state %d (%#x), s2idle=%d: PSCI suspend failed: %d (firmware status %d)\n",
+			dev->cpu, idx, state, s2idle, ret, raw);
 }
 
 void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
@@ -178,18 +183,20 @@ static int psci_enter_s2idle_domain_idle_state(struct cpuidle_device *dev,
 					       struct cpuidle_driver *drv,
 					       int idx)
 {
+	unsigned int mode = mt6989_lpm_s2idle_psci_mode();
 	int ret;
 
-	if (!mt6989_lpm_spm_suspend_ready()) {
-		cpu_do_idle();
-		return 0;
-	}
+	if (mt6989_idle_wfi_on_reject &&
+	    (!mt6989_lpm_spm_suspend_ready() || mode == 0))
+		return psci_idle_fallback_wfi();
 
 	/* Keep the MT6989 suspend source set only around this CPU's s2idle entry. */
-	mt6989_lpm_suspend_source(dev->cpu, true);
+	mt6989_lpm_s2idle_enter(dev->cpu);
 	ret = __psci_enter_domain_idle_state(dev, drv, idx, true);
-	mt6989_lpm_suspend_source(dev->cpu, false);
+	mt6989_lpm_s2idle_exit(dev->cpu, ret);
 
+	if (mt6989_idle_wfi_on_reject && ret < 0)
+		return psci_idle_fallback_wfi();
 	return ret;
 }
 
@@ -289,23 +296,11 @@ static __always_inline int __psci_enter_idle_state(struct cpuidle_device *dev,
 						   int idx, bool s2idle)
 {
 	u32 *states = __this_cpu_read(psci_cpuidle_data.psci_states);
-	ktime_t *retry_after = NULL;
 	int ret;
 
 	if (!idx) {
 		cpu_do_idle();
 		return idx;
-	}
-
-	/* Only cache CPU-local requests with a fixed PSCI state argument. */
-	if (!s2idle && mt6989_idle_wfi_on_reject && !pm_suspend_in_progress() &&
-	    !dev->states_usage[0].disable) {
-		retry_after = &(*this_cpu_ptr(&mt6989_retry_after))[idx];
-		if (*retry_after) {
-			if (ktime_before(ktime_get(), *retry_after) && !need_resched())
-				return psci_idle_fallback_wfi();
-			*retry_after = 0;
-		}
 	}
 
 	ret = cpu_pm_enter();
@@ -319,12 +314,8 @@ static __always_inline int __psci_enter_idle_state(struct cpuidle_device *dev,
 	this_cpu_write(psci_idle_pm_enter_failed, false);
 
 	ret = psci_cpu_suspend_enter(states[idx]);
-	if (ret) {
-		if (retry_after && ret == -EINVAL &&
-		    psci_cpu_suspend_last_raw_error() == PSCI_RET_INVALID_PARAMS)
-			*retry_after = ktime_add_ms(ktime_get(), MT6989_INVALID_STATE_RETRY_MS);
+	if (ret)
 		psci_idle_report_suspend_failure(dev, idx, states[idx], ret, s2idle);
-	}
 
 	cpu_pm_exit();
 	if (ret)
@@ -341,17 +332,26 @@ static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
 static __cpuidle int mt6989_enter_s2idle_state(struct cpuidle_device *dev,
 					      struct cpuidle_driver *drv, int idx)
 {
+	unsigned int mode = mt6989_lpm_s2idle_psci_mode();
 	int ret;
 
-	if (!mt6989_lpm_spm_suspend_ready()) {
-		cpu_do_idle();
-		return 0;
+	/* DT idle states have CPUIDLE_FLAG_RCU_IDLE, so RCU is watching on entry. */
+	if (!mt6989_lpm_spm_suspend_ready() || mode == 0)
+		return psci_idle_fallback_wfi();
+
+	if (mode == 1 && idx > 1) {
+		ret = __psci_enter_idle_state(dev, idx - 1, true);
+		if (ret < 0)
+			return psci_idle_fallback_wfi();
+		return ret;
 	}
 
-	mt6989_lpm_suspend_source(dev->cpu, true);
+	mt6989_lpm_s2idle_enter(dev->cpu);
 	ret = __psci_enter_idle_state(dev, idx, true);
-	mt6989_lpm_suspend_source(dev->cpu, false);
+	mt6989_lpm_s2idle_exit(dev->cpu, ret);
 
+	if (ret < 0)
+		return psci_idle_fallback_wfi();
 	return ret;
 }
 

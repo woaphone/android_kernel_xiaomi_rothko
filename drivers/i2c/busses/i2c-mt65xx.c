@@ -1437,16 +1437,20 @@ static int mt6989_i2c_set_speed(struct mtk_i2c *i2c, unsigned int parent_clk)
 			i2c->ac_timing.ext = (h_ext_time << 1) | (l_ext_time << 8) | (1 << 0);
 			i2c->ac_timing.sda_timing = 0;
 		} else {
+			unsigned int adj_speed;
+
 			l_cal_para.exp_duty = I2C_LS_DUTY;
 			l_ext_time = (parent_clk / clk_div) * 5 /
 				(target_speed / I2C_MAX_STANDARD_MODE_FREQ * 1000000);
 			if (l_ext_time > MAX_LS_EXT_TIME)
 				continue;
-			target_speed = (target_speed / 100) *
+			adj_speed = (target_speed / 100) *
 				(100 - 3 + target_speed / I2C_MAX_STANDARD_MODE_FREQ);
+			if (!adj_speed)
+				continue;
 			l_cal_para.max_step = MAX_STEP_CNT_DIV;
-			l_cal_para.best_mul = (parent_clk + clk_div * target_speed - 1) /
-				(clk_div * target_speed) + 1;
+			l_cal_para.best_mul = (parent_clk + clk_div * adj_speed - 1) /
+				(clk_div * adj_speed) + 1;
 			l_cal_para.exp_duty_diff = I2C_DUTY_DIFF_TENTHS;
 			ret = mtk_i2c_calculate_speed_v2(i2c, &l_cal_para);
 			if (ret < 0)
@@ -2061,11 +2065,19 @@ static int mt6989_i2c_transfer(struct i2c_adapter *adap,
 			} else
 				break;
 		}
-		if (i >= num - 1) {
+		if (i >= num - 1 && msgs[0].len > 0 &&
+		    !(i2c->ch_offset_i2c == I2C_OFFSET_SCP &&
+		      msgs[0].len * num > i2c->dev_comp->fifo_size)) {
 			/* Both aggregate length and transaction count use 16-bit registers. */
 			if (num > U16_MAX || msgs->len > U16_MAX / num) {
 				ret = -EOPNOTSUPP;
 				goto err_exit;
+			}
+			for (j = 0; j < num; j++) {
+				if (!msgs[j].buf || !msgs[j].len || msgs[j].len != msgs[0].len) {
+					ret = -EINVAL;
+					goto err_exit;
+				}
 			}
 			i2c->op = I2C_MASTER_CONTINUOUS_WR;
 			j = 0;

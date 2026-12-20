@@ -515,6 +515,7 @@ static long vis_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct vis_ctx *ctx = g_vis;
 	struct vis_usecase_cmd uc = { 0 };
+	u32 fac[16] = { 0 };
 	void __user *uarg = (void __user *)arg;
 	u32 pwr;
 	long ret = VIS_OK;
@@ -529,7 +530,7 @@ static long vis_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		u32 scen = READ_ONCE(ctx->active_usecase.enScenario);
 
 		if (copy_to_user(uarg, &scen, sizeof(scen)))
-			return VIS_OK;
+			return VIS_ERR_COPY;
 		return VIS_OK;
 	}
 	if (cmd == NVT_IOC_SET_TRICKING) {
@@ -546,20 +547,16 @@ static long vis_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 
 	if (cmd == NVT_IOC_WR_FACTORY) {
-		u32 fac[16] = { 0 };
-
 		if (copy_from_user(fac, uarg, sizeof(fac)))
 			return VIS_ERR_COPY;
-		ctx->factory_test_mode = (u8)fac[0];
 		if (fac[0] == 7) {
-			if (fac[1] == 1) {
-				ctx->te_source = 1;
-				ctx->factory_mode = (u8)fac[2];
-			} else {
-				ctx->te_source = 0;
-				ctx->factory_mode = 0;
-			}
-			return VIS_OK;
+			mutex_lock(&ctx->ioctl_lock);
+			ctx->factory_test_mode = (u8)fac[0];
+			ret = vis_factory_set_factory_mode(ctx, fac);
+			mutex_unlock(&ctx->ioctl_lock);
+			if (copy_to_user(uarg, fac, sizeof(fac)))
+				return VIS_ERR_COPY;
+			return ret;
 		}
 	}
 
@@ -693,9 +690,19 @@ static long vis_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		ret = vis_ioctl_base_test(ctx, uarg);
 		break;
 
+	case NVT_IOC_WR_FACTORY:
+		ctx->factory_test_mode = (u8)fac[0];
+		ret = vis_factory_set_factory_mode(ctx, fac);
+		if (ctx->support_keep_factory_env &&
+		    (ret || (fac[0] == 3 && fac[8] != 0) ||
+		     (fac[0] == 9 && fac[6] != 0)))
+			ctx->keep_factory_env = true;
+		if (copy_to_user(uarg, fac, sizeof(fac)))
+			ret = VIS_ERR_COPY;
+		break;
+
 	case NVT_IOC_WR_VERIFY:
 	case NVT_IOC_WR_S_TIME:
-	case NVT_IOC_WR_FACTORY:
 	case NVT_IOC_WR_STEP_TEST:
 	case NVT_IOC_WR_AES_TEST:
 		ret = VIS_OK;
@@ -736,7 +743,7 @@ static long vis_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case NVT_IOC_RD_PANEL_LCM_ID: {
 		u32 id = vis_boot_get_lcm_id();
 
-		ret = (long)copy_to_user(uarg, &id, sizeof(id));
+		ret = copy_to_user(uarg, &id, sizeof(id)) ? VIS_ERR_COPY : VIS_OK;
 		break;
 	}
 
@@ -911,7 +918,7 @@ static int vis_display_probe(struct spi_device *spi)
 	ctx->miscdev.minor = MISC_DYNAMIC_MINOR;
 	ctx->miscdev.name = "vis_display_spidev";
 	ctx->miscdev.fops = &vis_display_fops;
-	ctx->miscdev.mode = 0666;
+	ctx->miscdev.mode = 0660;
 	ret = misc_register(&ctx->miscdev);
 	if (ret) {
 		WRITE_ONCE(g_vis, NULL);

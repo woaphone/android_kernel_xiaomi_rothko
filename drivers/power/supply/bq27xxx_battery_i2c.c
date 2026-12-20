@@ -10,7 +10,9 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
 #include <linux/power/bq27xxx_battery.h>
@@ -147,6 +149,108 @@ static int bq27xxx_battery_i2c_bulk_write(struct bq27xxx_device_info *di,
 	return 0;
 }
 
+#define ROTHKO_BQ_DIGEST_LEN	32
+#define ROTHKO_BQ_MAC_REG	0x3e
+#define ROTHKO_BQ_MAC_CSUM_REG	0x60
+
+static DEFINE_MUTEX(rothko_bq_digest_lock);
+static u8 rothko_bq_digest[ROTHKO_BQ_DIGEST_LEN];
+
+static ssize_t verify_digest_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	u8 digest[ROTHKO_BQ_DIGEST_LEN];
+
+	mutex_lock(&rothko_bq_digest_lock);
+	memcpy(digest, rothko_bq_digest, sizeof(digest));
+	mutex_unlock(&rothko_bq_digest_lock);
+
+	return sysfs_emit(buf, "%*phN\n", ROTHKO_BQ_DIGEST_LEN, digest);
+}
+
+static ssize_t verify_digest_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct bq27xxx_device_info *di = i2c_get_clientdata(client);
+	u8 challenge[ROTHKO_BQ_DIGEST_LEN];
+	u8 tx_buf[1 + 2 + ROTHKO_BQ_DIGEST_LEN];
+	u8 csum_buf[3];
+	u8 rx_reg = ROTHKO_BQ_MAC_REG;
+	u8 rx_buf[2 + ROTHKO_BQ_DIGEST_LEN];
+	struct i2c_msg wr_msg, rd_msgs[2];
+	u8 sum = 0;
+	int i, ret;
+
+	if (!di || !client->adapter)
+		return -ENODEV;
+	if (count < ROTHKO_BQ_DIGEST_LEN * 2)
+		return -EINVAL;
+	if (hex2bin(challenge, buf, ROTHKO_BQ_DIGEST_LEN) < 0)
+		return -EINVAL;
+
+	tx_buf[0] = ROTHKO_BQ_MAC_REG;
+	tx_buf[1] = 0x00;
+	tx_buf[2] = 0x00;
+	memcpy(&tx_buf[3], challenge, ROTHKO_BQ_DIGEST_LEN);
+	for (i = 1; i < sizeof(tx_buf); i++)
+		sum += tx_buf[i];
+
+	csum_buf[0] = ROTHKO_BQ_MAC_CSUM_REG;
+	csum_buf[1] = (u8)(0xff - sum);
+	csum_buf[2] = ROTHKO_BQ_DIGEST_LEN + 4;
+
+	mutex_lock(&di->lock);
+	wr_msg.addr = client->addr;
+	wr_msg.flags = 0;
+	wr_msg.buf = tx_buf;
+	wr_msg.len = sizeof(tx_buf);
+	ret = i2c_transfer(client->adapter, &wr_msg, 1);
+	if (ret != 1) {
+		mutex_unlock(&di->lock);
+		return ret < 0 ? ret : -EIO;
+	}
+
+	wr_msg.buf = csum_buf;
+	wr_msg.len = sizeof(csum_buf);
+	ret = i2c_transfer(client->adapter, &wr_msg, 1);
+	if (ret != 1) {
+		mutex_unlock(&di->lock);
+		return ret < 0 ? ret : -EIO;
+	}
+
+	msleep(300);
+
+	rd_msgs[0].addr = client->addr;
+	rd_msgs[0].flags = 0;
+	rd_msgs[0].buf = &rx_reg;
+	rd_msgs[0].len = 1;
+	rd_msgs[1].addr = client->addr;
+	rd_msgs[1].flags = I2C_M_RD;
+	rd_msgs[1].buf = rx_buf;
+	rd_msgs[1].len = sizeof(rx_buf);
+	ret = i2c_transfer(client->adapter, rd_msgs, 2);
+	mutex_unlock(&di->lock);
+	if (ret != 2)
+		return ret < 0 ? ret : -EIO;
+
+	mutex_lock(&rothko_bq_digest_lock);
+	memcpy(rothko_bq_digest, &rx_buf[2], ROTHKO_BQ_DIGEST_LEN);
+	mutex_unlock(&rothko_bq_digest_lock);
+
+	return count;
+}
+static DEVICE_ATTR(verify_digest, 0664, verify_digest_show, verify_digest_store);
+
+static struct attribute *rothko_bq_verify_attrs[] = {
+	&dev_attr_verify_digest.attr,
+	NULL,
+};
+static const struct attribute_group rothko_bq_verify_group = {
+	.attrs = rothko_bq_verify_attrs,
+};
+
 static void bq27xxx_battery_i2c_devm_ida_free(void *data)
 {
 	int num = (long)data;
@@ -199,6 +303,12 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	schedule_delayed_work(&di->work, 60 * HZ);
 
 	i2c_set_clientdata(client, di);
+
+	if (of_device_is_compatible(client->dev.of_node, "bq28z610")) {
+		ret = devm_device_add_group(&client->dev, &rothko_bq_verify_group);
+		if (ret)
+			dev_warn(&client->dev, "failed to add verify_digest sysfs: %d\n", ret);
+	}
 
 	if (client->irq) {
 		ret = request_threaded_irq(client->irq,

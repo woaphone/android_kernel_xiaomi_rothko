@@ -295,8 +295,14 @@ int btmtk_wakeup_uarthub(void) {
 
 	/* Polling UARTHUB is ready state */
 	while (mtk8250_uart_hub_is_ready() <= 0 && --ready_retry) {
-		BTMTK_WARN("%s ready_retry[%d]", __func__, ready_retry);
-		usleep_range(1000, 1100);
+		if (ready_retry > 45)
+			BTMTK_DBG("%s ready_retry[%d]", __func__, ready_retry);
+		else
+			BTMTK_WARN("%s ready_retry[%d]", __func__, ready_retry);
+		if (ready_retry >= 48)
+			usleep_range(200, 300);
+		else
+			usleep_range(1000, 1100);
 	}
 
 	if (ready_retry <= 0) {
@@ -677,12 +683,8 @@ static int btmtk_pre_chip_rst_handler(enum connv3_drv_type drv, char *reason)
 		BTMTK_WARN("%s: PMIC Fault, no need to wait coredump", __func__);
 		goto exit;
 	} else {
-		if (g_sbdev->assert_reason[0] == '\0') {
-			unsigned int len = strlen(reason) + 1;
-
-			len = (len >= ASSERT_REASON_SIZE) ? ASSERT_REASON_SIZE : len;
-			strncpy(g_sbdev->assert_reason, reason, len);
-			reason[len] = '\0';
+		if (g_sbdev->assert_reason[0] == '\0' && reason) {
+			strscpy(g_sbdev->assert_reason, reason, ASSERT_REASON_SIZE);
 			BTMTK_ERR("%s: [assert_reason] %s", __func__, g_sbdev->assert_reason);
 		}
 		atomic_set(&bmain_info->chip_reset, BTMTK_RESET_DOING);

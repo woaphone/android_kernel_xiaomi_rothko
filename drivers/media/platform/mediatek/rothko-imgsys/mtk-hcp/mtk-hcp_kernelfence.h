@@ -15,6 +15,7 @@
 
 struct fence_info {
 	struct list_head fence_entry;
+	struct rcu_head rcu;
 	struct dma_fence kFence;
 	unsigned int use_fence;
 	unsigned int release_fence;
@@ -26,7 +27,7 @@ struct fence_info {
 
 struct fence_list {
 	struct list_head list;
-	struct mutex fence_lock;
+	spinlock_t fence_lock;
 };
 
 /**

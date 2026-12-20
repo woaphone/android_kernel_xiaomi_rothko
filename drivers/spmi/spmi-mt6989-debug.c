@@ -1342,13 +1342,25 @@ static const u32 mt6885_pmif_dbg_regs[] = {
 };
 
 static char d_log_buf[2560];
+static DEFINE_SPINLOCK(spmi_dbg_buf_lock);
 static struct spmi_controller *dbg_ctrl;
-static char *wp;
+static char *wp = d_log_buf;
+
+#define SPMI_LOG_APPEND(pos, fmt, ...) \
+	((pos) + scnprintf(d_log_buf + (pos), \
+			   (pos) < sizeof(d_log_buf) ? sizeof(d_log_buf) - (pos) : 0, \
+			   fmt, ##__VA_ARGS__))
 
 /* spmi & pmif debug mechanism */
 void mt6989_spmi_dump_wdt_reg(void)
 {
-	struct pmif *arb = spmi_controller_get_drvdata(dbg_ctrl);
+	struct spmi_controller *ctrl = READ_ONCE(dbg_ctrl);
+	struct pmif *arb;
+	unsigned long flags;
+	if (!ctrl)
+		return;
+	arb = spmi_controller_get_drvdata(ctrl);
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	unsigned int offset, tmp_dat;
 	unsigned int start, end, log_size = 0;
 
@@ -1358,26 +1370,33 @@ void mt6989_spmi_dump_wdt_reg(void)
 	wp[0] = '\0';
 	for (offset = start; offset <= end; offset += 4) {
 		tmp_dat = readl(arb->pmif_base[0] + offset);
-		log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+		log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 				    offset, tmp_dat);
 	}
 	if (!IS_ERR(arb->pmif_base[1])) {
 		for (offset = start; offset <= end; offset += 4) {
 			tmp_dat = readl(arb->pmif_base[1] + offset);
-			log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+			log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 					    offset, tmp_dat);
 		}
 	}
-	log_size += sprintf(wp + log_size, "\n");
+	log_size = SPMI_LOG_APPEND(log_size, "\n");
 	if (log_size < 0)
 		pr_notice("sprintf failed\n");
 	pr_info("[PMIF] %s", wp);
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mt6989_spmi_dump_wdt_reg);
 
 void mt6989_spmi_dump_pmif_acc_vio_reg(void)
 {
-	struct pmif *arb = spmi_controller_get_drvdata(dbg_ctrl);
+	struct spmi_controller *ctrl = READ_ONCE(dbg_ctrl);
+	struct pmif *arb;
+	unsigned long flags;
+	if (!ctrl)
+		return;
+	arb = spmi_controller_get_drvdata(ctrl);
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	unsigned int offset, tmp_dat;
 	unsigned int start, end, log_size = 0;
 	unsigned int chan, cmd, is_write, slvid, bytecnt, addr, wdata, rgn, type, has_vio;
@@ -1397,10 +1416,10 @@ void mt6989_spmi_dump_pmif_acc_vio_reg(void)
 	if (arb->dbgver != 3 && arb->dbgver != 4) {
 		for (offset = start; offset <= end; offset += 4) {
 			tmp_dat = readl(arb->pmif_base[0] + offset);
-			log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+			log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 					    offset, tmp_dat);
 		}
-		log_size += sprintf(wp + log_size, "\n");
+		log_size = SPMI_LOG_APPEND(log_size, "\n");
 	} else {
 		/* PMIF-M VIOLATION INFO */
 		offset = start;
@@ -1438,15 +1457,13 @@ void mt6989_spmi_dump_pmif_acc_vio_reg(void)
 
 		offset += 4;
 		rgn = readl(arb->pmif_base[0] + offset);
-		log_size += sprintf(wp + log_size,
-			"[VIO_INFO-M] [vio:%d, type:%d, chan:%d, cmd:0x%x, rw:0x%x, slvid:%d, ",
+		log_size = SPMI_LOG_APPEND(log_size, "[VIO_INFO-M] [vio:%d, type:%d, chan:%d, cmd:0x%x, rw:0x%x, slvid:%d, ",
 				has_vio, type, chan, cmd, is_write, slvid);
-		log_size += sprintf(wp + log_size,
-			"bytecnt:%d, rgn:0x%x, ", bytecnt, rgn);
+		log_size = SPMI_LOG_APPEND(log_size, "bytecnt:%d, rgn:0x%x, ", bytecnt, rgn);
 		if (is_write)
-			log_size += sprintf(wp + log_size, "(addr 0x%x=0x%x)]\n", addr, wdata);
+			log_size = SPMI_LOG_APPEND(log_size, "(addr 0x%x=0x%x)]\n", addr, wdata);
 		else
-			log_size += sprintf(wp + log_size, "addr 0x%x]\n", addr);
+			log_size = SPMI_LOG_APPEND(log_size, "addr 0x%x]\n", addr);
 
 		/* Clear violation information */
 		writel(BIT(31), arb->pmif_base[0] + start);
@@ -1488,15 +1505,13 @@ void mt6989_spmi_dump_pmif_acc_vio_reg(void)
 
 			offset += 4;
 			rgn = readl(arb->pmif_base[1] + offset);
-			log_size += sprintf(wp + log_size,
-				"[VIO_INFO-P] [vio:%d, type:%d, chan:%d, cmd:0x%x, rw:0x%x, slvid:%d, ",
+			log_size = SPMI_LOG_APPEND(log_size, "[VIO_INFO-P] [vio:%d, type:%d, chan:%d, cmd:0x%x, rw:0x%x, slvid:%d, ",
 					has_vio, type, chan, cmd, is_write, slvid);
-			log_size += sprintf(wp + log_size,
-				"bytecnt:%d, rgn:0x%x, ", bytecnt, rgn);
+			log_size = SPMI_LOG_APPEND(log_size, "bytecnt:%d, rgn:0x%x, ", bytecnt, rgn);
 			if (is_write)
-				log_size += sprintf(wp + log_size, "(addr 0x%x=0x%x)]\n", addr, wdata);
+				log_size = SPMI_LOG_APPEND(log_size, "(addr 0x%x=0x%x)]\n", addr, wdata);
 			else
-				log_size += sprintf(wp + log_size, "addr 0x%x]\n", addr);
+				log_size = SPMI_LOG_APPEND(log_size, "addr 0x%x]\n", addr);
 
 			/* Clear violation information */
 			writel(BIT(31), arb->pmif_base[1] + start);
@@ -1506,12 +1521,19 @@ void mt6989_spmi_dump_pmif_acc_vio_reg(void)
 	if (log_size < 0)
 		pr_notice("sprintf failed\n");
 	pr_info("[PMIF] %s %s", __func__, wp);
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mt6989_spmi_dump_pmif_acc_vio_reg);
 
 void mt6989_spmi_dump_pmic_acc_vio_reg(void)
 {
-	struct pmif *arb = spmi_controller_get_drvdata(dbg_ctrl);
+	struct spmi_controller *ctrl = READ_ONCE(dbg_ctrl);
+	struct pmif *arb;
+	unsigned long flags;
+	if (!ctrl)
+		return;
+	arb = spmi_controller_get_drvdata(ctrl);
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	unsigned int offset, tmp_dat;
 	unsigned int start, end, log_size = 0;
 
@@ -1521,13 +1543,14 @@ void mt6989_spmi_dump_pmic_acc_vio_reg(void)
 	wp[0] = '\0';
 	for (offset = start; offset <= end; offset += 4) {
 		tmp_dat = readl(arb->pmif_base[0] + offset);
-		log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+		log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 				    offset, tmp_dat);
 	}
-	log_size += sprintf(wp + log_size, "\n");
+	log_size = SPMI_LOG_APPEND(log_size, "\n");
 	if (log_size < 0)
 		pr_notice("sprintf failed\n");
 	pr_info("[PMIF] %s %s", __func__, wp);
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mt6989_spmi_dump_pmic_acc_vio_reg);
 
@@ -1540,21 +1563,21 @@ static char *get_pmif_busy_reg_dump(void)
 	start = arb->dbgregs[PMIF_INF_BUSY_STA];
 	end = arb->dbgregs[PMIF_OTHER_BUSY_STA_1];
 
-	log_size += sprintf(wp, "\n[PMIF-M] ");
+	log_size = SPMI_LOG_APPEND(0, "\n[PMIF-M] ");
 	for (offset = start; offset <= end; offset += 4) {
 		tmp_dat = readl(arb->pmif_base[0] + offset);
-		log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+		log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 				    offset, tmp_dat);
 	}
 	if (!IS_ERR(arb->pmif_base[1])) {
-		log_size += sprintf(wp + log_size, "\n[PMIF-P] ");
+		log_size = SPMI_LOG_APPEND(log_size, "\n[PMIF-P] ");
 		for (offset = start; offset <= end; offset += 4) {
 			tmp_dat = readl(arb->pmif_base[1] + offset);
-			log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+			log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 					    offset, tmp_dat);
 		}
 	}
-	log_size += sprintf(wp + log_size, "\n");
+	log_size = SPMI_LOG_APPEND(log_size, "\n");
 	if (log_size < 0)
 		pr_notice("sprintf failed\n");
 	return wp;
@@ -1571,7 +1594,7 @@ static char *get_pmif_swinf_reg_dump(void)
 	unsigned int req, fsm, en;
 
 	step = arb->dbgregs[PMIF_SWINF_1_ACC] - arb->dbgregs[PMIF_SWINF_0_ACC];
-	log_size += sprintf(wp, "\n[PMIF-M] ");
+	log_size = SPMI_LOG_APPEND(0, "\n[PMIF-M] ");
 	for (swinf = 0; swinf < 4; swinf++) {
 		offset = arb->dbgregs[PMIF_SWINF_0_ACC] + swinf * step;
 		tmp_dat = readl(arb->pmif_base[0] + offset);
@@ -1627,11 +1650,11 @@ static char *get_pmif_swinf_reg_dump(void)
 			wp + log_size,
 			"qfreecnt:%d, qempty:%d, qfull:%d, req:%d ",
 			qfreecnt, qempty, qfull, req);
-		log_size += sprintf(wp + log_size, "fsm:%d, en:%d]\n", fsm, en);
+		log_size = SPMI_LOG_APPEND(log_size, "fsm:%d, en:%d]\n", fsm, en);
 	}
 
 	if (!IS_ERR(arb->pmif_base[1])) {
-		log_size += sprintf(wp + log_size, "\n[PMIF-P] ");
+		log_size = SPMI_LOG_APPEND(log_size, "\n[PMIF-P] ");
 		for (swinf = 0; swinf < 4; swinf++) {
 			offset = arb->dbgregs[PMIF_SWINF_0_ACC] + swinf * step;
 			tmp_dat = readl(arb->pmif_base[1] + offset);
@@ -1687,10 +1710,10 @@ static char *get_pmif_swinf_reg_dump(void)
 				wp + log_size,
 				"qfreecnt:%d, qempty:%d, qfull:%d, req:%d ",
 				qfreecnt, qempty, qfull, req);
-			log_size += sprintf(wp + log_size, "fsm:%d, en:%d]\n", fsm, en);
+			log_size = SPMI_LOG_APPEND(log_size, "fsm:%d, en:%d]\n", fsm, en);
 		}
 	}
-	log_size += sprintf(wp + log_size, "\n");
+	log_size = SPMI_LOG_APPEND(log_size, "\n");
 	if (log_size < 0)
 		pr_notice("sprintf failed\n");
 	return wp;
@@ -1706,44 +1729,42 @@ static char *get_spmimst_all_reg_dump(void)
 	start = arb->spmimst_regs[SPMI_OP_ST_CTRL];
 	end = arb->spmimst_regs[SPMI_REC4];
 
-	log_size += sprintf(wp, "\n[SPMI-M] ");
+	log_size = SPMI_LOG_APPEND(0, "\n[SPMI-M] ");
 	for (offset = start; offset <= end; offset += 4) {
 		tmp_dat = readl(arb->spmimst_base[0] + offset);
-		log_size += sprintf(wp + log_size,
-				    "(0x%x)=0x%x ", offset, tmp_dat);
+		log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ", offset, tmp_dat);
 		i++;
 		if (i % 8 == 0)
-			log_size += sprintf(wp + log_size, "\n[SPMI-M] ");
+			log_size = SPMI_LOG_APPEND(log_size, "\n[SPMI-M] ");
 	}
 	if (arb->dbgver != 0x1) {
 		offset = arb->spmimst_regs[SPMI_DEC_DBG];
 		tmp_dat = readl(arb->spmimst_base[0] + offset);
-		log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+		log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 				offset, tmp_dat);
 	}
 	offset = arb->spmimst_regs[SPMI_MST_DBG];
 	tmp_dat = readl(arb->spmimst_base[0] + offset);
-	log_size += sprintf(wp + log_size, "(0x%x)=0x%x\n", offset, tmp_dat);
+	log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x\n", offset, tmp_dat);
 
 	if (!IS_ERR(arb->spmimst_base[1])) {
-		log_size += sprintf(wp + log_size, "\n[SPMI-P] ");
+		log_size = SPMI_LOG_APPEND(log_size, "\n[SPMI-P] ");
 		for (offset = start; offset <= end; offset += 4) {
 			tmp_dat = readl(arb->spmimst_base[1] + offset);
-			log_size += sprintf(wp + log_size,
-					    "(0x%x)=0x%x ", offset, tmp_dat);
+			log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ", offset, tmp_dat);
 			i++;
 			if (i % 8 == 0)
-				log_size += sprintf(wp + log_size, "\n[SPMI-P] ");
+				log_size = SPMI_LOG_APPEND(log_size, "\n[SPMI-P] ");
 		}
 		if (arb->dbgver != 0x1) {
 			offset = arb->spmimst_regs[SPMI_DEC_DBG];
 			tmp_dat = readl(arb->spmimst_base[1] + offset);
-			log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+			log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 					offset, tmp_dat);
 		}
 		offset = arb->spmimst_regs[SPMI_MST_DBG];
 		tmp_dat = readl(arb->spmimst_base[1] + offset);
-		log_size += sprintf(wp + log_size, "(0x%x)=0x%x\n", offset, tmp_dat);
+		log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x\n", offset, tmp_dat);
 	}
 	if (log_size < 0)
 		pr_notice("sprintf failed\n");
@@ -1752,28 +1773,58 @@ static char *get_spmimst_all_reg_dump(void)
 
 void mt6989_spmi_dump_pmif_busy_reg(void)
 {
+	unsigned long flags;
+
+	if (!READ_ONCE(dbg_ctrl))
+		return;
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	pr_info("[PMIF] %s", get_pmif_busy_reg_dump());
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 
 static void mt6989_spmi_dump_pmif_busy_reg_d(struct seq_file *m)
 {
+	unsigned long flags;
+
+	if (!READ_ONCE(dbg_ctrl))
+		return;
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	seq_puts(m, get_pmif_busy_reg_dump());
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 
 void mt6989_spmi_dump_pmif_swinf_reg(void)
 {
+	unsigned long flags;
+
+	if (!READ_ONCE(dbg_ctrl))
+		return;
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	pr_info("[PMIF]\n%s", get_pmif_swinf_reg_dump());
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mt6989_spmi_dump_pmif_swinf_reg);
 
 static void mt6989_spmi_dump_pmif_swinf_reg_d(struct seq_file *m)
 {
+	unsigned long flags;
+
+	if (!READ_ONCE(dbg_ctrl))
+		return;
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	seq_puts(m, get_pmif_swinf_reg_dump());
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 
 void mt6989_spmi_dump_pmif_all_reg(void)
 {
-	struct pmif *arb = spmi_controller_get_drvdata(dbg_ctrl);
+	struct spmi_controller *ctrl = READ_ONCE(dbg_ctrl);
+	struct pmif *arb;
+	unsigned long flags;
+	if (!ctrl)
+		return;
+	arb = spmi_controller_get_drvdata(ctrl);
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	unsigned int offset, tmp_dat, log_size = 0;
 	unsigned int start, end;
 	int i = 0;
@@ -1781,41 +1832,46 @@ void mt6989_spmi_dump_pmif_all_reg(void)
 	start = arb->dbgregs[PMIF_INIT_DONE];
 	end = arb->dbgregs[PMIF_RESERVED_0];
 
-	log_size += sprintf(wp, "\n[PMIF-M] ");
+	log_size = SPMI_LOG_APPEND(0, "\n[PMIF-M] ");
 	for (offset = start; offset <= end; offset += 4) {
 		tmp_dat = readl(arb->pmif_base[0] + offset);
-		log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+		log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 				    offset, tmp_dat);
 		i++;
 		if (i % 64 == 0) {
 			pr_notice("\n[PMIF] %s", wp);
 			log_size = 0;
 		} else if (i % 8 == 0)
-			log_size += sprintf(wp + log_size, "\n[PMIF] ");
+			log_size = SPMI_LOG_APPEND(log_size, "\n[PMIF] ");
 	}
 	if (!IS_ERR(arb->pmif_base[1])) {
-		log_size += sprintf(wp + log_size, "\n[PMIF-P] ");
+		log_size = SPMI_LOG_APPEND(log_size, "\n[PMIF-P] ");
 		for (offset = start; offset <= end; offset += 4) {
 			tmp_dat = readl(arb->pmif_base[1] + offset);
-			log_size += sprintf(wp + log_size, "(0x%x)=0x%x ",
+			log_size = SPMI_LOG_APPEND(log_size, "(0x%x)=0x%x ",
 					    offset, tmp_dat);
 			i++;
 			if (i % 64 == 0) {
 				pr_notice("\n[PMIF-P] %s", wp);
 				log_size = 0;
 			} else if (i % 8 == 0)
-				log_size += sprintf(wp + log_size, "\n[PMIF-P] ");
+				log_size = SPMI_LOG_APPEND(log_size, "\n[PMIF-P] ");
 		}
 	}
 	if (log_size < 0)
 		pr_notice("sprintf failed\n");
 	pr_notice("\n[PMIF] %s", wp);
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mt6989_spmi_dump_pmif_all_reg);
 
 static void mt6989_spmi_dump_pmif_all_reg_d(struct seq_file *m)
 {
-	struct pmif *arb = spmi_controller_get_drvdata(dbg_ctrl);
+	struct spmi_controller *ctrl = READ_ONCE(dbg_ctrl);
+	struct pmif *arb;
+	if (!ctrl)
+		return;
+	arb = spmi_controller_get_drvdata(ctrl);
 	unsigned int offset, tmp_dat = 0;
 	unsigned int start, end;
 
@@ -1839,7 +1895,13 @@ static void mt6989_spmi_dump_pmif_all_reg_d(struct seq_file *m)
 
 void mt6989_spmi_dump_pmif_record_reg(int irq_m, int irq_p)
 {
-	struct pmif *arb = spmi_controller_get_drvdata(dbg_ctrl);
+	struct spmi_controller *ctrl = READ_ONCE(dbg_ctrl);
+	struct pmif *arb;
+	unsigned long flags;
+	if (!ctrl)
+		return;
+	arb = spmi_controller_get_drvdata(ctrl);
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	unsigned int i = 0, step, offset, tmp_dat, dump = 0;
 	unsigned int chan, cmd, is_write, slvid, bytecnt, addr;
 	unsigned int wd_31_0, log_size = 0;
@@ -1871,13 +1933,12 @@ void mt6989_spmi_dump_pmif_record_reg(int irq_m, int irq_p)
 			if (!bytecnt)
 				wd_31_0 &= 0xff;
 
-			log_size += sprintf(wp + log_size,
-				"[PMIF] (%d)[chan:%d, cmd:0x%x, rw:0x%x, slvid:%d, bytecnt:%d, ",
+			log_size = SPMI_LOG_APPEND(log_size, "[PMIF] (%d)[chan:%d, cmd:0x%x, rw:0x%x, slvid:%d, bytecnt:%d, ",
 				i, chan, cmd, is_write, slvid, bytecnt);
 			if (is_write)
-				log_size += sprintf(wp + log_size, "(addr 0x%x=0x%x)]\n", addr, wd_31_0);
+				log_size = SPMI_LOG_APPEND(log_size, "(addr 0x%x=0x%x)]\n", addr, wd_31_0);
 			else
-				log_size += sprintf(wp + log_size, "(addr 0x%x)]\n", addr);
+				log_size = SPMI_LOG_APPEND(log_size, "(addr 0x%x)]\n", addr);
 
 			if ((i + 1) % 8 == 0) {
 				pr_info("\n%s", wp);
@@ -1901,7 +1962,7 @@ void mt6989_spmi_dump_pmif_record_reg(int irq_m, int irq_p)
 		step = arb->dbgregs[PMIF_MONITOR_RECORD_1_0] -
 			arb->dbgregs[PMIF_MONITOR_RECORD_0_0];
 
-		log_size += sprintf(wp + log_size, "");
+		log_size = SPMI_LOG_APPEND(log_size, "");
 		for (i = 0; i < 32; i++) {
 			offset = arb->dbgregs[PMIF_MONITOR_RECORD_0_0] + i * step;
 			tmp_dat = readl(arb->pmif_base[1] + offset);
@@ -1917,14 +1978,13 @@ void mt6989_spmi_dump_pmif_record_reg(int irq_m, int irq_p)
 			if (!bytecnt)
 				wd_31_0 &= 0xff;
 
-			log_size += sprintf(wp + log_size,
-				"[PMIF] (%d)[chan:%d, cmd:0x%x, rw:0x%x, slvid:%d, bytecnt:%d, ",
+			log_size = SPMI_LOG_APPEND(log_size, "[PMIF] (%d)[chan:%d, cmd:0x%x, rw:0x%x, slvid:%d, bytecnt:%d, ",
 				i, chan, cmd, is_write, slvid, bytecnt);
 			if (is_write)
-				log_size += sprintf(wp + log_size, "(addr 0x%x=0x%x)]\n",
+				log_size = SPMI_LOG_APPEND(log_size, "(addr 0x%x=0x%x)]\n",
 						addr, wd_31_0);
 			else
-				log_size += sprintf(wp + log_size, "(addr 0x%x)]\n", addr);
+				log_size = SPMI_LOG_APPEND(log_size, "(addr 0x%x)]\n", addr);
 
 			if ((i + 1) % 8 == 0) {
 				pr_info("\n%s", wp);
@@ -1939,12 +1999,17 @@ void mt6989_spmi_dump_pmif_record_reg(int irq_m, int irq_p)
 		tmp_dat = readl(arb->pmif_base[1] + arb->dbgregs[PMIF_MONITOR_CTRL]);
 		writel(tmp_dat | BIT(2), arb->pmif_base[1] + arb->dbgregs[PMIF_MONITOR_CTRL]);
 	}
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mt6989_spmi_dump_pmif_record_reg);
 
 static void mt6989_spmi_dump_pmif_record_reg_d(struct seq_file *m)
 {
-	struct pmif *arb = spmi_controller_get_drvdata(dbg_ctrl);
+	struct spmi_controller *ctrl = READ_ONCE(dbg_ctrl);
+	struct pmif *arb;
+	if (!ctrl)
+		return;
+	arb = spmi_controller_get_drvdata(ctrl);
 	unsigned int i = 0, step, offset, tmp_dat;
 	unsigned int chan, cmd, is_write, slvid, bytecnt, addr;
 	unsigned int wd_31_0;
@@ -2005,13 +2070,25 @@ static void mt6989_spmi_dump_pmif_record_reg_d(struct seq_file *m)
 
 void mt6989_spmi_dump_spmimst_all_reg(void)
 {
+	unsigned long flags;
+
+	if (!READ_ONCE(dbg_ctrl))
+		return;
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	pr_notice("%s", get_spmimst_all_reg_dump());
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mt6989_spmi_dump_spmimst_all_reg);
 
 static void mt6989_spmi_dump_spmimst_all_reg_d(struct seq_file *m)
 {
+	unsigned long flags;
+
+	if (!READ_ONCE(dbg_ctrl))
+		return;
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
 	seq_puts(m, get_spmimst_all_reg_dump());
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 }
 
 /*
@@ -2134,6 +2211,11 @@ static const struct file_operations dump_spmimst_all_reg_proc_fops = {
 
 static void spmi_pmif_debugfs_remove(void *data)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&spmi_dbg_buf_lock, flags);
+	WRITE_ONCE(dbg_ctrl, NULL);
+	spin_unlock_irqrestore(&spmi_dbg_buf_lock, flags);
 	debugfs_remove_recursive(data);
 }
 

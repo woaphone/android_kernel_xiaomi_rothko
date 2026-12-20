@@ -67,7 +67,8 @@ static int ge_entry_release(struct inode *inode, struct file *file)
 	struct GEEntry *entry = file->private_data;
 
 	spin_lock_irqsave(&ge_entry_list_lock, flags);
-	list_del(&entry->ge_entry_list);
+	if (!list_empty(&entry->ge_entry_list))
+		list_del_init(&entry->ge_entry_list);
 	spin_unlock_irqrestore(&ge_entry_list_lock, flags);
 
 	/* remove object */
@@ -110,30 +111,28 @@ int ged_ge_alloc(int region_num, uint32_t *region_sizes)
 	unsigned long flags;
 	int fd;
 	int i;
-	struct GEEntry *entry =
-		(struct GEEntry *)kmem_cache_zalloc(gPoolCache, GFP_KERNEL);
+	struct GEEntry *entry;
 
+	if (region_num <= 0 || region_num > GE_ALLOC_MAX_REGIONS || !region_sizes) {
+		GED_PDEBUG("invalid region_num:%d\n", region_num);
+		return -1;
+	}
+
+	for (i = 0; i < region_num; ++i) {
+		if (region_sizes[i] == 0 || region_sizes[i] > GE_MAX_REGION_SIZE) {
+			GED_PDEBUG("check size fail region_sizes[%d]:%u\n",
+				i, region_sizes[i]);
+			return -1;
+		}
+	}
+
+	entry = (struct GEEntry *)kmem_cache_zalloc(gPoolCache, GFP_KERNEL);
 	if (!entry) {
 		GED_PDEBUG("alloc entry fail, size:%zu\n",
 			sizeof(struct GEEntry));
 		goto err_entry;
 	}
-
-	fd = entry->alloc_fd = get_unused_fd_flags(O_CLOEXEC);
-
-	if (entry->alloc_fd < 0) {
-		GED_PDEBUG("get_unused_fd_flags() return %d\n",
-			entry->alloc_fd);
-		goto err_fd;
-	}
-
-	entry->file = anon_inode_getfile("gralloc_extra",
-		&GEEntry_fops, entry, 0);
-
-	if (IS_ERR(entry->file)) {
-		GED_PDEBUG("anon_inode_getfile() fail\n");
-		goto err_entry_file;
-	}
+	INIT_LIST_HEAD(&entry->ge_entry_list);
 
 	entry->region_num = region_num;
 	entry->data =
@@ -146,15 +145,24 @@ int ged_ge_alloc(int region_num, uint32_t *region_sizes)
 	}
 	entry->region_sizes = (uint32_t *)entry->data;
 	entry->region_data = (uint32_t **)(entry->region_sizes + region_num);
-	for (i = 0; i < region_num; ++i) {
-		// check region_sizes parameter
-		if (region_sizes[i] <= 0 ||
-			region_sizes[i] > GE_MAX_REGION_SIZE) {
-			GED_PDEBUG("check size fail region_sizes[%d]:%u\n",
-				i, region_sizes[i]);
-			goto err_parameter;
-		}
+	for (i = 0; i < region_num; ++i)
 		entry->region_sizes[i] = region_sizes[i];
+
+	entry->file = anon_inode_getfile("gralloc_extra",
+		&GEEntry_fops, entry, 0);
+	if (IS_ERR(entry->file)) {
+		GED_PDEBUG("anon_inode_getfile() fail\n");
+		entry->file = NULL;
+		goto err_entry_file;
+	}
+
+	fd = entry->alloc_fd = get_unused_fd_flags(O_CLOEXEC);
+	if (entry->alloc_fd < 0) {
+		GED_PDEBUG("get_unused_fd_flags() return %d\n",
+			entry->alloc_fd);
+		/* ge_entry_release() frees entry->region_sizes and entry */
+		fput(entry->file);
+		return -1;
 	}
 
 	entry->unique_id = gen_unique_id();
@@ -167,12 +175,9 @@ int ged_ge_alloc(int region_num, uint32_t *region_sizes)
 
 	return fd;
 
-err_parameter:
+err_entry_file:
 	kfree(entry->data);
 err_kmalloc:
-err_entry_file:
-	put_unused_fd(entry->alloc_fd);
-err_fd:
 	kmem_cache_free(gPoolCache, entry);
 err_entry:
 	return -1;
@@ -354,7 +359,7 @@ int ged_bridge_ge_alloc(
 {
 	psALLOC_OUT->ge_fd =
 		ged_ge_alloc(psALLOC_IN->region_num, psALLOC_IN->region_sizes);
-	psALLOC_OUT->eError = !!(psALLOC_OUT->ge_fd) ? GED_OK : GED_ERROR_OOM;
+	psALLOC_OUT->eError = (psALLOC_OUT->ge_fd >= 0) ? GED_OK : GED_ERROR_OOM;
 	return 0;
 }
 
@@ -466,6 +471,7 @@ int ged_bridge_dmabuf_set_name(
 		return -1;
 	}
 
+	in->name[sizeof(in->name) - 1] = '\0';
 	out->eError = ged_dmabuf_set_name(in->share_fd, in->name);
 	return 0;
 }

@@ -590,7 +590,8 @@ static int kfpsgo(void *arg)
 }
 int fpsgo_notify_qudeq(int qudeq,
 		unsigned int startend,
-		int pid, unsigned long long id)
+		int pid, unsigned long long id,
+		unsigned long long sf_buf_id)
 {
 	unsigned long long cur_ts;
 	struct FPSGO_NOTIFIER_PUSH_TAG *vpPush;
@@ -623,7 +624,7 @@ int fpsgo_notify_qudeq(int qudeq,
 	vpPush->qudeq_cmd = qudeq;
 	vpPush->queue_arg = startend;
 	vpPush->identifier = id;
-	vpPush->sf_buf_id = 0;
+	vpPush->sf_buf_id = sf_buf_id;
 
 	fpsgo_queue_work(vpPush);
 
@@ -1504,6 +1505,9 @@ static int __init fpsgo_init(void)
 	unregister_get_fpsgo_is_boosting_fp = unregister_get_fpsgo_is_boosting;
 	magt2fpsgo_notify_target_fps_fp = fpsgo_notify_magt_target_fps;
 	magt2fpsgo_notify_dep_list_fp = fpsgo_notify_magt_dep_list;
+	fpsgo_get_lr_pair_fp = fpsgo_get_lr_pair;
+	fpsgo_set_rl_l2q_enable_fp = fpsgo_set_rl_l2q_enable;
+	fpsgo_set_rl_expected_l2q_us_fp = fpsgo_set_expected_l2q_us;
 
 #if IS_REACHABLE(CONFIG_DRM_MEDIATEK_MT6989)
 	drm_register_fps_chg_callback(dfrc_fps_limit_cb);

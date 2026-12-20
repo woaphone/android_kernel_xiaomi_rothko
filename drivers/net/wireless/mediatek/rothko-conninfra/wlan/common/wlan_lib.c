@@ -3044,6 +3044,23 @@ void wlanReleasePendingOid(struct ADAPTER *prAdapter,
 			prAdapter->u4HifDbgFlag |= DEG_HIF_ALL;
 			kalSetHifDbgEvent(prAdapter->prGlueInfo);
 		}
+
+		if (prAdapter->ucOidTimeoutCount >=
+		    WLAN_OID_NO_ACK_RESET_THRESHOLD) {
+			u_int8_t fgWasNoAck = prAdapter->fgIsChipNoAck;
+
+			/* Log once per NoAck episode, not once per timeout. */
+			prAdapter->fgIsChipNoAck = TRUE;
+			if (!fgWasNoAck) {
+				DBGLOG(INIT, ERROR,
+				       "No response from chip for %u times, trigger RST_OID_TIMEOUT\n",
+				       prAdapter->ucOidTimeoutCount);
+				glRothkoFaultSnapshot(prAdapter, "oid",
+						prAdapter->ucOidTimeoutCount, 0);
+				GL_DEFAULT_RESET_TRIGGER(prAdapter,
+							 RST_OID_TIMEOUT);
+				}
+		}
 	} while (FALSE);
 
 	do {

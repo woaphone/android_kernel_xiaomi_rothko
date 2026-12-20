@@ -35,6 +35,7 @@ static DEFINE_MUTEX(tui_cb_lock);
 static const struct mtk_tui_notify_transport *tui_transport;
 static void *tui_transport_ctx;
 static DEFINE_MUTEX(tui_transport_lock);
+static const struct mtk_tui_notify_transport tui_fallback_transport;
 
 /*
  * Callback registry. A duplicate (owner_id, session_id) key evicts the old
@@ -139,7 +140,7 @@ int mtk_tui_notify_transport_register(const struct mtk_tui_notify_transport *t)
 		return -EINVAL;
 
 	mutex_lock(&tui_transport_lock);
-	if (tui_transport) {
+	if (tui_transport && tui_transport != &tui_fallback_transport) {
 		mutex_unlock(&tui_transport_lock);
 		return -EBUSY;
 	}

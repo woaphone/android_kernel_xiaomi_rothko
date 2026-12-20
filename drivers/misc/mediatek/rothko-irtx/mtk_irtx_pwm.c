@@ -19,6 +19,7 @@
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/time64.h>
@@ -189,7 +190,7 @@ static ssize_t mtk_irtx_write(struct file *file, const char __user *buf,
 		goto out;
 	}
 	if (ir->invert)
-		for (i = 0; i < len; i++)
+		for (i = 0; i < words * sizeof(u32); i++)
 			wave[i] = ~wave[i];
 	requested = get_unaligned_le32(wave + words * sizeof(u32));
 
@@ -390,6 +391,21 @@ static const struct of_device_id mtk_irtx_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mtk_irtx_of_match);
 
+static int mtk_irtx_suspend(struct device *dev)
+{
+	struct mtk_irtx *ir = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&ir->lock);
+	ret = mtk_irtx_select(ir, false);
+	mutex_unlock(&ir->lock);
+	if (ret)
+		dev_warn(dev, "could not idle IR transmitter on suspend: %d\n", ret);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_irtx_pm_ops, mtk_irtx_suspend, NULL);
+
 static struct platform_driver mtk_irtx_driver = {
 	.probe = mtk_irtx_probe,
 	.remove = mtk_irtx_remove,
@@ -397,6 +413,7 @@ static struct platform_driver mtk_irtx_driver = {
 	.driver = {
 		.name = "mt-irtx",
 		.of_match_table = mtk_irtx_of_match,
+		.pm = pm_sleep_ptr(&mtk_irtx_pm_ops),
 	},
 };
 module_platform_driver(mtk_irtx_driver);

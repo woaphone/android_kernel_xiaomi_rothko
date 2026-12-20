@@ -7,6 +7,7 @@
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/math64.h>
 #include <linux/mutex.h>
@@ -102,8 +103,28 @@ struct mtk8250_data {
 	u32			hub_clk_value;
 	void __iomem		*hub_reset_reg;
 	u32			hub_reset_bit;
+	bool			hub_support_wakeup;
+	bool			hub_wakeup_wake_enabled;
+	int			hub_wakeup_irq;
+	void __iomem		*peri_wakeup_ctl;
+	void __iomem		*peri_wakeup_sta;
+	u32			peri_wakeup_mask;
+	u32			peri_wakeup_val;
+	u32			peri_wakeup_toggle;
+	struct mutex		hub_wakeup_lock;
+	atomic_t		hub_wakeup_state;
+	atomic_t		hub_uart_state;
 #endif
 };
+
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+enum mtk8250_hub_uart_state {
+	MTK_UART_STATE_DEFAULT = 0,
+	MTK_UART_STATE_SUSPENDING,
+	MTK_UART_STATE_RESUMED,
+};
+#define MTK_UART_POLLING_RESUME_CNT	100
+#endif
 
 /* flow control mode */
 enum {
@@ -135,13 +156,14 @@ static void mtk8250_dma_rx_complete(void *param, const struct dmaengine_result *
 	if ((result && result->result != DMA_TRANS_NOERROR) ||
 	    dmaengine_tx_status(dma->rxchan, dma->rx_cookie, &state) == DMA_ERROR ||
 	    state.residue > dma->rx_size) {
-		struct tty_struct *tty = tty_port->tty;
+		struct tty_struct *tty = tty_port_tty_get(tty_port);
 
 		data->rx_status = DMA_RX_SHUTDOWN;
 		dev_err_ratelimited(up->port.dev, "UART RX DMA failed; reopen required\n");
 		if (tty) {
 			set_bit(TTY_IO_ERROR, &tty->flags);
 			wake_up_interruptible(&tty->read_wait);
+			tty_kref_put(tty);
 		}
 		uart_write_wakeup(&up->port);
 		uart_port_unlock_irqrestore(&up->port, flags);
@@ -171,6 +193,25 @@ static void mtk8250_dma_rx_complete(void *param, const struct dmaengine_result *
 	mtk8250_rx_dma(up);
 
 	uart_port_unlock_irqrestore(&up->port, flags);
+}
+
+static int mtk8250_uart_rx_dma(struct uart_8250_port *up)
+{
+	unsigned int tmo = 8;
+
+	/*
+	 * APDMA owns RX via mtk8250_rx_dma(); never let 8250's generic
+	 * serial8250_rx_dma() or PIO serial8250_rx_chars() race with it.
+	 */
+	while (tmo--) {
+		if (serial_in(up, UART_IIR) & UART_IIR_NO_INT)
+			break;
+	}
+	up->ier &= ~(UART_IER_RDI | UART_IER_RLSI | UART_IER_MSI |
+		     MTK_UART_IER_XOFFI);
+	serial_out(up, UART_IER, up->ier);
+
+	return 0;
 }
 
 static void mtk8250_rx_dma(struct uart_8250_port *up)
@@ -203,6 +244,7 @@ static void mtk8250_dma_enable(struct uart_8250_port *up)
 	if (data->rx_status != DMA_RX_START)
 		return;
 
+	dma->rx_dma = mtk8250_uart_rx_dma;
 	dma->rxconf.src_port_window_size	= dma->rx_size;
 	dma->rxconf.src_addr				= dma->rx_addr;
 
@@ -334,28 +376,156 @@ static struct uart_port *mtk8250_hub_port(struct tty_struct *tty)
 	return data->hub_baud ? port : NULL;
 }
 
+static void mtk8250_clear_wakeup(struct mtk8250_data *data)
+{
+	u32 val;
+
+	if (!data || !data->peri_wakeup_ctl)
+		return;
+
+	val = readl(data->peri_wakeup_ctl);
+	writel((val & ~data->peri_wakeup_mask) | data->peri_wakeup_val,
+	       data->peri_wakeup_ctl);
+	val = readl(data->peri_wakeup_ctl);
+	writel((val & ~data->peri_wakeup_mask) | data->peri_wakeup_toggle,
+	       data->peri_wakeup_ctl);
+	if (data->peri_wakeup_sta)
+		(void)readl(data->peri_wakeup_sta);
+}
+
+static void mtk8250_set_wakeup_irq(struct mtk8250_data *data, bool enable)
+{
+	u32 val;
+
+	if (!data || !data->peri_wakeup_ctl)
+		return;
+
+	if (enable) {
+		/* Clear pending wakeup interrupt, then enable it. */
+		val = readl(data->peri_wakeup_ctl);
+		writel((val & ~data->peri_wakeup_mask) | data->peri_wakeup_val,
+		       data->peri_wakeup_ctl);
+		val = readl(data->peri_wakeup_ctl);
+		writel(val & ~data->peri_wakeup_mask, data->peri_wakeup_ctl);
+		val = readl(data->peri_wakeup_ctl);
+		writel(val | data->peri_wakeup_toggle, data->peri_wakeup_ctl);
+	} else {
+		/* Disable wakeup interrupt, then clear pending status. */
+		val = readl(data->peri_wakeup_ctl);
+		writel(val & ~data->peri_wakeup_toggle, data->peri_wakeup_ctl);
+		val = readl(data->peri_wakeup_ctl);
+		writel((val & ~data->peri_wakeup_mask) | data->peri_wakeup_val,
+		       data->peri_wakeup_ctl);
+		val = readl(data->peri_wakeup_ctl);
+		writel(val & ~data->peri_wakeup_mask, data->peri_wakeup_ctl);
+	}
+}
+
+static irqreturn_t mtk8250_hub_wakeup_irq_handler(int irq, void *dev_id)
+{
+	struct mtk8250_data *data = dev_id;
+
+	if (!data)
+		return IRQ_NONE;
+
+	/* Mask and clear hardware wakeup IRQ immediately in top half. */
+	mtk8250_set_wakeup_irq(data, false);
+	return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t mtk8250_hub_wakeup_irq_thread(int irq, void *dev_id)
+{
+	struct mtk8250_data *data = dev_id;
+
+	mutex_lock(&data->hub_wakeup_lock);
+	if (atomic_read(&data->hub_wakeup_state) == 0) {
+		if (atomic_read(&data->hub_uart_state) == MTK_UART_STATE_SUSPENDING) {
+			mtk8250_set_wakeup_irq(data, true);
+			mutex_unlock(&data->hub_wakeup_lock);
+			return IRQ_HANDLED;
+		}
+		atomic_set(&data->hub_wakeup_state, 1);
+	}
+	mutex_unlock(&data->hub_wakeup_lock);
+
+	return IRQ_HANDLED;
+}
+
+static int mtk8250_uart_polling_resume_state(struct mtk8250_data *data)
+{
+	int cnt = MTK_UART_POLLING_RESUME_CNT;
+
+	while (cnt--) {
+		if (atomic_read(&data->hub_uart_state) != MTK_UART_STATE_SUSPENDING)
+			return 0;
+		usleep_range(1000, 1500);
+	}
+
+	return -ETIMEDOUT;
+}
+
 int mtk8250_uart_hub_dev0_set_tx_request(struct tty_struct *tty)
 {
-	if (!mtk8250_hub_port(tty))
+	struct uart_port *port = mtk8250_hub_port(tty);
+	struct mtk8250_data *data;
+	int ret;
+
+	if (!port)
 		return -ENODEV;
 
-	return UARTHUB_dev0_set_tx_request();
+	data = port->private_data;
+	if (data->hub_support_wakeup) {
+		mutex_lock(&data->hub_wakeup_lock);
+		if (atomic_read(&data->hub_wakeup_state) == 0) {
+			mtk8250_set_wakeup_irq(data, false);
+			atomic_set(&data->hub_wakeup_state, 1);
+		}
+		mutex_unlock(&data->hub_wakeup_lock);
+	}
+
+	ret = UARTHUB_dev0_set_tx_request();
+	if (ret)
+		return ret;
+
+	return mtk8250_uart_polling_resume_state(data);
 }
 
 int mtk8250_uart_hub_dev0_clear_rx_request(struct tty_struct *tty)
 {
 	struct uart_port *port = mtk8250_hub_port(tty);
+	struct mtk8250_data *data;
 	unsigned int empty;
 	int ret;
 
 	if (!port)
 		return -ENODEV;
+
+	data = port->private_data;
+	if (!data->hub_support_wakeup) {
+		mtk8250_clear_wakeup(data);
+	} else if (atomic_read(&data->hub_wakeup_state) == 0) {
+		return -EALREADY;
+	}
+
 	ret = read_poll_timeout(port->ops->tx_empty, empty, empty & TIOCSER_TEMT,
-				10, 10000, false, port);
+				10, 50000, false, port);
+	if (ret)
+		dev_warn_ratelimited(port->dev,
+				     "UART hub TX drain timed out before clearing RX req (%d)\n",
+				     ret);
+
+	ret = UARTHUB_dev0_clear_rx_request();
 	if (ret)
 		return ret;
 
-	return UARTHUB_dev0_clear_rx_request();
+	if (data->hub_support_wakeup) {
+		mutex_lock(&data->hub_wakeup_lock);
+		mtk8250_set_wakeup_irq(data, true);
+		atomic_set(&data->hub_wakeup_state, 0);
+		mutex_unlock(&data->hub_wakeup_lock);
+	}
+
+	return 0;
 }
 #endif
 
@@ -417,16 +587,18 @@ static int mtk8250_startup(struct uart_port *port)
 		guard(uart_port_lock_irqsave)(port);
 
 		port->tx_dma_shutdown = false;
+#if IS_ENABLED(CONFIG_MTK_UARTHUB) && defined(CONFIG_SERIAL_8250_DMA)
+		if (data->hub_baud && up->dma) {
+			/* APDMA owns RX; keep 8250 RX/modem/XOFF IRQs masked in HW. */
+			up->ier &= ~(UART_IER_RDI | UART_IER_RLSI |
+				     UART_IER_MSI | MTK_UART_IER_XOFFI);
+			serial_out(up, UART_IER, up->ier);
+		}
+#endif
 	}
 #if IS_ENABLED(CONFIG_MTK_UARTHUB)
 	if (ret && data->hub_baud)
 		UARTHUB_close();
-#ifdef CONFIG_SERIAL_8250_DMA
-	if (!ret && data->hub_baud && up->dma) {
-		/* APDMA owns RX; do not enable the generic 8250 RX IRQs. */
-		up->ier &= ~(UART_IER_RDI | UART_IER_RLSI);
-	}
-#endif
 #endif
 	return ret;
 }
@@ -450,8 +622,17 @@ static void mtk8250_shutdown(struct uart_port *port)
 
 	serial8250_do_shutdown(port);
 #if IS_ENABLED(CONFIG_MTK_UARTHUB)
-	if (data->hub_baud)
+	if (data->hub_baud) {
 		UARTHUB_close();
+		if (data->hub_support_wakeup) {
+			mutex_lock(&data->hub_wakeup_lock);
+			mtk8250_set_wakeup_irq(data, true);
+			atomic_set(&data->hub_wakeup_state, 0);
+			mutex_unlock(&data->hub_wakeup_lock);
+		} else {
+			mtk8250_clear_wakeup(data);
+		}
+	}
 #endif
 
 	if (irq >= 0)
@@ -516,8 +697,8 @@ static void mtk8250_hub_set_flow_ctrl(struct uart_8250_port *up, int mode,
 		mtk8250_enable_intrs(up, MTK_UART_IER_CTSI | MTK_UART_IER_RTSI);
 		break;
 	case MTK_UART_FC_SW:
-		mtk8250_disable_intrs(up, MTK_UART_IER_CTSI | MTK_UART_IER_RTSI);
-		mtk8250_enable_intrs(up, MTK_UART_IER_XOFFI);
+		mtk8250_disable_intrs(up, MTK_UART_IER_XOFFI |
+			MTK_UART_IER_CTSI | MTK_UART_IER_RTSI);
 		dev_info_ratelimited(up->port.dev,
 			"UART hub SW flow: EFR=%#x escape=%#x enable=%#x XON/XOFF=%#x/%#x,%#x/%#x\n",
 			efr, serial_in(up, MTK_UART_ESCAPE_DAT),
@@ -756,6 +937,20 @@ mtk8250_set_termios(struct uart_port *port, struct ktermios *termios,
 	else
 		mtk8250_set_flow_ctrl(up, mode);
 
+#ifdef CONFIG_SERIAL_8250_DMA
+	if (up->dma && !uart_console(port)) {
+		unsigned int tmo = 8;
+
+		while (tmo--) {
+			if (serial_in(up, UART_IIR) & UART_IIR_NO_INT)
+				break;
+		}
+		up->ier &= ~(UART_IER_RDI | UART_IER_RLSI |
+			     UART_IER_MSI | MTK_UART_IER_XOFFI);
+		serial_out(up, UART_IER, up->ier);
+	}
+#endif
+
 	if (uart_console(port))
 		up->port.cons->cflag = termios->c_cflag;
 
@@ -769,10 +964,18 @@ static int __maybe_unused mtk8250_runtime_suspend(struct device *dev)
 {
 	struct mtk8250_data *data = dev_get_drvdata(dev);
 	struct uart_8250_port *up = serial8250_get_port(data->line);
+	int dbg;
+
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+	if (data->hub_baud)
+		return 0;
+#endif
 
 	/* wait until UART in idle status */
-	while
-		(serial_in(up, MTK_UART_DEBUG0));
+	if (read_poll_timeout_atomic(serial_in, dbg, !dbg, 10, 10000, false,
+				     up, MTK_UART_DEBUG0))
+		dev_warn_ratelimited(dev, "UART runtime suspend idle timeout (DEBUG0=%#x)\n",
+				     dbg);
 
 	clk_disable_unprepare(data->uart_clk);
 	clk_disable_unprepare(data->bus_clk);
@@ -783,6 +986,11 @@ static int __maybe_unused mtk8250_runtime_suspend(struct device *dev)
 static int __maybe_unused mtk8250_runtime_resume(struct device *dev)
 {
 	struct mtk8250_data *data = dev_get_drvdata(dev);
+
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+	if (data->hub_baud)
+		return 0;
+#endif
 
 	clk_prepare_enable(data->bus_clk);
 	clk_prepare_enable(data->uart_clk);
@@ -835,6 +1043,68 @@ static int mtk8250_probe_hub_reset(struct device *dev, struct mtk8250_data *data
 	data->hub_reset_bit = set[1];
 	return 0;
 }
+
+static int mtk8250_probe_hub_wakeup(struct platform_device *pdev,
+				    struct mtk8250_data *data)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np = dev->of_node;
+	u32 wakeup_cfg[4], wakeup_sta, wakeup_en = 0;
+	int irq, ret;
+
+	mutex_init(&data->hub_wakeup_lock);
+	data->hub_wakeup_irq = -EINVAL;
+	atomic_set(&data->hub_wakeup_state, 0);
+	atomic_set(&data->hub_uart_state, MTK_UART_STATE_DEFAULT);
+
+	of_property_read_u32(np, "wakeup-irq-support", &wakeup_en);
+	data->hub_support_wakeup = !!wakeup_en;
+
+	if (!of_property_present(np, "peri-wakeup"))
+		return 0;
+
+	ret = of_property_read_u32_array(np, "peri-wakeup", wakeup_cfg,
+					 ARRAY_SIZE(wakeup_cfg));
+	if (ret)
+		return ret;
+
+	ret = of_property_read_u32(np, "peri-wakeup-sta", &wakeup_sta);
+	if (ret)
+		return ret;
+
+	data->peri_wakeup_ctl = devm_ioremap(dev, wakeup_cfg[0], 0x10);
+	if (!data->peri_wakeup_ctl)
+		return -ENOMEM;
+
+	data->peri_wakeup_sta = devm_ioremap(dev, wakeup_sta, 0x10);
+	if (!data->peri_wakeup_sta)
+		return -ENOMEM;
+
+	data->peri_wakeup_mask = wakeup_cfg[1];
+	data->peri_wakeup_val = wakeup_cfg[2];
+	data->peri_wakeup_toggle = wakeup_cfg[3];
+
+	if (!data->hub_support_wakeup)
+		return 0;
+
+	irq = platform_get_irq_optional(pdev, 1);
+	if (irq < 0)
+		return 0;
+
+	data->hub_wakeup_irq = irq;
+	mtk8250_set_wakeup_irq(data, false);
+	ret = devm_request_threaded_irq(dev, irq, mtk8250_hub_wakeup_irq_handler,
+					mtk8250_hub_wakeup_irq_thread,
+					IRQF_TRIGGER_NONE | IRQF_SHARED,
+					dev_name(dev), data);
+	if (ret) {
+		data->hub_wakeup_irq = -EINVAL;
+		return dev_err_probe(dev, ret,
+				     "failed to request UART hub wakeup IRQ %d\n", irq);
+	}
+
+	return 0;
+}
 #endif
 
 static int mtk8250_probe_of(struct platform_device *pdev, struct uart_port *p,
@@ -882,6 +1152,9 @@ static int mtk8250_probe_of(struct platform_device *pdev, struct uart_port *p,
 			ret = mtk8250_probe_hub_reset(&pdev->dev, data);
 			if (ret)
 				return dev_err_probe(&pdev->dev, ret, "invalid UART HUB PERI reset\n");
+			ret = mtk8250_probe_hub_wakeup(pdev, data);
+			if (ret)
+				return dev_err_probe(&pdev->dev, ret, "invalid UART HUB wakeup config\n");
 			p->set_divisor = mtk8250_hub_set_divisor;
 		}
 	}
@@ -897,6 +1170,7 @@ static int mtk8250_probe_of(struct platform_device *pdev, struct uart_port *p,
 			return -ENOMEM;
 
 		data->dma->fn = mtk8250_dma_filter;
+		data->dma->rx_dma = mtk8250_uart_rx_dma;
 		data->dma->rx_size = MTK_UART_RX_SIZE;
 		data->dma->tx_check_cookie = true;
 		data->dma->rxconf.src_maxburst = MTK_UART_RX_TRIGGER;
@@ -972,7 +1246,22 @@ static int mtk8250_probe(struct platform_device *pdev)
 	if (data->line < 0)
 		return data->line;
 
-	data->rx_wakeup_irq = platform_get_irq_optional(pdev, 1);
+	{
+		u32 wakeup_irq = 0;
+
+		of_property_read_u32(pdev->dev.of_node, "wakeup-irq-support",
+				     &wakeup_irq);
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+		if (data->hub_baud || wakeup_irq)
+			data->rx_wakeup_irq = platform_get_irq_optional(pdev, 2);
+		else
+#else
+		if (wakeup_irq)
+			data->rx_wakeup_irq = platform_get_irq_optional(pdev, 2);
+		else
+#endif
+			data->rx_wakeup_irq = platform_get_irq_optional(pdev, 1);
+	}
 
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
@@ -998,6 +1287,10 @@ static int __maybe_unused mtk8250_suspend(struct device *dev)
 	int irq = data->rx_wakeup_irq;
 	int err;
 
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+	if (data->hub_baud)
+		atomic_set(&data->hub_uart_state, MTK_UART_STATE_SUSPENDING);
+#endif
 	serial8250_suspend_port(data->line);
 
 	pinctrl_pm_select_sleep_state(dev);
@@ -1009,9 +1302,24 @@ static int __maybe_unused mtk8250_suspend(struct device *dev)
 				irq, err);
 			pinctrl_pm_select_default_state(dev);
 			serial8250_resume_port(data->line);
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+			if (data->hub_baud)
+				atomic_set(&data->hub_uart_state, MTK_UART_STATE_RESUMED);
+#endif
 			return err;
 		}
 	}
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+	data->hub_wakeup_wake_enabled = false;
+	if (data->hub_baud && data->hub_wakeup_irq >= 0) {
+		err = enable_irq_wake(data->hub_wakeup_irq);
+		if (err)
+			dev_warn(dev, "failed to enable wake on hub wakeup IRQ %d: %d\n",
+				 data->hub_wakeup_irq, err);
+		else
+			data->hub_wakeup_wake_enabled = true;
+	}
+#endif
 
 	return 0;
 }
@@ -1021,11 +1329,21 @@ static int __maybe_unused mtk8250_resume(struct device *dev)
 	struct mtk8250_data *data = dev_get_drvdata(dev);
 	int irq = data->rx_wakeup_irq;
 
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+	if (data->hub_wakeup_wake_enabled && data->hub_wakeup_irq >= 0) {
+		disable_irq_wake(data->hub_wakeup_irq);
+		data->hub_wakeup_wake_enabled = false;
+	}
+#endif
 	if (irq >= 0)
 		disable_irq_wake(irq);
 	pinctrl_pm_select_default_state(dev);
 
 	serial8250_resume_port(data->line);
+#if IS_ENABLED(CONFIG_MTK_UARTHUB)
+	if (data->hub_baud)
+		atomic_set(&data->hub_uart_state, MTK_UART_STATE_RESUMED);
+#endif
 
 	return 0;
 }

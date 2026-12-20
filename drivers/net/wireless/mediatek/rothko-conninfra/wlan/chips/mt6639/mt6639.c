@@ -14,6 +14,9 @@
 #ifdef MT6639
 
 #include "precomp.h"
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+#include <linux/soc/mediatek/mtk-pcie.h>
+#endif
 #include "mt6639.h"
 #include "coda/mt6639/cb_ckgen_top.h"
 #include "coda/mt6639/cb_infra_misc0.h"
@@ -2839,19 +2842,92 @@ static uint32_t mt6639_ccif_get_fw_log_read_pointer(struct ADAPTER *ad,
 	return u4Value;
 }
 
+static bool mt6639_reset_needs_bt(struct ADAPTER *ad)
+{
+	return fgIsBusAccessFailed || fgIsMcuOff || ad->fgIsFwOwn ||
+		ad->rAcpiState == ACPI_STATE_D3
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+		|| READ_ONCE(ad->prGlueInfo->rHifInfo.fgPciSuspending)
+		|| ad->prGlueInfo->rHifInfo.fgPciOwnPending
+#endif
+		;
+}
+
 static int32_t mt6639_ccif_trigger_fw_assert(struct ADAPTER *ad)
 {
-	HAL_MCR_WR(ad,
-		CONN_BUS_CR_VON_CONN_INFRA_PCIE2AP_REMAP_WF_1_BA_ADDR,
-		0x18051803);
-	HAL_MCR_WR(ad,
-		AP2WF_CONN_INFRA_ON_CCIF4_AP2WF_PCCIF_TCHNUM_ADDR,
-		SW_INT_SUBSYS_RESET);
+#if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
+	if (mt6639_reset_needs_bt(ad)) {
+		int ret, end_ret;
 
+		ret = connv3_hif_dbg_start(CONNV3_DRV_TYPE_WIFI,
+			CONNV3_DRV_TYPE_BT);
+		if (ret)
+			return ret;
+		/* Keep the same assert command, but deliver it over the live BT bus. */
+		ret = 0;
+		if (!kalDevRegWriteViaBT(ad->prGlueInfo,
+			CONN_BUS_CR_VON_CONN_INFRA_PCIE2AP_REMAP_WF_1_BA_ADDR,
+			0x18051803) ||
+		    !kalDevRegWriteViaBT(ad->prGlueInfo,
+			AP2WF_CONN_INFRA_ON_CCIF4_AP2WF_PCCIF_TCHNUM_ADDR,
+			SW_INT_SUBSYS_RESET))
+			ret = -EIO;
+		end_ret = connv3_hif_dbg_end(CONNV3_DRV_TYPE_WIFI,
+			CONNV3_DRV_TYPE_BT);
+		return ret ? ret : end_ret;
+	}
+#endif
+	if (!kalDevRegWrite(ad->prGlueInfo,
+		CONN_BUS_CR_VON_CONN_INFRA_PCIE2AP_REMAP_WF_1_BA_ADDR,
+		0x18051803) ||
+	    !kalDevRegWrite(ad->prGlueInfo,
+		AP2WF_CONN_INFRA_ON_CCIF4_AP2WF_PCCIF_TCHNUM_ADDR,
+		SW_INT_SUBSYS_RESET))
+		return -EIO;
 	return 0;
 }
 
-u_int8_t mt6639_is_ap2conn_off_readable(struct ADAPTER *ad)
+static u_int8_t mt6639_readable_reg_read(struct ADAPTER *ad,
+	uint32_t reg, uint32_t *value, u_int8_t via_bt)
+{
+	u_int8_t ret;
+
+	if (via_bt) {
+#if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
+		ret = kalDevRegReadViaBT(ad->prGlueInfo, reg, value);
+#else
+		ret = FALSE;
+#endif
+	} else {
+		ret = kalDevRegRead(ad->prGlueInfo, reg, value);
+	}
+	if (!ret)
+		DBGLOG(HAL, ERROR, "Readable check read failed: reg=0x%x BT=%u\n",
+			reg, via_bt);
+	return ret;
+}
+
+static u_int8_t mt6639_readable_reg_write(struct ADAPTER *ad,
+	uint32_t reg, uint32_t value, u_int8_t via_bt)
+{
+	u_int8_t ret;
+
+	if (via_bt) {
+#if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
+		ret = kalDevRegWriteViaBT(ad->prGlueInfo, reg, value);
+#else
+		ret = FALSE;
+#endif
+	} else {
+		ret = kalDevRegWrite(ad->prGlueInfo, reg, value);
+	}
+	if (!ret)
+		DBGLOG(HAL, ERROR, "Readable check write failed: reg=0x%x BT=%u\n",
+			reg, via_bt);
+	return ret;
+}
+
+u_int8_t mt6639_is_ap2conn_off_readable(struct ADAPTER *ad, u_int8_t via_bt)
 {
 #define MAX_POLLING_COUNT		4
 
@@ -2865,12 +2941,13 @@ u_int8_t mt6639_is_ap2conn_off_readable(struct ADAPTER *ad)
 			return FALSE;
 		}
 
-		HAL_MCR_WR(ad,
-			   CONN_DBG_CTL_CONN_INFRA_BUS_CLK_DETECT_ADDR,
-			   BIT(0));
-		HAL_MCR_RD(ad,
-			   CONN_DBG_CTL_CONN_INFRA_BUS_CLK_DETECT_ADDR,
-			   &value);
+		if (!mt6639_readable_reg_write(ad,
+			CONN_DBG_CTL_CONN_INFRA_BUS_CLK_DETECT_ADDR,
+			BIT(0), via_bt) ||
+		    !mt6639_readable_reg_read(ad,
+			CONN_DBG_CTL_CONN_INFRA_BUS_CLK_DETECT_ADDR,
+			&value, via_bt))
+			return FALSE;
 		if ((value & BIT(1)) && (value & BIT(3)))
 			break;
 
@@ -2878,9 +2955,9 @@ u_int8_t mt6639_is_ap2conn_off_readable(struct ADAPTER *ad)
 		kalMdelay(1);
 	}
 
-	HAL_MCR_RD(ad,
-		   CONN_CFG_IP_VERSION_IP_VERSION_ADDR,
-		   &value);
+	if (!mt6639_readable_reg_read(ad,
+		CONN_CFG_IP_VERSION_IP_VERSION_ADDR, &value, via_bt))
+		return FALSE;
 	if (value != MT6639_CONNINFRA_VERSION_ID &&
 	    value != MT6639_CONNINFRA_VERSION_ID_E2) {
 		DBGLOG(HAL, ERROR,
@@ -2889,9 +2966,9 @@ u_int8_t mt6639_is_ap2conn_off_readable(struct ADAPTER *ad)
 		return FALSE;
 	}
 
-	HAL_MCR_RD(ad,
-		   CONN_DBG_CTL_CONN_INFRA_BUS_TIMEOUT_IRQ_ADDR,
-		   &value);
+	if (!mt6639_readable_reg_read(ad,
+		CONN_DBG_CTL_CONN_INFRA_BUS_TIMEOUT_IRQ_ADDR, &value, via_bt))
+		return FALSE;
 	if ((value & BITS(0, 9)) == 0x3FF)
 		DBGLOG(HAL, ERROR,
 			"Conninfra bus hang irq status: 0x%08x\n",
@@ -2900,13 +2977,14 @@ u_int8_t mt6639_is_ap2conn_off_readable(struct ADAPTER *ad)
 	return TRUE;
 }
 
-u_int8_t mt6639_is_conn2wf_readable(struct ADAPTER *ad)
+u_int8_t mt6639_is_conn2wf_readable(struct ADAPTER *ad, u_int8_t via_bt)
 {
 	uint32_t value = 0;
 
-	HAL_MCR_RD(ad,
-		   CONN_BUS_CR_ADDR_CONN2SUBSYS_0_AHB_GALS_DBG_ADDR,
-		   &value);
+	if (!mt6639_readable_reg_read(ad,
+		CONN_BUS_CR_ADDR_CONN2SUBSYS_0_AHB_GALS_DBG_ADDR,
+		&value, via_bt))
+		return FALSE;
 	if ((value & BIT(26)) != 0x0) {
 		DBGLOG(HAL, ERROR,
 			"conn2wf sleep protect: 0x%08x\n",
@@ -2914,9 +2992,9 @@ u_int8_t mt6639_is_conn2wf_readable(struct ADAPTER *ad)
 		return FALSE;
 	}
 
-	HAL_MCR_RD(ad,
-		   WF_TOP_CFG_IP_VERSION_ADDR,
-		   &value);
+	if (!mt6639_readable_reg_read(ad,
+		WF_TOP_CFG_IP_VERSION_ADDR, &value, via_bt))
+		return FALSE;
 	if (value != MT6639_WF_VERSION_ID) {
 		DBGLOG(HAL, ERROR,
 			"WF ver id: 0x%08x\n",
@@ -2924,16 +3002,17 @@ u_int8_t mt6639_is_conn2wf_readable(struct ADAPTER *ad)
 		return FALSE;
 	}
 
-	HAL_MCR_RD(ad,
-		   CONN_DBG_CTL_WF_MCUSYS_INFRA_VDNR_GEN_DEBUG_CTRL_AO_BUS_TIMEOUT_IRQ_ADDR,
-		   &value);
+	if (!mt6639_readable_reg_read(ad,
+		CONN_DBG_CTL_WF_MCUSYS_INFRA_VDNR_GEN_DEBUG_CTRL_AO_BUS_TIMEOUT_IRQ_ADDR,
+		&value, via_bt))
+		return FALSE;
 	if ((value & BIT(0)) != 0x0) {
 		DBGLOG(HAL, WARN,
 			"WF mcusys bus hang irq status: 0x%08x\n",
 			value);
-		HAL_MCR_RD(ad,
-			   CONN_DBG_CTL_CONN_INFRA_BUS_TIMEOUT_IRQ_ADDR,
-			   &value);
+		if (!mt6639_readable_reg_read(ad,
+			CONN_DBG_CTL_CONN_INFRA_BUS_TIMEOUT_IRQ_ADDR, &value, via_bt))
+			return FALSE;
 		if (value == 0x100)
 			DBGLOG(HAL, INFO,
 				"Skip conn_infra_vdnr timeout irq.\n");
@@ -3467,7 +3546,11 @@ static int32_t mt6639_trigger_fw_assert(struct ADAPTER *prAdapter)
 {
 	int32_t ret = 0;
 
-	ccif_trigger_fw_assert(prAdapter);
+	ret = ccif_trigger_fw_assert(prAdapter);
+	if (ret) {
+		DBGLOG(HAL, ERROR, "FW assert delivery failed: %d\n", ret);
+		return ret;
+	}
 
 #if CFG_WMT_RESET_API_SUPPORT
 	ret = reset_wait_for_trigger_completion();
@@ -3596,7 +3679,7 @@ static int mt6639_CheckBusHang(void *priv, uint8_t rst_enable)
 	struct CHIP_DBG_OPS *debug_ops = NULL;
 	u_int8_t readable = FALSE;
 
-	if (fgIsBusAccessFailed) {
+	if (mt6639_reset_needs_bt(ad)) {
 		readable = FALSE;
 		goto exit;
 	}
@@ -3610,8 +3693,8 @@ static int mt6639_CheckBusHang(void *priv, uint8_t rst_enable)
 	if (readable == FALSE)
 		goto exit;
 
-	if (mt6639_is_ap2conn_off_readable(ad) &&
-	    mt6639_is_conn2wf_readable(ad))
+	if (mt6639_is_ap2conn_off_readable(ad, FALSE) &&
+	    mt6639_is_conn2wf_readable(ad, FALSE))
 		readable = TRUE;
 	else
 		readable = FALSE;
@@ -3629,7 +3712,29 @@ static void mt6639_CheckMcuOff(struct ADAPTER *ad)
 		return;
 	}
 
-	HAL_MCR_RD(ad, 0x1F5014, &u4RegVal);
+#if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
+	if (mt6639_reset_needs_bt(ad)) {
+		int ret, end_ret;
+
+		ret = connv3_hif_dbg_start(CONNV3_DRV_TYPE_WIFI,
+			CONNV3_DRV_TYPE_BT);
+		if (ret) {
+			DBGLOG(HAL, ERROR, "MCU-off BT start failed: %d\n", ret);
+			return;
+		}
+		/* 0x1f5014 is a BAR offset; BT requires its chip address. */
+		ret = kalDevRegReadViaBT(ad->prGlueInfo, 0x70025014, &u4RegVal);
+		end_ret = connv3_hif_dbg_end(CONNV3_DRV_TYPE_WIFI,
+			CONNV3_DRV_TYPE_BT);
+		if (!ret || end_ret) {
+			DBGLOG(HAL, ERROR, "MCU-off BT read/end failed: %d/%d\n",
+				ret, end_ret);
+			return;
+		}
+	} else
+#endif
+	if (!kalDevRegRead(ad->prGlueInfo, 0x1F5014, &u4RegVal))
+		return;
 
 	if ((u4RegVal & BITS(12, 13)) == BITS(12, 13)) {
 		DBGLOG(HAL, INFO, "MCU off, 0x1F5014=0x%08x\n", u4RegVal);
@@ -3695,6 +3800,7 @@ int mt6639PowerDumpStart(void *priv_data, unsigned int force_dump)
 	struct GLUE_INFO *glue = priv_data;
 	struct ADAPTER *ad = glue->prAdapter;
 	uint32_t u4Val = 0;
+	int ret = 1;
 
 	if (ad == NULL) {
 		DBGLOG(REQ, ERROR, "prAdapter is NULL!\n");
@@ -3702,15 +3808,15 @@ int mt6639PowerDumpStart(void *priv_data, unsigned int force_dump)
 	}
 
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-	if (!glue->u4ReadyFlag || fgIsBusAccessFailed || mtk_pcie_wait_link_ready(0))
+	if (!down_read_trylock(&glue->rHifInfo.rPciSuspendLock))
 		return 1;
-	u4Val = (mtk_pcie_dump_link_info(0) & GENMASK(4, 0)) << 24;
-#else
-	if (pcie_vir_addr && glue->u4ReadyFlag)
-		u4Val = readl(pcie_vir_addr + 0x150);
-	else
-		return 1;
+	if (READ_ONCE(glue->rHifInfo.fgPciSuspending))
+		goto out_unlock;
 #endif
+	if (!glue->u4ReadyFlag || fgIsBusAccessFailed)
+		goto out_unlock;
+	/* Link registers live behind the root port's sleep-protect window. */
+	u4Val = (mtk_pcie_dump_link_info(0) & GENMASK(4, 0)) << 24;
 
 	if (force_dump == TRUE) {
 		DBGLOG(REQ, INFO, "wlan_power_dump_start force_dump\n");
@@ -3723,10 +3829,11 @@ int mt6639PowerDumpStart(void *priv_data, unsigned int force_dump)
 		if (ad->fgIsFwOwn == TRUE) {
 			DBGLOG(REQ, ERROR,
 				"wlan_power_dump_start end: driver own fail!\n");
-			return 1;
+			goto out_unlock;
 		}
 
-		return 0;
+		ret = 0;
+		goto out_unlock;
 
 	} else {
 		u4Val = ((u4Val & 0x1F000000) >> 24);
@@ -3739,18 +3846,23 @@ int mt6639PowerDumpStart(void *priv_data, unsigned int force_dump)
 			if (ad->fgWiFiInSleepyState == TRUE)
 				ad->fgWiFiInSleepyState = FALSE;
 
-
 			if (ad->fgIsFwOwn == TRUE) {
 				DBGLOG(REQ, ERROR,
 					"wlan_power_dump_start end: driver own fail!\n");
-				return 1;
+				goto out_unlock;
 			}
-			return 0;
+			ret = 0;
+			goto out_unlock;
 		}
 
-		return 1;
+		goto out_unlock;
 	}
 
+out_unlock:
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	up_read(&glue->rHifInfo.rPciSuspendLock);
+#endif
+	return ret;
 }
 
 int mt6639PowerDumpEnd(void *priv_data)

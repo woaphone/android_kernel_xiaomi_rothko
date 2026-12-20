@@ -10,6 +10,7 @@
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
+#include <linux/rothko_metis.h>
 #include <linux/interrupt.h>
 #include <linux/kthread.h>
 #include <linux/irq_work.h>
@@ -1184,6 +1185,7 @@ void fpsgo_delete_render_info(int pid,
 	fpsgo_base2fbt_item_del(data->p_blc, data->dep_arr, data);
 	data->p_blc = NULL;
 	data->dep_arr = NULL;
+	fpsgo_ux_reset(data);
 
 	if (fpsgo_base_is_finished(data))
 		delete = 1;
@@ -1622,6 +1624,7 @@ void fpsgo_delete_oldest_fps_control_pid_info(void)
 	if (!min_iter)
 		return;
 
+	metis_game_control(min_iter->pid, false);
 	rb_erase(&min_iter->entry, &fps_control_pid_info_tree);
 	kfree(min_iter);
 	total_fps_control_pid_info_num--;
@@ -1643,8 +1646,11 @@ struct fps_control_pid_info *fpsgo_search_and_add_fps_control_pid(int pid, int f
 			p = &(*p)->rb_left;
 		else if (pid > tmp->pid)
 			p = &(*p)->rb_right;
-		else
+		else {
+			if (force)
+				metis_game_control(pid, true);
 			return tmp;
+		}
 	}
 
 	if (!force)
@@ -1660,6 +1666,7 @@ struct fps_control_pid_info *fpsgo_search_and_add_fps_control_pid(int pid, int f
 	rb_link_node(&tmp->entry, parent, p);
 	rb_insert_color(&tmp->entry, &fps_control_pid_info_tree);
 	total_fps_control_pid_info_num++;
+	metis_game_control(pid, true);
 
 	if (total_fps_control_pid_info_num > FPSGO_MAX_TREE_SIZE)
 		fpsgo_delete_oldest_fps_control_pid_info();
@@ -1678,6 +1685,7 @@ void fpsgo_delete_fpsgo_control_pid(int pid)
 	if (!data)
 		return;
 
+	metis_game_control(data->pid, false);
 	rb_erase(&data->entry, &fps_control_pid_info_tree);
 	kfree(data);
 	total_fps_control_pid_info_num--;
@@ -2048,6 +2056,7 @@ void fpsgo_clear(void)
 		iter->p_blc = NULL;
 		iter->dep_arr = NULL;
 		n = rb_first(&render_pid_tree);
+		fpsgo_ux_reset(iter);
 
 		if (fpsgo_base_is_finished(iter))
 			delete = 1;

@@ -840,6 +840,10 @@ static int mt6373_regulator_probe(struct platform_device *pdev)
 			dev_info(&pdev->dev, "skip registering %s\n", info->desc.name);
 			continue;
 		}
+		if ((info->desc.id == MT6373_ID_VBUCK4_UFS) && !(val & 0x1)) {
+			dev_info(&pdev->dev, "skip registering %s\n", info->desc.name);
+			continue;
+		}
 
 		rdev = devm_regulator_register(&pdev->dev, &info->desc, &config);
 		if (IS_ERR(rdev)) {

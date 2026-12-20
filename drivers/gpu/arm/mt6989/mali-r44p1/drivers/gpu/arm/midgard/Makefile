@@ -203,10 +203,28 @@ ifeq ($(BUILD_RULE),OOT)
     endif ## mt6989 ##
 endif
 
-# MT6989 built-in builds need the same L2 power handshakes as OOT builds.
 ifeq ($(CONFIG_MTK_GPU_MT6989_SUPPORT),y)
+    ifeq ($(CONFIG_MALI_DEVFREQ),y)
+        CONFIG_MALI_MTK_DEVFREQ_GOVERNOR := y
+        CONFIG_MALI_MTK_DEVFREQ_THERMAL := y
+        ccflags-y += -I$(srctree)/drivers/devfreq
+    endif
     CONFIG_MALI_MTK_ACP_DSU_REQ := y
+    CONFIG_MALI_MTK_PAGE_TABLE_CLUSTERING := y
+    ccflags-y += -I$(srctree)/drivers/gpu/drm/mediatek/mt6989/include
     CONFIG_MALI_MTK_MFG2_BACKDOOR := y
+    CONFIG_MALI_MTK_IDLE_HYSTERESIS_TIME := y
+    CONFIG_MALI_MTK_GLB_PWROFF_TIMEOUT := y
+    CONFIG_MALI_MTK_AUTOSUSPEND_DELAY := y
+    CONFIG_MALI_MTK_ADAPTIVE_POWER_POLICY := y
+    CONFIG_MALI_MTK_CROSS_QUEUE_SYNC_RECOVERY := y
+    CONFIG_MALI_MTK_CSG_ERROR_HANDLING := y
+    CONFIG_MALI_MTK_SCHEDULER_KTHREAD_PATCH := y
+    CONFIG_MALI_MTK_PROTECTED_PATCH := y
+    CONFIG_MALI_MTK_GPU_DVFS_ASYNC := y
+    CONFIG_MALI_MTK_TIMEOUT_REDUCE := y
+    CONFIG_MALI_MTK_TIMEOUT_RESET := y
+    CONFIG_MALI_MTK_JIT_RECLAIM_ANTITHRASHING := y
 endif
 
 # make $(src) as absolute path if it is not already, by prefixing $(srctree)
@@ -341,13 +359,13 @@ ccflags-y += \
     -I$(srctree)/include/linux \
     -I$(srctree)/drivers/staging/android \
     -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/trusted_mem/public \
-    -I$(DEVICE_MODULES_PATH)/drivers/dma-buf/heaps \
+    -I$(srctree)/drivers/dma-buf/heaps/mt6989 \
     -I$(KO_CODE_PATH) \
     -I$(KO_CODE_PATH)/platform/$(MALI_PLATFORM_DIR) \
     -I$(KO_CODE_PATH)/../../../base \
     -I$(KO_CODE_PATH)/../../../../include
 ifeq ($(CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE), y)
-ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/slbc
+ccflags-y += -I$(srctree)/drivers/gpu/drm/mediatek/mt6989/vendor/drivers/misc/mediatek/slbc
 endif
 
 subdir-ccflags-y += $(ccflags-y)

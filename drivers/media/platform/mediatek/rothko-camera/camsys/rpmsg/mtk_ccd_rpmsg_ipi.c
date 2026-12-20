@@ -201,6 +201,7 @@ int ccd_worker_read(struct mtk_ccd *ccd,
 		if (CCD_DEBUG)
 			dev_dbg(ccd->dev, "src ept is not ready\n");
 		mutex_unlock(&mtk_subdev->endpoints_lock);
+		ret = 0;
 		goto err_put;
 	}
 	kref_get(&srcmdev->rpdev.ept->refcount);
@@ -237,27 +238,32 @@ int ccd_worker_read(struct mtk_ccd *ccd,
 		return -ENODATA;
 	}
 
-	if (atomic_read(&mept->ccd_cmd_sent) <= 0) {
-		dev_info(ccd->dev, "warn. no cmd pending\n");
-		goto err_ret;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&mept->pending_sendq.queue_lock, flags);
+		if (list_empty(&mept->pending_sendq.queue)) {
+			spin_unlock_irqrestore(&mept->pending_sendq.queue_lock, flags);
+			dev_info(ccd->dev, "warn. no cmd pending\n");
+			ret = -EAGAIN;
+			goto err_ret;
+		}
+		ccd_params = list_first_entry(&mept->pending_sendq.queue,
+					      struct mtk_ccd_params,
+					      list_entry);
+		list_del(&ccd_params->list_entry);
+		atomic_dec(&mept->ccd_cmd_sent);
+		spin_unlock_irqrestore(&mept->pending_sendq.queue_lock, flags);
 	}
-
-	spin_lock(&mept->pending_sendq.queue_lock);
-	ccd_params = list_first_entry(&mept->pending_sendq.queue,
-				      struct mtk_ccd_params,
-				      list_entry);
-	list_del(&ccd_params->list_entry);
-	spin_unlock(&mept->pending_sendq.queue_lock);
-
-	atomic_dec(&mept->ccd_cmd_sent);
 
 	memcpy(read_obj, &ccd_params->worker_obj, sizeof(*read_obj));
 	kfree(ccd_params);
+	ret = 0;
 err_ret:
 	kref_put(&mept->ept.refcount, __ept_release);
 err_put:
 	put_device(&srcmdev->rpdev.dev);
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ccd_worker_read);
 

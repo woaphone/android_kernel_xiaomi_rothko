@@ -1141,9 +1141,9 @@ char *strtok_r(char *s, const char *delim, char **last);
 #endif
 
 #if CFG_MTK_ANDROID_WMT
-#define _kalRequestFirmware request_firmware
+#define _kalRequestFirmware firmware_request_nowarn
 #else
-#define _kalRequestFirmware request_firmware
+#define _kalRequestFirmware firmware_request_nowarn
 #endif
 #define kal_init_completion(rComp)  init_completion(rComp)
 

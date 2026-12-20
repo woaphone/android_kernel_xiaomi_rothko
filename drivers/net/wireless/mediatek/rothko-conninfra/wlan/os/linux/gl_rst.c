@@ -140,7 +140,6 @@ u_int8_t fgIsDrvTriggerWholeChipReset;
 enum COREDUMP_SOURCE_TYPE g_Coredump_source;
 u_int8_t fgIsRstPreventFwOwn;
 uint8_t g_IsNeedWaitAERDump;
-static uint8_t g_IsL0p5toL0Reset;
 #endif
 
 /*******************************************************************************
@@ -671,6 +670,9 @@ uint32_t glResetTrigger(struct ADAPTER *prAdapter,
 #endif
 #if defined(_HIF_PCIE)
 	u_int8_t fgPcieVoting = FALSE;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+	bool fgDiagNoPcie = false;
+#endif
 #endif
 
 	if (!g_IsWholeChipRst && g_IsNeedWaitAERDump)
@@ -729,16 +731,6 @@ uint32_t glResetTrigger(struct ADAPTER *prAdapter,
 
 	KAL_WAKE_LOCK(NULL, rst->trigger_wakelock);
 
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-	if (fgIsBusAccessFailed && eResetReason == RST_PCIE_NOT_READY) {
-		/* The in-band dump and firmware assert need a live endpoint. */
-		if (!glIsL0Resetting())
-			glResetWholeChipResetTrigger("WLAN PCIe link unavailable");
-		glResetCleanResetFlag();
-		goto exit;
-	}
-#endif
-
 	if (prAdapter) {
 		prChipInfo = prAdapter->chip_info;
 		prBusInfo = prChipInfo->bus_info;
@@ -753,11 +745,33 @@ uint32_t glResetTrigger(struct ADAPTER *prAdapter,
 		}
 #endif
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		/* Preserve the fault context even if the BT SOP clears its own flags. */
+		fgDiagNoPcie = fgIsBusAccessFailed || fgIsMcuOff ||
+			prAdapter->fgIsFwOwn ||
+			prAdapter->prGlueInfo->rHifInfo.fgPciOwnPending ||
+			READ_ONCE(prAdapter->prGlueInfo->rHifInfo.fgPciSuspending);
+#endif
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+		if (!fgDiagNoPcie && prDbgOps && prDbgOps->dumpBusHangCr)
+			prDbgOps->dumpBusHangCr(prAdapter);
+		else if (prDbgOps)
+			DBGLOG(HAL, INFO,
+			       "skip bus-hang dump: FW-own/PCIe-pending, diagnostics deferred\n");
+#else
 		if (prDbgOps && prDbgOps->dumpBusHangCr)
 			prDbgOps->dumpBusHangCr(prAdapter);
+#endif
 
-		prAdapter->u4HifDbgFlag |= DEG_HIF_DEFAULT_DUMP;
-		halPrintHifDbgInfo(prAdapter);
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		if (fgDiagNoPcie)
+			DBGLOG(HAL, INFO, "Reset diagnostics use BT/SCP; PCIe HIF dump deferred\n");
+		else
+#endif
+		{
+			prAdapter->u4HifDbgFlag |= DEG_HIF_DEFAULT_DUMP;
+			halPrintHifDbgInfo(prAdapter);
+		}
 	}
 
 #if IS_ENABLED(CFG_SUPPORT_CONNAC1X)
@@ -796,14 +810,14 @@ uint32_t glResetTrigger(struct ADAPTER *prAdapter,
 						 u4RstFlag,
 						 pucFile,
 						 u4Line,
-						 ret != -ETIMEDOUT);
+						 ret == 0);
 		if (status == WLAN_STATUS_SUCCESS) {
 			rst_evt_send = WLAN_STATUS_SUCCESS;
 			goto exit;
 		}
 	}
 
-	if (ret == -ETIMEDOUT)
+	if (ret)
 		kalSetRstEvent(FALSE);
 	else
 		kalSetRstEvent(TRUE);
@@ -1605,6 +1619,9 @@ static u_int8_t glResetMsgHandler(enum ENUM_RST_MSG MsgBody)
 		wifi_rst.rst_data = RESET_SUCCESS;
 		mtk_wifi_reset_main(&wifi_rst, FALSE);
 		glResetOnEndUpdateFlag(FALSE);
+#if defined(_HIF_PCIE)
+		mtk_clear_aer_triggered();
+#endif
 #if WLAN_INCLUDE_SYS
 		sysHangRecoveryReport();
 #endif
@@ -1623,7 +1640,7 @@ bool glRstCheckRstCriteria(void)
 	 * for those cases which need to trigger whole chip reset
 	 * when fgIsResetting = TRUE
 	 */
-	if (g_IsSubsysRstOverThreshold || g_IsWfsysBusHang)
+	if (READ_ONCE(g_IsSubsysRstOverThreshold) || READ_ONCE(g_IsWfsysBusHang))
 		return FALSE;
 	else
 		return TRUE;
@@ -1715,7 +1732,12 @@ int glRstwlanPreWholeChipReset(enum consys_drv_type type, char *reason)
 		kalSetRstEvent(FALSE);
 	}
 	g_isWaitRstOffComp = TRUE;
-	wait_for_completion(&g_RstOffComp);
+	if (!wait_for_completion_timeout(&g_RstOffComp,
+						MSEC_TO_JIFFIES(10000))) {
+		DBGLOG(INIT, ERROR,
+		       "RstOff completion timeout after 10000 ms\n");
+		WRITE_ONCE(g_isWaitRstOffComp, FALSE);
+	}
 	DBGLOG(INIT, INFO, "Wi-Fi is off successfully.\n");
 
 exit:
@@ -1737,7 +1759,10 @@ int glRstwlanPostWholeChipReset(void)
 	}
 	glRstSetRstEndEvent();
 	DBGLOG(INIT, INFO, "Wait Wi-Fi state recover.\n");
-	wait_for_completion(&g_RstOnComp);
+	if (!wait_for_completion_timeout(&g_RstOnComp,
+						MSEC_TO_JIFFIES(10000)))
+		DBGLOG(INIT, ERROR,
+		       "RstOn completion timeout after 10000 ms\n");
 
 	DBGLOG(INIT, INFO,
 		"Leave glRstwlanPostWholeChipReset (%d).\n",
@@ -1767,14 +1792,25 @@ int wlan_pre_whole_chip_rst_v3(enum connv3_drv_type drv,
 		kalMsleep(100);
 	}
 
-	while (kalIsResetOnEnd()) {
-		DBGLOG(REQ, WARN, "wifi driver is resetting\n");
-		kalMsleep(100);
-		if (g_IsL0p5toL0Reset == TRUE) {
-			DBGLOG(INIT, INFO,
-				"This L0 reset is converted from L0.5 reset");
-			g_IsL0p5toL0Reset = FALSE;
-			break;
+	/* Both escalation paths hand this reset to connv3 before dispatch. */
+	{
+		int wait_cnt = 0;
+
+		while (kalIsResetOnEnd() &&
+		       (glRstCheckRstCriteria() ||
+			!READ_ONCE(fgIsDrvTriggerWholeChipReset))) {
+			if (wait_cnt >= 100) {
+				DBGLOG(REQ, ERROR,
+					"wait subsys reset end timeout (10s), force whole-chip reset\n");
+				glResetOnEndUpdateFlag(FALSE);
+				break;
+			}
+			if ((wait_cnt % 10) == 0)
+				DBGLOG(REQ, WARN,
+					"waiting subsys reset end (%d/100)\n",
+					wait_cnt);
+			wait_cnt++;
+			kalMsleep(100);
 		}
 	}
 
@@ -1825,12 +1861,25 @@ int wlan_pre_whole_chip_rst_v3(enum connv3_drv_type drv,
 		g_IsWholeChipRst = TRUE;
 		g_isWaitRstOffComp = TRUE;
 		kalSetRstEvent(FALSE);
-		wait_for_completion(&g_RstOffComp);
+		if (!wait_for_completion_timeout(&g_RstOffComp,
+						MSEC_TO_JIFFIES(10000))) {
+		DBGLOG(INIT, ERROR,
+		       "RstOff completion timeout after 10000 ms\n");
+		WRITE_ONCE(g_isWaitRstOffComp, FALSE);
+	}
 		goto exit;
 	}
 #endif
 	if (glRstCheckRstCriteria()) {
+		uint32_t u4WaitCnt = 0;
+
 		while (kalIsResetOnEnd()) {
+			if (++u4WaitCnt > 100) {
+				DBGLOG(REQ, ERROR,
+				       "wait kalIsResetOnEnd timeout after 10000 ms\n");
+				glResetOnEndUpdateFlag(FALSE);
+				break;
+			}
 			DBGLOG(REQ, WARN, "wifi driver is resetting\n");
 			kalMsleep(100);
 		}
@@ -1843,22 +1892,38 @@ int wlan_pre_whole_chip_rst_v3(enum connv3_drv_type drv,
 			goto exit;
 		}
 
+		WRITE_ONCE(g_isWaitRstOffComp, TRUE);
 		if (GL_DEFAULT_RESET_TRIGGER(prGlueInfo->prAdapter,
-				RST_WHOLE_CHIP_TRIGGER) != WLAN_STATUS_SUCCESS)
+				RST_WHOLE_CHIP_TRIGGER) != WLAN_STATUS_SUCCESS) {
+			WRITE_ONCE(g_isWaitRstOffComp, FALSE);
 			goto exit;
+		}
 	} else {
+		uint32_t u4WaitCnt = 0;
+
 		while (kalIsResetOnEnd() &&
-				fgIsDrvTriggerWholeChipReset == FALSE) {
+				!READ_ONCE(fgIsDrvTriggerWholeChipReset)) {
+			if (++u4WaitCnt > 100) {
+				DBGLOG(REQ, ERROR,
+				       "wait kalIsResetOnEnd timeout after 10000 ms\n");
+				glResetOnEndUpdateFlag(FALSE);
+				break;
+			}
 			DBGLOG(REQ, WARN, "Wi-Fi driver is resetting\n");
 			kalMsleep(100);
 		}
 		g_IsWholeChipRst = TRUE;
 
+		WRITE_ONCE(g_isWaitRstOffComp, TRUE);
 		kalSetRstEvent(TRUE);
 	}
 
-	g_isWaitRstOffComp = TRUE;
-	wait_for_completion(&g_RstOffComp);
+	if (!wait_for_completion_timeout(&g_RstOffComp,
+						MSEC_TO_JIFFIES(10000))) {
+		DBGLOG(INIT, ERROR,
+		       "RstOff completion timeout after 10000 ms\n");
+		WRITE_ONCE(g_isWaitRstOffComp, FALSE);
+	}
 exit:
 	fgIsDrvTriggerWholeChipReset = FALSE;
 
@@ -1880,14 +1945,21 @@ int wlan_post_whole_chip_rst_v3(void)
 		glResetUpdateL0Flag(FALSE);
 		g_IsWholeChipRst = FALSE;
 		fgIsBusAccessFailed = FALSE;
+#if defined(_HIF_PCIE)
+		mtk_clear_aer_triggered();
+#endif
 		DBGLOG(REQ, WARN, "wifi driver is off now\n");
 		return 0;
 	}
 #endif
 
+	WRITE_ONCE(fgIsDrvTriggerWholeChipReset, FALSE);
 	DBGLOG(INIT, INFO, "wlan_post_whole_chip_rst_v3 start\n");
 
 	fgIsBusAccessFailed = FALSE;
+#if defined(_HIF_PCIE)
+	mtk_clear_aer_triggered();
+#endif
 	glRstSetRstEndEvent();
 
 	return 0;
@@ -1953,7 +2025,12 @@ int wlan_pre_whole_chip_rst_v2(enum consys_drv_type drv,
 	}
 
 	g_isWaitRstOffComp = TRUE;
-	wait_for_completion(&g_RstOffComp);
+	if (!wait_for_completion_timeout(&g_RstOffComp,
+						MSEC_TO_JIFFIES(10000))) {
+		DBGLOG(INIT, ERROR,
+		       "RstOff completion timeout after 10000 ms\n");
+		WRITE_ONCE(g_isWaitRstOffComp, FALSE);
+	}
 exit:
 	fgIsDrvTriggerWholeChipReset = FALSE;
 
@@ -2074,9 +2151,10 @@ void glResetWholeChipResetTrigger(char *pcReason)
 	if (!prAdapter)
 		DBGLOG(INIT, WARN, "prAdapter is NULL\n");
 	DBGLOG(INIT, WARN, "dumpViaBt: %u, prGlueInfo->u4ReadyFlag %u\n",
-		dumpViaBt, prGlueInfo->u4ReadyFlag);
+		dumpViaBt, prGlueInfo ? prGlueInfo->u4ReadyFlag : 0);
 #endif
 
+	WRITE_ONCE(fgIsDrvTriggerWholeChipReset, TRUE);
 #if (CFG_SUPPORT_CONNINFRA == 1)
 	ret = conninfra_trigger_whole_chip_rst(CONNDRV_TYPE_WIFI, pcReason);
 #elif IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
@@ -2086,12 +2164,16 @@ void glResetWholeChipResetTrigger(char *pcReason)
 #endif
 
 	DBGLOG(INIT, INFO, "ret: %d\n", ret);
-	if (ret == 0) {
-		fgIsDrvTriggerWholeChipReset = TRUE;
+#if CFG_MTK_WIFI_CONNV3_SUPPORT
+	if (ret == 1) /* The in-progress reset will run the same callbacks. */
+		return;
+#endif
+	if (!ret) {
 		dump_stack();
 	} else {
+		WRITE_ONCE(fgIsDrvTriggerWholeChipReset, FALSE);
 		glResetUpdateL0Flag(FALSE);
-		g_IsNeedWaitAERDump = FALSE;
+		glResetCleanResetFlag();
 	}
 }
 
@@ -2126,7 +2208,6 @@ void glResetSubsysRstProcedure(struct RESET_STRUCT *rst,
 			/* dump host cr */
 			if (debug_ops && debug_ops->dumpBusHangCr)
 				debug_ops->dumpBusHangCr(prAdapter);
-			fgIsDrvTriggerWholeChipReset = TRUE;
 			glSetRstReasonString(
 				"fw detect bus hang");
 			glResetWholeChipResetTrigger(g_reason);
@@ -2181,12 +2262,10 @@ void glResetSubsysRstProcedure(struct RESET_STRUCT *rst,
 			g_SubsysRstCnt = 1;
 		} else {
 			/*g_SubsysRstCnt > 3, < 30 sec, do whole chip reset */
-			g_IsSubsysRstOverThreshold = TRUE;
+			WRITE_ONCE(g_IsSubsysRstOverThreshold, TRUE);
 			/*coredump is done, no need do again*/
-			fgIsDrvTriggerWholeChipReset = TRUE;
 			glSetRstReasonString(
 				"subsys reset more than 3 times");
-			g_IsL0p5toL0Reset = TRUE;
 			glResetWholeChipResetTrigger(g_reason);
 		}
 	} else {
@@ -2319,7 +2398,6 @@ int wlan_reset_thread_main(void *data)
 				DBGLOG(INIT, INFO,
 					"WF reset count = %d.\n",
 					g_SubsysRstCnt);
-				g_IsL0p5toL0Reset = FALSE;
 				glResetSubsysRstProcedure(rst,
 							 &rNowTs,
 							 &rLastTs);

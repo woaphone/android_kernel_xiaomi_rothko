@@ -205,3 +205,8 @@ config MALI_MTK_MEMTRACK
     bool "MT6989 Mali memtrack ABI"
     depends on MALI_MIDGARD
     default y
+
+config MALI_MTK_SLC_ALL_CACHE_MODE
+    bool "MT6989 Mali SLC all-cache mode (PBHA + SLBC GID)"
+    depends on MALI_MIDGARD
+    default y if MTK_GPU_MT6989_SUPPORT

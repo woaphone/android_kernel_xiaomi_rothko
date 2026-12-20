@@ -268,7 +268,7 @@ EXPORT_SYMBOL_GPL(mtk_dma_contig_memops);
 int mtk_dma_contig_set_max_seg_size(struct device *dev, unsigned int size)
 {
 	if (!dev->dma_parms) {
-		dev->dma_parms = kzalloc(sizeof(*dev->dma_parms), GFP_KERNEL);
+		dev->dma_parms = devm_kzalloc(dev, sizeof(*dev->dma_parms), GFP_KERNEL);
 		if (!dev->dma_parms)
 			return -ENOMEM;
 	}
@@ -283,14 +283,10 @@ EXPORT_SYMBOL_GPL(mtk_dma_contig_set_max_seg_size);
  * mtk_dma_contig_clear_max_seg_size() - release resources for DMA parameters
  * @dev:	device for configuring DMA parameters
  *
- * This function releases resources allocated to configure DMA parameters
- * (see vb2_dma_contig_set_max_seg_size() function). It should be called from
- * device drivers on driver remove.
+ * On Linux 6.18 platform_device embeds dma_parms directly; do not kfree it.
  */
 void mtk_dma_contig_clear_max_seg_size(struct device *dev)
 {
-	kfree(dev->dma_parms);
-	dev->dma_parms = NULL;
 }
 EXPORT_SYMBOL_GPL(mtk_dma_contig_clear_max_seg_size);
 

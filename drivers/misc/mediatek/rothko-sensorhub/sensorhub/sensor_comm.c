@@ -34,6 +34,8 @@ static void sensor_comm_notify_handler(int id, void *data, unsigned int len)
 	struct sensor_comm_notify *notify = data;
 	struct sensor_notify_handle *handle = NULL;
 
+	if (sizeof(*notify) != len)
+		return;
 	crc = tiny_crc8((uint8_t *)notify, offsetof(typeof(*notify), crc8));
 	if (notify->crc8 != crc) {
 		pr_err("unrecognized packet %u %u %u %u %u %u\n",
@@ -41,8 +43,6 @@ static void sensor_comm_notify_handler(int id, void *data, unsigned int len)
 			notify->length, notify->crc8, crc);
 		return;
 	}
-	if (sizeof(*notify) != len)
-		return;
 	if (notify->command >= MAX_SENS_COMM_NOTIFY_CMD)
 		return;
 	handle = &sens_notify_handle[notify->command];

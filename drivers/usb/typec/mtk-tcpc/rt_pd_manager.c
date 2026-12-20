@@ -13,6 +13,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/alarmtimer.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -42,7 +43,169 @@ struct rt_pd_manager_data {
 	struct usb_pd_identity *partner_identity;
 	struct typec_mux **mux;
 	struct rpmd_notifier_block *pd_nb;
+	unsigned int nr_notifiers;
+	int wd0_level;
+	bool manual_cc;
+	ktime_t cc_deadline;
+	struct alarm cc_alarm;
+	struct delayed_work cc_timeout_work;
 };
+
+/* MiCharge exposes the manual CC policy of type_c_port0 on the battery. */
+static DEFINE_MUTEX(otg_ui_lock);
+static struct rt_pd_manager_data *otg_ui_port;
+
+static u8 cc_role(struct rt_pd_manager_data *rpmd, bool manual)
+{
+	struct tcpc_device *tcpc = rpmd->tcpc[0];
+	bool automatic;
+
+	if (manual)
+		return TYPEC_ROLE_DRP;
+	automatic = rpmd->wd0_level < 0 ?
+		!!(tcpc->tcpc_flags & TCPC_FLAGS_WD0_INITIAL_HIGH) :
+		!!rpmd->wd0_level;
+	return automatic ? rpmd->role_def[0] : TYPEC_ROLE_SNK;
+}
+
+static void set_cc_timeout(struct rt_pd_manager_data *rpmd, bool start)
+{
+	alarm_cancel(&rpmd->cc_alarm);
+	rpmd->cc_deadline = 0;
+	if (start) {
+		rpmd->cc_deadline = ktime_add(ktime_get_boottime(), ktime_set(600, 0));
+		alarm_start(&rpmd->cc_alarm, rpmd->cc_deadline);
+	}
+}
+
+static void cc_timeout_work(struct work_struct *work)
+{
+	struct rt_pd_manager_data *rpmd = container_of(to_delayed_work(work),
+						      struct rt_pd_manager_data, cc_timeout_work);
+	int ret;
+
+	mutex_lock(&otg_ui_lock);
+	if (rpmd == otg_ui_port && rpmd->manual_cc && rpmd->cc_deadline &&
+	    !ktime_before(ktime_get_boottime(), rpmd->cc_deadline)) {
+		ret = tcpm_typec_set_unattached_role(rpmd->tcpc[0], cc_role(rpmd, false));
+		if (ret == -EBUSY)
+			ret = tcpm_typec_change_role_postpone(rpmd->tcpc[0],
+							      cc_role(rpmd, false), true);
+		if (ret == -EAGAIN) {
+			/* The controller is coming up. Retry the expired request while awake. */
+			mod_delayed_work(system_freezable_wq, &rpmd->cc_timeout_work, HZ);
+		} else if (!ret) {
+			rpmd->manual_cc = false;
+		} else {
+			dev_err(rpmd->dev, "cannot expire manual CC request: %d\n", ret);
+		}
+		if (ret != -EAGAIN)
+			rpmd->cc_deadline = 0;
+	}
+	mutex_unlock(&otg_ui_lock);
+}
+
+static void cc_alarm_expired(struct alarm *alarm, ktime_t now)
+{
+	struct rt_pd_manager_data *rpmd = container_of(alarm, struct rt_pd_manager_data, cc_alarm);
+
+	mod_delayed_work(system_freezable_wq, &rpmd->cc_timeout_work, 0);
+}
+
+static ssize_t otg_ui_support_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	bool supported;
+
+	mutex_lock(&otg_ui_lock);
+	supported = !!otg_ui_port;
+	mutex_unlock(&otg_ui_lock);
+	return sysfs_emit(buf, "%d\n", supported);
+}
+static DEVICE_ATTR_RO(otg_ui_support);
+
+static ssize_t cid_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct tcpc_device *tcpc;
+	int cid = -ENODEV;
+
+	mutex_lock(&otg_ui_lock);
+	if (otg_ui_port) {
+		bool wd0 = false;
+		bool attached;
+
+		tcpc = otg_ui_port->tcpc[0];
+		if (tcpc->tcpc_flags & TCPC_FLAGS_FLOATING_GROUND)
+			wd0 = otg_ui_port->wd0_level < 0 ?
+			      !!(tcpc->tcpc_flags & TCPC_FLAGS_WD0_INITIAL_HIGH) :
+			      !!otg_ui_port->wd0_level;
+		tcpci_lock_typec(tcpc);
+		attached = tcpc->typec_attach_old != TYPEC_UNATTACHED ||
+			   tcpc->typec_attach_new != TYPEC_UNATTACHED;
+		tcpci_unlock_typec(tcpc);
+		cid = wd0 || attached;
+	}
+	mutex_unlock(&otg_ui_lock);
+	return cid < 0 ? cid : sysfs_emit(buf, "%d\n", cid);
+}
+static DEVICE_ATTR_RO(cid_status);
+
+static ssize_t cc_toggle_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	int enabled;
+
+	mutex_lock(&otg_ui_lock);
+	enabled = otg_ui_port ? otg_ui_port->manual_cc : -ENODEV;
+	mutex_unlock(&otg_ui_lock);
+	return enabled < 0 ? enabled : sysfs_emit(buf, "%d\n", enabled);
+}
+
+static ssize_t cc_toggle_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct rt_pd_manager_data *rpmd;
+	struct tcpc_device *tcpc;
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+	mutex_lock(&otg_ui_lock);
+	rpmd = otg_ui_port;
+	if (!rpmd) {
+		ret = -ENODEV;
+		goto out;
+	}
+	tcpc = rpmd->tcpc[0];
+	if (tcpc->bootmode == 8 || tcpc->bootmode == 9) {
+		ret = -EPERM;
+		goto out;
+	}
+	ret = tcpm_typec_set_unattached_role(tcpc, cc_role(rpmd, enable));
+	if (ret == -EBUSY)
+		ret = tcpm_typec_change_role_postpone(tcpc,
+						      cc_role(rpmd, enable), true);
+	if (!ret) {
+		rpmd->manual_cc = enable;
+		set_cc_timeout(rpmd, enable);
+	}
+out:
+	mutex_unlock(&otg_ui_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(cc_toggle);
+
+static struct attribute *rothko_otg_attrs[] = {
+	&dev_attr_otg_ui_support.attr,
+	&dev_attr_cid_status.attr,
+	&dev_attr_cc_toggle.attr,
+	NULL,
+};
+
+const struct attribute_group rothko_otg_attr_group = { .attrs = rothko_otg_attrs };
+#if IS_MODULE(CONFIG_GAUGE_MT6375)
+EXPORT_SYMBOL_GPL(rothko_otg_attr_group);
+#endif
 
 static int pd_tcp_notifier_call(struct notifier_block *nb,
 				unsigned long event, void *data)
@@ -90,6 +253,12 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 	case TCP_NOTIFY_TYPEC_STATE:
 		old_state = noti->typec_state.old_state;
 		new_state = noti->typec_state.new_state;
+		if (!idx && (old_state == TYPEC_UNATTACHED) != (new_state == TYPEC_UNATTACHED)) {
+			mutex_lock(&otg_ui_lock);
+			if (rpmd == otg_ui_port && rpmd->manual_cc)
+				set_cc_timeout(rpmd, new_state == TYPEC_UNATTACHED);
+			mutex_unlock(&otg_ui_lock);
+		}
 
 		if (old_state == TYPEC_UNATTACHED &&
 		    (new_state == TYPEC_ATTACHED_SNK ||
@@ -355,10 +524,17 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 #ifdef OPLUS_FEATURE_CHG_BASIC
 		break;
 #endif
-		tcpm_typec_change_role_postpone(rpmd->tcpc[idx],
-						noti->wd0_state.wd0 ?
-						rpmd->role_def[idx] :
-						TYPEC_ROLE_SNK, true);
+		if (rpmd->tcpc[idx]->bootmode == 8 || rpmd->tcpc[idx]->bootmode == 9)
+			break;
+		mutex_lock(&otg_ui_lock);
+		if (!idx)
+			rpmd->wd0_level = noti->wd0_state.wd0;
+		ret = tcpm_typec_change_role_postpone(rpmd->tcpc[idx],
+			idx ? (noti->wd0_state.wd0 ? rpmd->role_def[idx] : TYPEC_ROLE_SNK) :
+			cc_role(rpmd, rpmd->manual_cc), true);
+		mutex_unlock(&otg_ui_lock);
+		if (ret)
+			dev_err(rpmd->dev, "cannot apply WD0 CC policy: %d\n", ret);
 		break;
 	case TCP_NOTIFY_PS_CHANGE:
 		dev_dbg(rpmd->dev, "%s vbus_level = %d\n",
@@ -417,6 +593,19 @@ static int tcpc_typec_try_role(struct typec_port *port, int role)
 					       true);
 }
 
+/* Xiaomi charger UVDM replies require the PD initiator to be DFP. */
+static bool xiaomi_charger_needs_dfp(struct tcpc_device *tcpc)
+{
+	u32 vdos[VDO_MAX_NR];
+
+	if (tcpm_inquire_pd_power_role(tcpc) != PD_ROLE_SINK ||
+	    tcpm_inquire_pd_partner_inform(tcpc, vdos) != TCPM_SUCCESS)
+		return false;
+
+	/* Match the two charger VIDs accepted by mtk_pd_adapter. */
+	return PD_IDH_VID(vdos[0]) == 0x2717 || PD_IDH_VID(vdos[0]) == 0x2b01;
+}
+
 static int tcpc_typec_dr_set(struct typec_port *port, enum typec_data_role role)
 {
 	struct rt_pd_manager_data *rpmd = typec_get_drvdata(port);
@@ -439,6 +628,19 @@ static int tcpc_typec_dr_set(struct typec_port *port, enum typec_data_role role)
 	} else {
 		dev_notice(rpmd->dev, "%s invalid role\n", __func__);
 		return -EINVAL;
+	}
+
+	/*
+	 * Allow PD authentication without starting a USB host controller.
+	 * extcon still filters DFP notifications for charge-only partners.
+	 */
+	if (do_swap && role == TYPEC_HOST &&
+	    tcpm_inquire_pd_connected(rpmd->tcpc[idx]) &&
+	    !tcpm_inquire_usb_comm(rpmd->tcpc[idx]) &&
+	    !xiaomi_charger_needs_dfp(rpmd->tcpc[idx])) {
+		dev_info(rpmd->dev,
+			 "%s: peer has no USB comm, skip data swap\n", __func__);
+		return 0;
 	}
 
 	if (do_swap) {
@@ -620,22 +822,35 @@ out:
 
 static void rt_pd_manager_remove_helper(struct rt_pd_manager_data *rpmd)
 {
-	int i = 0, ret = 0;
+	int i, ret;
 
-	for (i = 0; i < rpmd->nr_port; i++) {
-		if (!rpmd->tcpc[i])
-			break;
-		if (IS_ERR(rpmd->typec_port[i]))
-			break;
-		typec_unregister_port(rpmd->typec_port[i]);
-		if (IS_ERR(rpmd->mux[i]))
-			break;
-		typec_mux_put(rpmd->mux[i]);
-		ret = unregister_tcp_dev_notifier(rpmd->tcpc[i],
-						  &rpmd->pd_nb[i].nb,
-						  TCP_NOTIFY_TYPE_ALL);
-		if (ret < 0)
-			break;
+	mutex_lock(&otg_ui_lock);
+	if (rpmd == otg_ui_port) {
+		otg_ui_port = NULL;
+		if (rpmd->manual_cc) {
+			ret = tcpm_typec_change_role_postpone(rpmd->tcpc[0],
+							      cc_role(rpmd, false), true);
+			if (ret)
+				dev_err(rpmd->dev, "cannot restore automatic CC policy: %d\n", ret);
+		}
+		rpmd->manual_cc = false;
+	}
+	mutex_unlock(&otg_ui_lock);
+	while (rpmd->nr_notifiers) {
+		i = --rpmd->nr_notifiers;
+		unregister_tcp_dev_notifier(rpmd->tcpc[i], &rpmd->pd_nb[i].nb,
+					    TCP_NOTIFY_TYPE_ALL);
+	}
+	alarm_cancel(&rpmd->cc_alarm);
+	cancel_delayed_work_sync(&rpmd->cc_timeout_work);
+	for (i = 0; i < rpmd->nr_port && rpmd->tcpc[i]; i++) {
+		if (!IS_ERR_OR_NULL(rpmd->partner[i]))
+			typec_unregister_partner(rpmd->partner[i]);
+		if (!IS_ERR_OR_NULL(rpmd->mux[i]))
+			typec_mux_put(rpmd->mux[i]);
+		if (!IS_ERR_OR_NULL(rpmd->typec_port[i]))
+			typec_unregister_port(rpmd->typec_port[i]);
+		put_device(&rpmd->tcpc[i]->dev);
 	}
 }
 
@@ -657,6 +872,9 @@ static int rt_pd_manager_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	rpmd->dev = &pdev->dev;
+	rpmd->wd0_level = -1;
+	alarm_init(&rpmd->cc_alarm, ALARM_BOOTTIME, cc_alarm_expired);
+	INIT_DELAYED_WORK(&rpmd->cc_timeout_work, cc_timeout_work);
 	ret = of_property_read_u32(np, "nr-port", &rpmd->nr_port);
 	if (ret < 0) {
 		dev_notice(rpmd->dev, "%s read nr-port property fail(%d)\n",
@@ -711,6 +929,12 @@ static int rt_pd_manager_probe(struct platform_device *pdev)
 				   __func__, i, ret);
 			goto out;
 		}
+		rpmd->nr_notifiers++;
+	}
+	if (rpmd->nr_port && of_machine_is_compatible("mediatek,MT6989")) {
+		mutex_lock(&otg_ui_lock);
+		otg_ui_port = rpmd;
+		mutex_unlock(&otg_ui_lock);
 	}
 	dev_info(rpmd->dev, "%s OK!!\n", __func__);
 

@@ -29,25 +29,25 @@
 #endif
 
 /* The switch of log message */
-#define TYPEC_INFO_ENABLE	1
-#define PE_EVENT_DBG_ENABLE	1
-#define PE_STATE_INFO_ENABLE	1
-#define TCPC_INFO_ENABLE	1
+#define TYPEC_INFO_ENABLE	0
+#define PE_EVENT_DBG_ENABLE	0
+#define PE_STATE_INFO_ENABLE	0
+#define TCPC_INFO_ENABLE	0
 #define TCPC_TIMER_DBG_ENABLE	0
-#define PE_INFO_ENABLE		1
+#define PE_INFO_ENABLE		0
 #define TCPC_DBG_ENABLE		0
 #define TCPC_DBG2_ENABLE	0
-#define DPM_INFO_ENABLE		1
+#define DPM_INFO_ENABLE		0
 #define DPM_INFO2_ENABLE	0
 #define DPM_DBG_ENABLE		0
 #define PD_ERR_ENABLE		1
 #define PE_DBG_ENABLE		0
 #define TYPEC_DBG_ENABLE	0
 
-#define DP_INFO_ENABLE		1
+#define DP_INFO_ENABLE		0
 #define DP_DBG_ENABLE		0
 
-#define TCPM_DBG_ENABLE		1
+#define TCPM_DBG_ENABLE		0
 
 #define TCPC_ENABLE_ANYMSG	\
 		((TCPC_DBG_ENABLE)|(TCPC_DBG2_ENABLE)|\
@@ -151,6 +151,7 @@ struct tcpc_desc {
 #define TCPC_FLAGS_FLOATING_GROUND		(1<<10)
 #define TCPC_FLAGS_WD_DUAL_PORT			(1<<11)
 #define TCPC_FLAGS_VBUS_SHORT_CC		(1<<12)
+#define TCPC_FLAGS_WD0_INITIAL_HIGH		BIT(13)
 
 #define TYPEC_CC_PULL(rp_lvl, res)	((rp_lvl & 0x03) << 3 | (res & 0x07))
 

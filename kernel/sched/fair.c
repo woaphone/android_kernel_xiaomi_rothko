@@ -55,6 +55,7 @@
 #include <uapi/linux/sched/types.h>
 
 #include "sched.h"
+#include <linux/rothko_metis.h>
 #include "stats.h"
 #include "autogroup.h"
 
@@ -4237,7 +4238,7 @@ static inline void update_cfs_group(struct sched_entity *se)
 }
 #endif /* !CONFIG_FAIR_GROUP_SCHED */
 
-static inline void cfs_rq_util_change(struct cfs_rq *cfs_rq, int flags)
+static inline void cfs_rq_util_change(struct cfs_rq *cfs_rq, bool blocked)
 {
 	struct rq *rq = rq_of(cfs_rq);
 
@@ -4256,7 +4257,10 @@ static inline void cfs_rq_util_change(struct cfs_rq *cfs_rq, int flags)
 		 *
 		 * See cpu_util_cfs().
 		 */
-		cpufreq_update_util(rq, flags);
+		if (blocked)
+			cpufreq_update_blocked_util(rq);
+		else
+			cpufreq_update_util(rq, 0);
 	}
 }
 
@@ -4944,7 +4948,7 @@ static void attach_entity_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 
 	add_tg_cfs_propagate(cfs_rq, se->avg.load_sum);
 
-	cfs_rq_util_change(cfs_rq, 0);
+	cfs_rq_util_change(cfs_rq, false);
 
 	trace_pelt_cfs_tp(cfs_rq);
 }
@@ -4976,7 +4980,7 @@ static void detach_entity_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 
 	add_tg_cfs_propagate(cfs_rq, -se->avg.load_sum);
 
-	cfs_rq_util_change(cfs_rq, 0);
+	cfs_rq_util_change(cfs_rq, false);
 
 	trace_pelt_cfs_tp(cfs_rq);
 }
@@ -4988,6 +4992,7 @@ static void detach_entity_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 #define SKIP_AGE_LOAD	0x2
 #define DO_ATTACH	0x4
 #define DO_DETACH	0x8
+#define UPDATE_BLOCKED	0x10
 
 /* Update task and its cfs_rq load average */
 static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
@@ -5027,7 +5032,7 @@ static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 		detach_entity_load_avg(cfs_rq, se);
 		update_tg_load_avg(cfs_rq);
 	} else if (decayed) {
-		cfs_rq_util_change(cfs_rq, 0);
+		cfs_rq_util_change(cfs_rq, flags & UPDATE_BLOCKED);
 
 		if (flags & UPDATE_TG)
 			update_tg_load_avg(cfs_rq);
@@ -8870,6 +8875,73 @@ unlock:
 	return target;
 }
 
+#ifdef ROTHKO_TASK_POLICY
+/* Called under pi_lock on wakeup. Only consider active, allowed CPUs.
+ * Keep EAS for ordinary workers and use it as the fallback for soft masks.
+ */
+static int metis_select_cpu(struct task_struct *p, int prev_cpu)
+{
+	u64 hints = READ_ONCE(metis_fbt(p));
+	unsigned long prefer = hints >> METIS_SOFT_SHIFT;
+	unsigned long util, best_spare = 0;
+	bool game = READ_ONCE(metis_game(p));
+	bool critical = hints & METIS_VVIP;
+	int best = -1, cpu;
+
+	if (!hints && !game && !READ_ONCE(metis_prefer(p)) &&
+	    !READ_ONCE(metis_vip(p)))
+		return -1;
+	if (!prefer && READ_ONCE(metis_prefer(p)))
+		prefer = metis_uid_mask(p);
+
+	util = task_util_est(p);
+	if (game) {
+		if (!strcmp(p->comm, "UnityMain") || !strcmp(p->comm, "GameThread"))
+			critical = true;
+		else if (!strncmp(p->comm, "UnityGfx", 8) ||
+			 !strncmp(p->comm, "RenderThread", 12) ||
+			 !strncmp(p->comm, "RHIThread", 9))
+			hints |= METIS_VIP;
+		else if (util >= capacity_of(prev_cpu) / 2)
+			hints |= METIS_LS;
+	}
+	if (READ_ONCE(metis_vip(p)))
+		hints |= METIS_VIP;
+	if (!critical && !prefer && !(hints & (METIS_VIP | METIS_LS)))
+		return -1;
+
+	/* Prefer idle fitting CPUs for latency-sensitive work. When the
+	 * selected cluster is saturated, let fair choose outside it.
+	 */
+	for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
+		unsigned long cap = capacity_of(cpu);
+		unsigned long load, spare;
+
+		if (prefer && !(prefer & BIT(cpu)))
+			continue;
+		if (!critical && !task_fits_cpu(p, cpu))
+			continue;
+		load = cpu_util_without(cpu, p) + cpu_util_rt(cpu_rq(cpu));
+		if (load >= cap)
+			continue;
+		spare = cap - load;
+		if (spare < util && !critical)
+			continue;
+		if (critical || (hints & METIS_VIP)) {
+			if (available_idle_cpu(cpu))
+				spare += SCHED_CAPACITY_SCALE;
+		} else if (!available_idle_cpu(cpu) && !prefer) {
+			continue;
+		}
+		if (spare > best_spare || (spare == best_spare && cpu == prev_cpu)) {
+			best_spare = spare;
+			best = cpu;
+		}
+	}
+	return best;
+}
+#endif
+
 /*
  * select_task_rq_fair: Select target runqueue for the waking task in domains
  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
@@ -8911,6 +8983,11 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 		    cpumask_test_cpu(cpu, p->cpus_ptr))
 			return cpu;
 
+#ifdef ROTHKO_TASK_POLICY
+		target_cpu = metis_select_cpu(p, prev_cpu);
+		if (target_cpu >= 0)
+			return target_cpu;
+#endif
 		if (!is_rd_overutilized(this_rq()->rd)) {
 			new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync);
 			if (new_cpu >= 0)
@@ -10231,7 +10308,7 @@ static bool __update_blocked_fair(struct rq *rq, bool *done)
 		/* Propagate pending load changes to the parent, if any: */
 		se = cfs_rq->tg->se[cpu];
 		if (se && !skip_blocked_update(se))
-			update_load_avg(cfs_rq_of(se), se, UPDATE_TG);
+			update_load_avg(cfs_rq_of(se), se, UPDATE_TG | UPDATE_BLOCKED);
 
 		/*
 		 * There can be a lot of idle CPU cgroups.  Don't let fully
@@ -10328,7 +10405,7 @@ static void sched_balance_update_blocked_averages(int cpu)
 
 	update_blocked_load_status(rq, !done);
 	if (decayed)
-		cpufreq_update_util(rq, 0);
+		cpufreq_update_blocked_util(rq);
 	rq_unlock_irqrestore(rq, &rf);
 }
 

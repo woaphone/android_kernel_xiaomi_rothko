@@ -132,8 +132,13 @@ static void mtk_battery_send_to_user(struct mtk_battery *gm,
 	struct sk_buff *skb;
 	struct nlmsghdr *nlh;
 	u32 pid = 0;
-	int size = reply_msg->fgd_data_len + FGD_NL_HDR_LEN;
-	int len = NLMSG_SPACE(size);
+	int size;
+	int len;
+
+	if (reply_msg->fgd_data_len > FGD_NL_MSG_MAX_LEN)
+		reply_msg->fgd_data_len = FGD_NL_MSG_MAX_LEN;
+	size = reply_msg->fgd_data_len + FGD_NL_HDR_LEN;
+	len = NLMSG_SPACE(size);
 	void *data;
 	int ret = -1;
 
@@ -222,8 +227,9 @@ static void fg_daemon_send_data(struct mtk_battery *gm,
 				struct fgd_cmd_param_t_custom),
 				prcv->total_size);
 			}
-			if ((prcv->idx + prcv->size) >
-				sizeof(struct fgd_cmd_param_t_custom)) {
+			if (prcv->size > DATA_SIZE ||
+				prcv->size > sizeof(struct fgd_cmd_param_t_custom) ||
+				prcv->idx > sizeof(struct fgd_cmd_param_t_custom) - prcv->size) {
 				bm_err("size is different %d size %d idx %d\n",
 					(int)sizeof(struct fgd_cmd_param_t_custom),
 					prcv->size, prcv->idx);
@@ -256,8 +262,9 @@ static void fg_daemon_send_data(struct mtk_battery *gm,
 				prcv->total_size);
 			}
 
-			if ((prcv->idx + prcv->size) >
-				sizeof(struct VersionControl)) {
+			if (prcv->size > DATA_SIZE ||
+				prcv->size > sizeof(struct VersionControl) ||
+				prcv->idx > sizeof(struct VersionControl) - prcv->size) {
 				bm_err("size is different %d size %d idx %d\n",
 					(int)sizeof(struct VersionControl),
 					prcv->size, prcv->idx);
@@ -339,8 +346,9 @@ static void fg_daemon_get_data(int cmd,
 	{
 		char *ptr;
 
-		if (prcv->idx + prcv->size >
-			sizeof(struct fuel_gauge_custom_data)) {
+		if (prcv->size > DATA_SIZE ||
+			prcv->size > sizeof(struct fuel_gauge_custom_data) ||
+			prcv->idx > sizeof(struct fuel_gauge_custom_data) - prcv->size) {
 			bm_err("%s size is different %d %d %d\n",
 			__func__,
 			(int)sizeof(
@@ -377,8 +385,9 @@ static void fg_daemon_get_data(int cmd,
 		{
 			char *ptr;
 
-			if (prcv->idx + prcv->size >
-				sizeof(struct fuel_gauge_table_custom_data)) {
+			if (prcv->size > DATA_SIZE ||
+				prcv->size > sizeof(struct fuel_gauge_table_custom_data) ||
+				prcv->idx > sizeof(struct fuel_gauge_table_custom_data) - prcv->size) {
 				bm_err("%s size is different %d %d %d\n",
 				__func__,
 				(int)sizeof(
@@ -2752,7 +2761,7 @@ static void mtk_battery_daemon_handler(struct mtk_battery *gm, void *nl_data,
 		signed int ptim_R_curr = 0, ptim_before = 0;
 		struct power_supply *psy_gauge;
 		struct power_supply *psy_bat;
-		union power_supply_propval val, ptim_val;
+		union power_supply_propval val = { 0 }, ptim_val = { 0 };
 
 
 		psy_gauge = gm->gauge->psy;
@@ -4359,21 +4368,43 @@ void mtk_battery_netlink_handler(struct sk_buff *skb)
 	int seq;
 	void *data;
 	struct nlmsghdr *nlh;
-	struct fgd_nl_msg_t *fgd_msg, *fgd_ret_msg;
-	int size = 0;
+	struct fgd_nl_msg_t *fgd_msg, *fgd_in_msg, *fgd_ret_msg;
+	size_t payload_len, alloc_size;
+	gfp_t gfp = in_interrupt() ? GFP_ATOMIC : GFP_KERNEL;
 	static struct mtk_battery *gm;
+
+	if (!skb)
+		return;
 
 	if (gm == NULL)
 		gm = get_mtk_battery();
+	if (gm == NULL)
+		return;
+
+	if (skb->len < NLMSG_HDRLEN + FGD_NL_HDR_LEN)
+		return;
 
 	nlh = (struct nlmsghdr *)skb->data;
+	if (nlh->nlmsg_len < NLMSG_HDRLEN + FGD_NL_HDR_LEN ||
+	    nlh->nlmsg_len > skb->len)
+		return;
+
+	payload_len = nlmsg_len(nlh);
 	pid = NETLINK_CREDS(skb)->pid;
 	uid = NETLINK_CREDS(skb)->uid;
 	seq = nlh->nlmsg_seq;
 
 	data = NLMSG_DATA(nlh);
-
 	fgd_msg = (struct fgd_nl_msg_t *)data;
+
+	if ((int)fgd_msg->fgd_data_len < 0 ||
+	    fgd_msg->fgd_data_len > FGD_NL_MSG_MAX_LEN ||
+	    payload_len < FGD_NL_HDR_LEN + (size_t)fgd_msg->fgd_data_len)
+		return;
+
+	if ((int)fgd_msg->fgd_ret_data_len < 0 ||
+	    fgd_msg->fgd_ret_data_len > FGD_NL_MSG_MAX_LEN)
+		return;
 
 	bm_debug("rcv:%d %d %d %d %d %d\n",
 		fgd_msg->nl_cmd,
@@ -4400,30 +4431,25 @@ void mtk_battery_netlink_handler(struct sk_buff *skb)
 		return;
 	}
 
-	size = fgd_msg->fgd_ret_data_len + FGD_NL_HDR_LEN;
+	fgd_in_msg = kvzalloc(sizeof(*fgd_in_msg), gfp);
+	if (!fgd_in_msg)
+		return;
+	memcpy(fgd_in_msg, data, min_t(size_t, payload_len, sizeof(*fgd_in_msg)));
+	fgd_in_msg->fgd_data[FGD_NL_MSG_MAX_LEN - 1] = '\0';
 
-	if (size > (PAGE_SIZE << 1))
-		fgd_ret_msg = vmalloc(size);
-	else {
-		if (in_interrupt())
-			fgd_ret_msg = kmalloc(size, GFP_ATOMIC);
-		else
-			fgd_ret_msg = kmalloc(size, GFP_KERNEL);
+	alloc_size = max_t(size_t, sizeof(struct fgd_nl_msg_t),
+			   (size_t)FGD_NL_HDR_LEN + fgd_in_msg->fgd_ret_data_len);
+	fgd_ret_msg = kvzalloc(alloc_size, gfp);
+	if (!fgd_ret_msg) {
+		kvfree(fgd_in_msg);
+		return;
 	}
 
-	if (fgd_ret_msg == NULL) {
-		if (size > PAGE_SIZE)
-			fgd_ret_msg = vmalloc(size);
-
-		if (fgd_ret_msg == NULL)
-			return;
-	}
-
-	memset(fgd_ret_msg, 0, size);
-	mtk_battery_daemon_handler(gm, data, fgd_ret_msg);
+	mtk_battery_daemon_handler(gm, fgd_in_msg, fgd_ret_msg);
 	mtk_battery_send_to_user(gm, seq, fgd_ret_msg);
 
 	kvfree(fgd_ret_msg);
+	kvfree(fgd_in_msg);
 }
 
 

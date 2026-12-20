@@ -1,3 +1,4 @@
+#include <linux/kthread.h>
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2016 MediaTek Inc.
@@ -47,48 +48,62 @@ static void handle_enc_init_msg(struct mtk_vcodec_dev *dev, struct venc_vcu_inst
 {
 	struct venc_vcu_ipi_msg_init *msg = data;
 	__u64 shmem_pa_start = (__u64)vcp_get_reserve_mem_phys(VENC_MEM_ID);
-	__u64 inst_offset = ((msg->vcu_inst_addr & 0x0FFFFFFF) - (shmem_pa_start & 0x0FFFFFFF));
+	__u64 shmem_va_start = (__u64)vcp_get_reserve_mem_virt(VENC_MEM_ID);
+	__u64 mem_size = (__u64)vcp_get_reserve_mem_size(VENC_MEM_ID);
+	__u64 inst_offset = ((msg->vcu_inst_addr - shmem_pa_start) & 0x0FFFFFFFULL);
 
 	if (vcu == NULL)
 		return;
+
+	if (!shmem_va_start || inst_offset >= mem_size ||
+	    sizeof(struct venc_vsi) > mem_size - inst_offset) {
+		mtk_vcodec_err(vcu, "invalid vcu_inst_addr 0x%llx (pa 0x%llx sz 0x%llx)",
+			       msg->vcu_inst_addr, shmem_pa_start, mem_size);
+		vcu->vsi = NULL;
+		vcu->inst_addr = 0;
+		return;
+	}
 
 	mtk_vcodec_debug(vcu, "+ venc_inst = 0x%lx, vcu_inst_addr = 0x%llx, id = %d",
 		(uintptr_t)msg->ap_inst_addr, msg->vcu_inst_addr, msg->msg_id);
 
 	vcu->inst_addr = msg->vcu_inst_addr;
-	vcu->vsi = (void *)((__u64)vcp_get_reserve_mem_virt(VENC_MEM_ID) + inst_offset);
+	vcu->vsi = (void *)(shmem_va_start + inst_offset);
 
-	dev->tf_info = (struct mtk_tf_info *)
-		((__u64)vcp_get_reserve_mem_virt(VENC_MEM_ID) + VENC_TF_INFO_OFFSET);
+	if (VENC_TF_INFO_OFFSET < mem_size &&
+	    sizeof(struct mtk_tf_info) <= mem_size - VENC_TF_INFO_OFFSET)
+		dev->tf_info = (struct mtk_tf_info *)(shmem_va_start + VENC_TF_INFO_OFFSET);
 }
 
 static void handle_query_cap_ack_msg(struct venc_vcu_ipi_query_cap_ack *msg)
 {
 	struct venc_vcu_inst *vcu = (struct venc_vcu_inst *)msg->ap_inst_addr;
 	void *data;
-	int size = 0;
+	size_t copy_size = 0;
 	__u64 shmem_pa_start = (__u64)vcp_get_reserve_mem_phys(VENC_MEM_ID);
-	__u64 data_offset = ((msg->vcu_data_addr & 0x0FFFFFFF) - (shmem_pa_start & 0x0FFFFFFF));
+	__u64 shmem_va_start = (__u64)vcp_get_reserve_mem_virt(VENC_MEM_ID);
+	__u64 mem_size = (__u64)vcp_get_reserve_mem_size(VENC_MEM_ID);
+	__u64 data_offset = ((msg->vcu_data_addr - shmem_pa_start) & 0x0FFFFFFFULL);
 
-	if (vcu == NULL)
+	if (vcu == NULL || !shmem_va_start || !msg->ap_data_addr || data_offset >= mem_size)
 		return;
 	mtk_vcodec_debug(vcu, "+ ap_inst_addr = 0x%lx, vcu_data_addr = 0x%llx, id = %d",
 		(uintptr_t)msg->ap_inst_addr, msg->vcu_data_addr, msg->id);
 
 	/* mapping vcp address to kernel virtual address */
-	data = (void *)((__u64)vcp_get_reserve_mem_virt(VENC_MEM_ID) + data_offset);
-	if (data == NULL)
-		return;
+	data = (void *)(shmem_va_start + data_offset);
 	switch (msg->id) {
 	case GET_PARAM_VENC_CAP_SUPPORTED_FORMATS:
-		size = sizeof(struct mtk_video_fmt);
-		memcpy((void *)msg->ap_data_addr, data,
-			size * MTK_MAX_ENC_CODECS_SUPPORT);
+		copy_size = sizeof(struct mtk_video_fmt) * MTK_MAX_ENC_CODECS_SUPPORT;
+		if (copy_size > mem_size - data_offset)
+			return;
+		memcpy((void *)msg->ap_data_addr, data, copy_size);
 		break;
 	case GET_PARAM_VENC_CAP_FRAME_SIZES:
-		size = sizeof(struct mtk_codec_framesizes);
-		memcpy((void *)msg->ap_data_addr, data,
-			size * MTK_MAX_ENC_CODECS_SUPPORT);
+		copy_size = sizeof(struct mtk_codec_framesizes) * MTK_MAX_ENC_CODECS_SUPPORT;
+		if (copy_size > mem_size - data_offset)
+			return;
+		memcpy((void *)msg->ap_data_addr, data, copy_size);
 		break;
 	default:
 		break;
@@ -434,18 +449,48 @@ static int handle_enc_get_bs_buf(struct venc_vcu_inst *vcu, void *data)
 	long timeout_jiff;
 	int ret = 1;
 
-	pbs_buf =  mtk_vcodec_get_bs(ctx);
-	timeout_jiff = msecs_to_jiffies(1000);
+	{
+		int retry_cnt = 0;
 
-	while (pbs_buf == NULL) {
-		ret = wait_event_interruptible_timeout(
-			vcu->ctx->bs_wq,
-			v4l2_m2m_num_dst_bufs_ready(vcu->ctx->m2m_ctx) > 0 ||
-				vcu->ctx->state == MTK_STATE_FLUSH,
-			timeout_jiff);
 		pbs_buf = mtk_vcodec_get_bs(ctx);
+		timeout_jiff = msecs_to_jiffies(1000);
+
+		while (pbs_buf == NULL) {
+			if (vcu->ctx->state == MTK_STATE_FLUSH ||
+			    vcu->ctx->state == MTK_STATE_ABORT ||
+			    vcu->abort || kthread_should_stop()) {
+				mtk_vcodec_err(vcu, "get_bs_buf aborted (state=%d abort=%d)",
+					       vcu->ctx->state, vcu->abort);
+				if (vsi)
+					vsi->venc.venc_bs_va = 0;
+				msg->bs_addr = 0;
+				msg->bs_size = 0;
+				return -EIO;
+			}
+			ret = wait_event_interruptible_timeout(
+				vcu->ctx->bs_wq,
+				v4l2_m2m_num_dst_bufs_ready(vcu->ctx->m2m_ctx) > 0 ||
+					vcu->ctx->state == MTK_STATE_FLUSH ||
+					vcu->ctx->state == MTK_STATE_ABORT ||
+					vcu->abort || kthread_should_stop(),
+				timeout_jiff);
+			pbs_buf = mtk_vcodec_get_bs(ctx);
+			if (pbs_buf == NULL && ret <= 0 && ++retry_cnt >= 5) {
+				mtk_vcodec_err(vcu, "get_bs_buf timeout (ret=%d)", ret);
+				if (vsi)
+					vsi->venc.venc_bs_va = 0;
+				msg->bs_addr = 0;
+				msg->bs_size = 0;
+				return -ETIMEDOUT;
+			}
+		}
 	}
 
+	if (!vsi) {
+		msg->bs_addr = 0;
+		msg->bs_size = 0;
+		return -EINVAL;
+	}
 	vsi->venc.venc_bs_va = (u64)(uintptr_t)pbs_buf;
 	msg->bs_addr = pbs_buf->dma_addr;
 	msg->bs_size = pbs_buf->size;
@@ -1396,6 +1441,10 @@ static int venc_vcp_init(struct mtk_vcodec_ctx *ctx, unsigned long *handle)
 
 	ret = venc_vcp_ipi_send(inst, &out, sizeof(out), false, true, false);
 	inst->vsi = (struct venc_vsi *)inst->vcu_inst.vsi;
+	if (!ret && !inst->vsi) {
+		mtk_vcodec_err(inst, "%s vsi is NULL", __func__);
+		ret = -EIO;
+	}
 
 	mtk_vcodec_debug_leave(inst);
 

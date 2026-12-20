@@ -13,6 +13,9 @@
 #define _HIF_H
 
 #include "hif_pdma.h"
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+#include <linux/rwsem.h>
+#endif
 
 #if defined(_HIF_PCIE)
 #define HIF_NAME "PCIE"
@@ -268,6 +271,13 @@ struct GL_HIF_INFO {
 	bool fgIsBackupIntSta;
 
 	enum pcie_suspend_state eSuspendtate;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+	/* Drain both hardware workers before PCIe enters its noirq phase. */
+	struct rw_semaphore rPciSuspendLock;
+	bool fgPciSuspending;
+	bool fgPciOwnPending;
+	bool fgRxPendingOnResume;
+#endif
 	uint32_t u4VoteState;
 #if CFG_SUPPORT_PCIE_ASPM
 	uint32_t u4PcieLTR;
@@ -616,6 +626,12 @@ int mtk_pcie_retrain(struct pci_dev *dev);
 #endif
 #endif
 u_int8_t mtk_get_aer_triggered(void);
+void mtk_clear_aer_triggered(void);
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+void glRothkoFaultSnapshot(struct ADAPTER *prAdapter, const char *pcSrc,
+			   uint32_t u4A, uint32_t u4B);
+void glRothkoMmioFault(struct ADAPTER *prAdapter, uint32_t u4A, uint32_t u4B);
+#endif
 
 /*******************************************************************************
  *                              F U N C T I O N S

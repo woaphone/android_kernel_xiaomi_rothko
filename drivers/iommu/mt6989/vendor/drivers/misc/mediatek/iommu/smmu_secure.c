@@ -24,10 +24,6 @@
 #define SMMU_NEED			(4)
 #define SMMU_NONEED			(5)
 
-/* One-shot diag state: secure-init progress and logged PM_GET failures. */
-static DECLARE_BITMAP(mtk_smmu_sec_init_done, SMMU_TYPE_NUM);
-static DECLARE_BITMAP(mtk_smmu_pm_diag_logged, SMMU_TYPE_NUM);
-
 /*
  * SMMU TF-A SMC cmd format:
  * sec[11:11] + smmu_type[10:8] + cmd_id[7:0]
@@ -123,7 +119,6 @@ int mtk_smmu_sec_init(u32 smmu_type)
 		return SMC_SMMU_FAIL;
 	}
 
-	set_bit(smmu_type, mtk_smmu_sec_init_done);
 	return SMC_SMMU_SUCCESS;
 }
 EXPORT_SYMBOL_GPL(mtk_smmu_sec_init);
@@ -169,26 +164,13 @@ EXPORT_SYMBOL_GPL(mtk_smmu_sec_tf_handler);
 
 int mtk_smmu_pm_get(uint32_t smmu_type)
 {
-	unsigned long cmd = SMMU_ATF_SET_CMD(smmu_type, 1, SMMU_SECURE_PM_GET);
-	int ret, mapped;
+	int ret;
 
 	ret = mtk_smmu_atf_call_common(smmu_type, SMMU_SECURE_PM_GET);
 	if (ret) {
-		pr_info("%s, smc call fail:%d, type:%u\n", __func__, ret, smmu_type);
-		mapped = ret < 0 ? ret : -EIO;
-		/*
-		 * One-shot structured diagnostic. The failure code is still
-		 * propagated unchanged; this only records SMC encoding, raw
-		 * firmware status, caller and secure-init ordering state.
-		 */
-		if (!test_and_set_bit(smmu_type, mtk_smmu_pm_diag_logged))
-			pr_err("PM_GET_DIAG fid=0x%08lx cmd=0x%lx type=%u raw_a0=%d mapped_errno=%d sec_init_done=%d caller=%pS\n",
-			       (unsigned long)MTK_IOMMU_SECURE_CONTROL, cmd,
-			       smmu_type, ret, mapped,
-			       test_bit(smmu_type, mtk_smmu_sec_init_done) ? 1 : 0,
-			       __builtin_return_address(0));
+		pr_debug("%s, smc call fail:%d, type:%u\n", __func__, ret, smmu_type);
 		/* The IOMMU probe caller passes failures to ERR_PTR(). */
-		return mapped;
+		return ret < 0 ? ret : -EIO;
 	}
 
 	return SMC_SMMU_SUCCESS;

@@ -44,6 +44,7 @@
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/msi.h>
+#include <linux/soc/mediatek/mtk-pcie.h>
 
 #if CFG_SUPPORT_RX_PAGE_POOL
 #include <net/page_pool/helpers.h>
@@ -243,7 +244,12 @@ static remove_card pfWlanShutdown;
 #if CFG_MTK_WIFI_AER_RESET
 static u_int8_t g_AERRstTriggered;
 static u_int8_t g_AERL05Rst;
+static u_int8_t g_AERRstDispatched;
 static uint32_t g_u4AERDumpInfo;
+#endif
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+/* One-shot record of the first fault; later detections only re-arm the reset. */
+static atomic_t g_RothkoFaultSnapDone = ATOMIC_INIT(0);
 #endif
 
 static struct platform_driver mtk_axi_driver = {
@@ -625,8 +631,8 @@ static u_int8_t pcie_check_status_is_linked(struct pci_dev *pdev)
 {
 	uint16_t vnd_id = 0;
 
-	pci_read_config_word(pdev, PCI_VENDOR_ID, &vnd_id);
-	if (vnd_id == 0 || vnd_id == 0xffff) {
+	if (pci_read_config_word(pdev, PCI_VENDOR_ID, &vnd_id) ||
+	    vnd_id != pdev->vendor) {
 		DBGLOG(HAL, WARN, "PCIE link down\n");
 		return FALSE;
 	}
@@ -635,21 +641,92 @@ static u_int8_t pcie_check_status_is_linked(struct pci_dev *pdev)
 }
 
 #if CFG_MTK_WIFI_AER_RESET
+#define AER_RST_STR			"Whole chip reset by AER"
+#define AER_RST_STR_MALFTLP		"Whole chip reset by AER - MalfTLP"
+#define AER_RST_STR_SDES		"Whole chip reset by AER - SDES"
+#define AER_RST_STR_RXERR		"Whole chip reset by AER - RxErr"
+#define AER_RSN_SIZE			50
+
+static void mtk_pci_dispatch_aer_reset(u_int8_t fgForceWholeChip)
+{
+	struct GLUE_INFO *prGlueInfo = g_prGlueInfo;
+	static char aucAerRsn[AER_RSN_SIZE];
+	uint32_t pos = 0;
+	char *reason = NULL;
+	enum _ENUM_CHIP_RESET_REASON_TYPE_T eReason;
+
+	kalMemZero(aucAerRsn, AER_RSN_SIZE);
+	pos = kalScnprintf(aucAerRsn, AER_RSN_SIZE, AER_RST_STR);
+	pos += kalScnprintf(aucAerRsn + pos, AER_RSN_SIZE - pos,
+			    " [0x%x]", g_u4AERDumpInfo);
+
+	if (g_u4AERDumpInfo & BIT(7)) {
+		reason = AER_RST_STR_RXERR;
+		eReason = RST_AER_RXERR;
+	} else if (g_u4AERDumpInfo & BIT(8)) {
+		reason = AER_RST_STR_MALFTLP;
+		eReason = RST_AER_MALFTLP;
+	} else if (g_u4AERDumpInfo & BIT(10)) {
+		reason = AER_RST_STR_SDES;
+		eReason = RST_AER_SDES;
+	} else {
+		reason = AER_RST_STR;
+		eReason = RST_AER;
+	}
+
+	g_AERRstDispatched = TRUE;
+
+	if (!fgForceWholeChip && g_AERL05Rst &&
+	    prGlueInfo && prGlueInfo->prAdapter) {
+		g_IsNeedWaitAERDump = FALSE;
+		GL_USER_DEFINE_RESET_TRIGGER(prGlueInfo->prAdapter,
+			eReason, RST_FLAG_WF_RESET);
+	} else {
+		g_AERL05Rst = FALSE;
+		g_IsNeedWaitAERDump = FALSE;
+		glSetRstReasonString(reason);
+		glResetWholeChipResetTrigger(reason);
+	}
+
+	DBGLOG(HAL, INFO, "%s (force_whole=%u)\n", aucAerRsn, fgForceWholeChip);
+}
+
 static pci_ers_result_t mtk_pci_error_detected(struct pci_dev *pdev,
 	pci_channel_state_t state)
 {
+	struct GLUE_INFO *prGlueInfo = g_prGlueInfo;
 	pci_ers_result_t res = PCI_ERS_RESULT_NONE;
 	uint32_t dump = 0;
 	u_int8_t fgNeedReset = FALSE;
+	bool cpl_timeout, axi_read_err = false, linked = false;
+	bool fw_own_window = false;
 
 	DBGLOG(HAL, INFO,
-		"mtk_pci_error_detected state: %d, resetting: %d %d\n",
-		state, g_AERRstTriggered, kalIsResetting());
+		"mtk_pci_error_detected state: %d, resetting: %d %d %d\n",
+		state, g_AERRstTriggered, g_AERRstDispatched, kalIsResetting());
 #if CFG_CHIP_RESET_SUPPORT
 	DBGLOG(HAL, TRACE, "g_IsNeedWaitAERDump: %u\n",
 			g_IsNeedWaitAERDump);
 	g_IsNeedWaitAERDump = TRUE;
 #endif
+
+	if (state == pci_channel_io_perm_failure) {
+		if (pci_is_enabled(pdev))
+			pci_disable_device(pdev);
+		fgIsBusAccessFailed = TRUE;
+#if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
+		fgTriggerDebugSop = TRUE;
+#endif
+		g_AERRstTriggered = TRUE;
+		g_AERL05Rst = FALSE;
+		if (!g_AERRstDispatched && !kalIsResetting()) {
+			DBGLOG(HAL, WARN,
+				"AER perm_failure without slot_reset, dispatching whole-chip reset\n");
+			mtk_pci_dispatch_aer_reset(TRUE);
+		}
+		g_IsNeedWaitAERDump = FALSE;
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
 
 	if (!pci_is_enabled(pdev)) {
 		DBGLOG(HAL, INFO, "pcie is disable\n");
@@ -661,10 +738,34 @@ static pci_ers_result_t mtk_pci_error_detected(struct pci_dev *pdev,
 	g_u4AERDumpInfo = dump;
 #endif
 
-	if (fgIsPcieDataTransDisabled == FALSE &&
-		state == pci_channel_io_normal &&
-		dump & BIT(6) &&
-		pcie_check_status_is_linked(pdev) == FALSE) {
+	/*
+	 * BIT(6) latches an AXI read error on the host side: endpoint MMIO no
+	 * longer returns valid data, so it can never be deferred to a SER that
+	 * itself depends on those reads.  Only the Root Port completion-timeout
+	 * status is a candidate for the FW-own window below.
+	 */
+	axi_read_err = dump & BIT(6);
+	cpl_timeout = dump & (BIT(6) | MTK_PCIE_LINK_AER_CPL_TIMEOUT);
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+	fw_own_window = prGlueInfo &&
+		(READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending) ||
+		 (prGlueInfo->prAdapter && prGlueInfo->prAdapter->fgIsFwOwn));
+#endif
+	if (state == pci_channel_io_normal && cpl_timeout) {
+		/*
+		 * Do not defer CmpltTO to SER in the FW-own/suspend window:
+		 * SER itself depends on EP MMIO reads, which is exactly
+		 * what timed out. Fall through to reset handling below.
+		 */
+		if (fw_own_window)
+			DBGLOG(HAL, WARN,
+			       "AER CmpltTO in FW-own/suspend window (0x%x), checking link for recovery\n",
+			       dump);
+		linked = pcie_check_status_is_linked(pdev);
+	}
+
+	if (!fgIsPcieDataTransDisabled && state == pci_channel_io_normal &&
+	    cpl_timeout && !linked) {
 		DBGLOG(HAL, WARN, "PCIE link down\n");
 		/* block PCIe access */
 #if IS_ENABLED(CFG_MTK_WIFI_PCIE_SUPPORT)
@@ -680,11 +781,22 @@ static pci_ers_result_t mtk_pci_error_detected(struct pci_dev *pdev,
 		goto exit;
 
 	if (state == pci_channel_io_normal) {
-		/* bit[6]: Completion timeout status */
-		if (dump & BIT(6)) {
+		/*
+		 * A lone AER CmpltTO with a live EP (PCI_VENDOR_ID ok, no AXI/RxErr)
+		 * can recover via async driver SER even in the s2idle/FW-own window,
+		 * avoiding destructive Root Port link reset + whole-chip reset.
+		 */
+		if (linked && !fgIsBusAccessFailed &&
+		    !fgIsPcieDataTransDisabled &&
+		    (dump & MTK_PCIE_LINK_AER_CPL_TIMEOUT) &&
+		    !(dump & (BIT(6) | BIT(7) | BIT(8) | BIT(10)))) {
+			res = PCI_ERS_RESULT_CAN_RECOVER;
+			goto exit;
+		}
+		if (cpl_timeout) {
 			fgNeedReset = TRUE;
 			fgIsBusAccessFailed = TRUE;
-			if (pcie_check_status_is_linked(pdev) == TRUE) {
+			if (linked) {
 #if CFG_MTK_WIFI_AER_L05_RESET
 				g_AERL05Rst = TRUE;
 #endif
@@ -728,50 +840,11 @@ exit:
 
 static pci_ers_result_t mtk_pci_error_slot_reset(struct pci_dev *pdev)
 {
-#define AER_RST_STR			"Whole chip reset by AER"
-#define AER_RST_STR_MALFTLP		"Whole chip reset by AER - MalfTLP"
-#define AER_RST_STR_SDES		"Whole chip reset by AER - SDES"
-#define AER_RST_STR_RXERR		"Whole chip reset by AER - RxErr"
-#define AER_RSN_SIZE			50
-
-	struct GLUE_INFO *prGlueInfo = g_prGlueInfo;
-	static char aucAerRsn[AER_RSN_SIZE];
-	uint32_t pos = 0;
-	char *reason = NULL;
-	enum _ENUM_CHIP_RESET_REASON_TYPE_T eReason;
-
 	DBGLOG(HAL, INFO, "mtk_pci_error_slot_reset, L05_rst: %d\n",
 		g_AERL05Rst);
 
-	kalMemZero(aucAerRsn, AER_RSN_SIZE);
-	pos = kalScnprintf(aucAerRsn, AER_RSN_SIZE, AER_RST_STR);
-	pos += kalScnprintf(aucAerRsn + pos, AER_RSN_SIZE - pos,
-			    " [0x%x]", g_u4AERDumpInfo);
-
-	if (g_u4AERDumpInfo & BIT(7)) {
-		reason = AER_RST_STR_RXERR;
-		eReason = RST_AER_RXERR;
-	} else if (g_u4AERDumpInfo & BIT(8)) {
-		reason = AER_RST_STR_MALFTLP;
-		eReason = RST_AER_MALFTLP;
-	} else if (g_u4AERDumpInfo & BIT(10)) {
-		reason = AER_RST_STR_SDES;
-		eReason = RST_AER_SDES;
-	} else {
-		reason = AER_RST_STR;
-		eReason = RST_AER;
-	}
-
-	if (g_AERL05Rst) {
-		g_IsNeedWaitAERDump = FALSE;
-		GL_USER_DEFINE_RESET_TRIGGER(prGlueInfo->prAdapter,
-			eReason, RST_FLAG_WF_RESET);
-	} else {
-		glSetRstReasonString(reason);
-		glResetWholeChipResetTrigger(reason);
-	}
-
-	DBGLOG(HAL, INFO, "%s\n", aucAerRsn);
+	if (!g_AERRstDispatched)
+		mtk_pci_dispatch_aer_reset(FALSE);
 
 	return PCI_ERS_RESULT_DISCONNECT;
 }
@@ -797,6 +870,18 @@ u_int8_t mtk_get_aer_triggered(void)
 	return g_AERRstTriggered;
 #else
 	return 0;
+#endif
+}
+
+void mtk_clear_aer_triggered(void)
+{
+#if CFG_MTK_WIFI_AER_RESET
+	g_AERRstTriggered = FALSE;
+	g_AERL05Rst = FALSE;
+	g_AERRstDispatched = FALSE;
+#endif
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	atomic_set(&g_RothkoFaultSnapDone, 0);
 #endif
 }
 
@@ -1161,8 +1246,7 @@ static int mtk_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	fgTriggerDebugSop = FALSE;
 #endif
 #if CFG_MTK_WIFI_AER_RESET
-	g_AERRstTriggered = FALSE;
-	g_AERL05Rst = FALSE;
+	mtk_clear_aer_triggered();
 #endif
 	pci_set_master(pdev);
 
@@ -1304,12 +1388,14 @@ static void mtk_pci_remove(struct pci_dev *pdev)
 static int mtk_pci_suspend(struct pci_dev *pdev, pm_message_t state)
 {
 #if (CFG_DEVICE_SUSPEND_BY_MOBILE == 1)
+#if !IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
 #if (KERNEL_VERSION(5, 2, 0) <= CFG80211_VERSION_CODE)
 	struct device *dev = &pdev->dev;
 
 	dev->power.driver_flags = DPM_FLAG_SMART_SUSPEND;
 	dev->power.runtime_status = RPM_SUSPENDED;
 	pdev->skip_bus_pm = true;
+#endif
 #endif
 	return 0;
 
@@ -1443,9 +1529,11 @@ static int mtk_pci_suspend(struct pci_dev *pdev, pm_message_t state)
 int mtk_pci_resume(struct pci_dev *pdev)
 {
 #if (CFG_DEVICE_SUSPEND_BY_MOBILE == 1)
+#if !IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
 	struct device *dev = &pdev->dev;
 
 	dev->power.runtime_status = RPM_ACTIVE;
+#endif
 	return 0;
 #else
 	struct GLUE_INFO *prGlueInfo = NULL;
@@ -1462,7 +1550,8 @@ int mtk_pci_resume(struct pci_dev *pdev)
 	prBusInfo = prGlueInfo->prAdapter->chip_info->bus_info;
 
 	pci_set_power_state(pdev, PCI_D0);
-	pci_restore_state(pdev);
+	if (pdev->state_saved)
+		pci_restore_state(pdev);
 
 	/* Driver own */
 	/* Include restore PDMA settings */
@@ -1495,6 +1584,127 @@ int mtk_pci_resume(struct pci_dev *pdev)
 	return 0;
 #endif
 }
+
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && CFG_DEVICE_SUSPEND_BY_MOBILE
+static int mtk_pci_pm_prepare(struct device *dev)
+{
+	/* System PM owns this transition; do not fake a runtime-suspended device. */
+	return 0;
+}
+
+static int mtk_pci_pm_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+
+	/* Firmware manages link sleep. Keep the endpoint in D0 for s2idle. */
+	pdev->skip_bus_pm = true;
+	return mtk_pci_suspend(pdev, PMSG_SUSPEND);
+}
+
+static void mtk_pci_hif_resume(struct device *dev)
+{
+	struct GLUE_INFO *prGlueInfo = g_prGlueInfo;
+	struct GL_HIF_INFO *prHifInfo;
+
+	if (!prGlueInfo || prGlueInfo->rHifInfo.pdev != to_pci_dev(dev))
+		return;
+
+	prHifInfo = &prGlueInfo->rHifInfo;
+	/* complete may follow resume_early after workers have already restarted. */
+	if (!READ_ONCE(prHifInfo->fgPciSuspending))
+		return;
+	down_write(&prHifInfo->rPciSuspendLock);
+	WRITE_ONCE(prHifInfo->fgPciSuspending, false);
+	up_write(&prHifInfo->rPciSuspendLock);
+	wake_up_interruptible(&prGlueInfo->waitq_hif);
+#if CFG_SUPPORT_RX_WORK
+	if (xchg(&prHifInfo->fgRxPendingOnResume, false))
+		kalRxTaskSchedule(prGlueInfo);
+	else if (GLUE_GET_REF_CNT(prGlueInfo->u4RxTaskScheduleCnt))
+		kalRxWorkSchedule(prGlueInfo);
+#endif
+}
+
+static int mtk_pci_pm_suspend_late(struct device *dev)
+{
+	struct GLUE_INFO *prGlueInfo = g_prGlueInfo;
+	struct GL_HIF_INFO *prHifInfo;
+	struct ADAPTER *prAdapter;
+	bool fgReleaseOwn = false;
+	int ret = 0;
+
+	if (!prGlueInfo || prGlueInfo->rHifInfo.pdev != to_pci_dev(dev))
+		return 0;
+
+	prHifInfo = &prGlueInfo->rHifInfo;
+	prAdapter = prGlueInfo->prAdapter;
+	/* All regular suspend callbacks, including cfg80211 commands, are done. */
+	WRITE_ONCE(prHifInfo->fgPciSuspending, true);
+	wake_up_interruptible(&prGlueInfo->waitq_hif);
+	down_write(&prHifInfo->rPciSuspendLock);
+
+	/* Readers have finished both their MMIO and FW-own release paths. */
+	KAL_HIF_OWN_LOCK(prAdapter);
+	if (GLUE_GET_REF_CNT(prAdapter->u4PwrCtrlBlockCnt) ||
+	    prHifInfo->fgPciOwnPending) {
+		ret = -EBUSY;
+	} else if (!prAdapter->fgIsFwOwn) {
+		/* Balance the existing FW-own routine's release reference. */
+		GLUE_INC_REF_CNT(prAdapter->u4PwrCtrlBlockCnt);
+		prAdapter->fgWiFiInSleepyState = TRUE;
+		fgReleaseOwn = true;
+	}
+	KAL_HIF_OWN_UNLOCK(prAdapter);
+	if (fgReleaseOwn)
+		halSetFWOwn(prAdapter, FALSE);
+
+	if (!prAdapter->fgIsFwOwn || fgIsBusAccessFailed)
+		ret = -EBUSY;
+
+	DBGLOG(HAL, INFO, "PCIe HIF suspend: fw_own=%u pending=%u refs=%u ret=%d\n",
+		prAdapter->fgIsFwOwn, prHifInfo->fgPciOwnPending,
+		prAdapter->u4PwrCtrlBlockCnt, ret);
+	up_write(&prHifInfo->rPciSuspendLock);
+	if (ret)
+		mtk_pci_hif_resume(dev);
+	return ret;
+}
+
+static int mtk_pci_pm_resume_early(struct device *dev)
+{
+	/* s2idle/skip_bus_pm defers PCI config and MSI restore to pci_pm_resume. */
+	DBGLOG(HAL, INFO, "OWN-PM early: HIF held, pci_state_saved=%u\n",
+		to_pci_dev(dev)->state_saved);
+	return 0;
+}
+
+static int mtk_pci_pm_resume(struct device *dev)
+{
+	int ret = mtk_pci_resume(to_pci_dev(dev));
+
+	/* The PCI core has restored config/MSI before invoking this callback. */
+	DBGLOG(HAL, INFO, "OWN-PM resume: pci_state_saved=%u ret=%d\n",
+		to_pci_dev(dev)->state_saved, ret);
+	if (!ret)
+		mtk_pci_hif_resume(dev);
+	return ret;
+}
+
+static void mtk_pci_pm_complete(struct device *dev)
+{
+	/* Also reopen queues when a suspend attempt was aborted before noirq. */
+	mtk_pci_hif_resume(dev);
+}
+
+static const struct dev_pm_ops mtk_pci_pm_ops = {
+	.prepare = mtk_pci_pm_prepare,
+	.suspend = mtk_pci_pm_suspend,
+	.suspend_late = mtk_pci_pm_suspend_late,
+	.resume_early = mtk_pci_pm_resume_early,
+	.resume = mtk_pci_pm_resume,
+	.complete = mtk_pci_pm_complete,
+};
+#endif
 
 /*----------------------------------------------------------------------------*/
 /*!
@@ -1539,8 +1749,12 @@ uint32_t glRegisterBus(probe_card pfProbe, remove_card pfRemove)
 	mtk_pci_driver.probe = mtk_pci_probe;
 	mtk_pci_driver.remove = mtk_pci_remove;
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && CFG_DEVICE_SUSPEND_BY_MOBILE
+	mtk_pci_driver.driver.pm = &mtk_pci_pm_ops;
+#else
 	mtk_pci_driver.suspend = mtk_pci_suspend;
 	mtk_pci_driver.resume = mtk_pci_resume;
+#endif
 
 	mtk_axi_driver.probe = mtk_axi_probe;
 	mtk_axi_driver.remove = mtk_axi_remove;
@@ -1673,6 +1887,11 @@ void glSetHifInfo(struct GLUE_INFO *prGlueInfo, unsigned long ulCookie)
 
 	prHif->pdev = (struct pci_dev *)ulCookie;
 	prHif->prDmaDev = prHif->pdev;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+	init_rwsem(&prHif->rPciSuspendLock);
+	prHif->fgPciSuspending = false;
+	prHif->fgPciOwnPending = false;
+#endif
 
 	g_prGlueInfo = prGlueInfo;
 
@@ -2388,23 +2607,89 @@ void halPcieHwControlVote(
 			"Skip voting for HW mode during suspend.\n");
 	} else {
 		err = mtk_pcie_hw_control_vote(0, voteResult, 1);
-		if (err) {
-			DBGLOG(HAL, ERROR,
-				"hw control mode err[%d]\n",
-				err);
-			fgIsBusAccessFailed = TRUE;
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
-			/* The driver-own caller handles this after releasing its locks. */
-			if (u4WifiUser != PCIE_VOTE_USER_DRVOWN)
-#endif
-				GL_DEFAULT_RESET_TRIGGER(prAdapter, RST_PCIE_NOT_READY);
-		}
+		if (err)
+			WRITE_ONCE(fgIsBusAccessFailed, TRUE);
 	}
 
 	spin_unlock_bh(
 		&prAdapter->prGlueInfo->rSpinLock[SPIN_LOCK_PCIE_VOTE]);
+	if (err) {
+		/* Reset diagnostics take a PCIe vote as well. */
+		DBGLOG(HAL, ERROR, "hw control mode err[%d] user[%u]\n",
+		       err, u4WifiUser);
+		/*
+		 * DRVOWN callers hold HIF_OWN_LOCK (and may run on connv3_cored);
+		 * let halSetDriverOwn() handle reset asynchronously via its
+		 * timeout/reset work instead of triggering synchronously here.
+		 */
+		if (u4WifiUser != PCIE_VOTE_USER_DRVOWN)
+			GL_DEFAULT_RESET_TRIGGER(prAdapter, RST_PCIE_NOT_READY);
+	}
 #endif /* IS_ENABLED(CFG_MTK_WIFI_PCIE_SUPPORT) */
 }
+
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+void glRothkoFaultSnapshot(struct ADAPTER *prAdapter, const char *pcSrc,
+			   uint32_t u4A, uint32_t u4B)
+{
+	struct GLUE_INFO *prGlueInfo = prAdapter ? prAdapter->prGlueInfo : NULL;
+	struct GL_HIF_INFO *prHifInfo = prGlueInfo ? &prGlueInfo->rHifInfo : NULL;
+	struct pci_dev *pdev = prHifInfo ? prHifInfo->pdev : NULL;
+	u32 link, ltssm = 0;
+	u16 vendor = 0;
+
+	/* Exactly one caller wins and records the first fault. */
+	if (atomic_cmpxchg(&g_RothkoFaultSnapDone, 0, 1))
+		return;
+
+	/*
+	 * mtk_pcie_dump_link_info() returns 0 both for "no error" and for
+	 * "controller asleep / status unreadable"; link below cannot tell
+	 * those apart, so always also read the endpoint config space.
+	 */
+	link = mtk_pcie_dump_link_info(0);
+	if (pdev) {
+		pcie_capability_read_dword(pdev, PCI_EXP_LNKSTA, &ltssm);
+		pci_read_config_word(pdev, PCI_VENDOR_ID, &vendor);
+	}
+
+	DBGLOG(HAL, ERROR,
+	       "ROTHKO-MMIO-FAULT src=%s a=0x%08x b=0x%08x | link=0x%x ltssm=%u dl_up=%u | ep_vendor=0x%04x lnk_sta=0x%08x | fw_own=%u suspending=%u own_pending=%u bus_failed=%u xfer_disabled=%u aer_trig=%u resetting=%u | refs=%u oid_to=%u sw_emu=%u\n",
+	       pcSrc, u4A, u4B, link, link & 0x1f, !!(link & BIT(5)),
+	       vendor, ltssm,
+	       prAdapter ? prAdapter->fgIsFwOwn : 0xff,
+	       prHifInfo ? READ_ONCE(prHifInfo->fgPciSuspending) : 0xff,
+	       prHifInfo ? prHifInfo->fgPciOwnPending : 0xff,
+	       fgIsBusAccessFailed, fgIsPcieDataTransDisabled,
+	       mtk_get_aer_triggered(), kalIsResetting(),
+	       prAdapter ? prAdapter->u4PwrCtrlBlockCnt : 0,
+	       prAdapter ? prAdapter->ucOidTimeoutCount : 0,
+	       prGlueInfo ? !!test_bit(GLUE_FLAG_HIF_PRT_HIF_DBG_INFO_BIT,
+				       &prGlueInfo->ulFlag) : 0xff);
+}
+
+/*
+ * Endpoint MMIO stopped returning real data.  Nothing that depends on those
+ * reads (SER handshake, FW dump, OID polling) can recover the link, so stop
+ * issuing them and escalate straight to a reset.  The RC-side stop bounds
+ * completion so the pending reads return instead of hanging the bus.
+ */
+void glRothkoMmioFault(struct ADAPTER *prAdapter, uint32_t u4A, uint32_t u4B)
+{
+	glRothkoFaultSnapshot(prAdapter, "mmio", u4A, u4B);
+
+	if (!fgIsPcieDataTransDisabled)
+		glPcieDisableDataTrans();
+	WRITE_ONCE(fgIsBusAccessFailed, TRUE);
+
+	if (prAdapter && !kalIsResetting()) {
+		DBGLOG(HAL, ERROR,
+		       "ROTHKO-MMIO-FAULT: trigger reset (endpoint MMIO unreadable)\n");
+		GL_USER_DEFINE_RESET_TRIGGER(prAdapter, RST_ACCESS_REG_FAIL,
+					     RST_FLAG_WF_RESET);
+	}
+}
+#endif
 
 int mtk_pcie_dump_via_bt(void)
 {

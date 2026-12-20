@@ -114,6 +114,7 @@ static bool ramoops_rothko_registered;
 
 #if defined(CONFIG_DRM_ROTHKO_N12) && defined(CONFIG_PSTORE_CONSOLE) && \
     defined(CONFIG_PSTORE_RAM)
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 static DEFINE_RAW_SPINLOCK(rothko_stage_lock);
 static struct persistent_ram_zone *rothko_stage_zone;
 
@@ -141,6 +142,13 @@ void rothko_pstore_suspend_stage(unsigned int attempt, const char *stage, int st
 	}
 	raw_spin_unlock_irqrestore(&rothko_stage_lock, flags);
 }
+#else
+static inline void rothko_pstore_set_stage_zone(struct persistent_ram_zone *zone) { }
+
+void rothko_pstore_suspend_stage(unsigned int attempt, const char *stage, int status)
+{
+}
+#endif
 #else
 static inline void rothko_pstore_set_stage_zone(struct persistent_ram_zone *zone) { }
 #endif
@@ -866,6 +874,20 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 	return 0;
 }
 
+/*
+ * The Rothko firmware log producer uses the 6.1 console/ftrace/pmsg order.
+ * Only opt in for the known legacy geometry; keep every other layout
+ * unchanged, including the separate high-memory console configuration.
+ */
+static bool ramoops_rothko_legacy_pmsg(const struct ramoops_context *cxt)
+{
+	return IS_ENABLED(CONFIG_ROTHKO_PSTORE_LEGACY_PMSG_LAYOUT) &&
+	       cxt->phys_addr == 0x48090000 && cxt->size == 0xe0000 &&
+	       cxt->record_size == 0x1000 && cxt->console_size == 0x40000 &&
+	       cxt->ftrace_size == 0x1000 && cxt->pmsg_size == 0x80000 &&
+	       !cxt->ecc_info.ecc_size;
+}
+
 static int ramoops_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -873,7 +895,8 @@ static int ramoops_probe(struct platform_device *pdev)
 	struct ramoops_platform_data pdata_local;
 	struct ramoops_context *cxt = &oops_cxt;
 	size_t dump_mem_sz;
-	phys_addr_t paddr;
+	phys_addr_t paddr, ftrace_addr, pmsg_addr;
+	bool legacy_pmsg;
 	int err = -EINVAL;
 
 	/*
@@ -962,21 +985,33 @@ static int ramoops_probe(struct platform_device *pdev)
 			goto fail_init;
 	}
 
+	legacy_pmsg = ramoops_rothko_legacy_pmsg(cxt);
+	ftrace_addr = paddr;
+	if (legacy_pmsg)
+		paddr += cxt->ftrace_size;
+	pmsg_addr = paddr;
+
 	err = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,
 				cxt->pmsg_size, 0);
 	if (err)
 		goto fail_init;
 
+	if (!legacy_pmsg)
+		ftrace_addr = paddr;
 	cxt->max_ftrace_cnt = (cxt->flags & RAMOOPS_FLAG_FTRACE_PER_CPU)
 				? nr_cpu_ids
 				: 1;
-	err = ramoops_init_przs("ftrace", dev, cxt, &cxt->fprzs, &paddr,
+	err = ramoops_init_przs("ftrace", dev, cxt, &cxt->fprzs, &ftrace_addr,
 				cxt->ftrace_size, -1,
 				&cxt->max_ftrace_cnt, LINUX_VERSION_CODE,
 				(cxt->flags & RAMOOPS_FLAG_FTRACE_PER_CPU)
 					? PRZ_FLAG_NO_LOCK : 0);
 	if (err)
 		goto fail_init;
+
+	if (legacy_pmsg)
+		dev_info(dev, "Rothko legacy layout: pmsg at %pa, size %#zx\n",
+			 &pmsg_addr, cxt->pmsg_size);
 
 	cxt->pstore.data = cxt;
 	/*

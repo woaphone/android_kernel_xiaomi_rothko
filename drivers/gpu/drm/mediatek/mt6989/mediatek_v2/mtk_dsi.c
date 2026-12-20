@@ -2934,12 +2934,29 @@ void clear_dsi_underrun_event(void)
 	dsi_underrun_trigger = 1;
 }
 
+static unsigned long long mtk_dsi_csc_bl[MAX_CONNECTOR];
+static unsigned long long mtk_dsi_csc_nits[MAX_CONNECTOR];
+static bool mtk_dsi_csc_bl_valid[MAX_CONNECTOR];
+
+static void mtk_dsi_invalidate_csc_bl(struct mtk_dsi *dsi)
+{
+	unsigned int index;
+
+	if (!dsi)
+		return;
+	index = dsi->conn.index;
+	if (index < MAX_CONNECTOR)
+		mtk_dsi_csc_bl_valid[index] = false;
+}
+
 static void mtk_dsi_set_backlight(struct mtk_dsi *dsi)
 {
 	struct mtk_connector_state *mtk_conn_state = NULL;
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_crtc_state *mtk_crtc_state;
+	struct mtk_ddp_comp *comp;
+	unsigned long long new_bl;
 	unsigned int index;
-	static unsigned long long csc_bl[MAX_CONNECTOR] = {0};
-	static unsigned long long csc_nits[MAX_CONNECTOR] = {0};
 
 	if (dsi == NULL) {
 		DDPINFO("%s, dsi is null\n", __func__);
@@ -2953,31 +2970,44 @@ static void mtk_dsi_set_backlight(struct mtk_dsi *dsi)
 	}
 
 	index = dsi->conn.index;
-	if (csc_bl[index] != mtk_conn_state->prop_val[index][CONNECTOR_PROP_CSC_BL]) {
-		struct mtk_ddp_comp *comp;
-		struct mtk_drm_crtc *mtk_crtc = dsi->ddp_comp.mtk_crtc;
-		struct mtk_crtc_state *mtk_crtc_state = NULL;
+	if (index >= MAX_CONNECTOR)
+		return;
 
-		if (mtk_crtc == NULL) {
-			DDPPR_ERR("%s[%d]:mtk_crtc is NULL\n", __func__, __LINE__);
-			return;
-		}
+	mtk_crtc = dsi->ddp_comp.mtk_crtc;
+	if (mtk_crtc == NULL) {
+		DDPPR_ERR("%s[%d]:mtk_crtc is NULL\n", __func__, __LINE__);
+		return;
+	}
 
-		mtk_crtc_state = to_mtk_crtc_state(mtk_crtc->base.state);
-		if (mtk_crtc_state == NULL) {
-			DDPPR_ERR("%s[%d]:mtk_crtc_state is NULL\n", __func__, __LINE__);
-			return;
-		}
+	mtk_crtc_state = to_mtk_crtc_state(mtk_crtc->base.state);
+	if (mtk_crtc_state == NULL) {
+		DDPPR_ERR("%s[%d]:mtk_crtc_state is NULL\n", __func__, __LINE__);
+		return;
+	}
 
-		csc_bl[index] = mtk_conn_state->prop_val[index][CONNECTOR_PROP_CSC_BL];
-		csc_nits[index] = mtk_conn_state->prop_val[index][CONNECTOR_PROP_PANEL_NITS];
-		DDPINFO("%s, csc_bl[%d] = %llu nits %llu\n", __func__, index, csc_bl[index], csc_nits[index]);
-		mtk_drm_setbacklight(&mtk_crtc->base, csc_bl[index], 0, (0X1<<SET_BACKLIGHT_LEVEL), 0);
+	new_bl = mtk_conn_state->prop_val[index][CONNECTOR_PROP_CSC_BL];
+	/* Preserve the bootloader's DBV until a committed state supplies CSC_BL. */
+	if (mtk_conn_state->csc_bl_set &&
+	    (!mtk_dsi_csc_bl_valid[index] || mtk_dsi_csc_bl[index] != new_bl) &&
+	    !mtk_drm_setbacklight(&mtk_crtc->base, new_bl, 0, BIT(SET_BACKLIGHT_LEVEL), 0)) {
+		mtk_dsi_csc_bl[index] = new_bl;
+		mtk_dsi_csc_nits[index] = mtk_conn_state->prop_val[index][CONNECTOR_PROP_PANEL_NITS];
+		mtk_dsi_csc_bl_valid[index] = true;
+		DDPINFO("%s, csc_bl[%d] = %llu nits %llu\n", __func__, index,
+			mtk_dsi_csc_bl[index], mtk_dsi_csc_nits[index]);
 
 		comp = mtk_ddp_comp_sel_in_cur_crtc_path(mtk_crtc, MTK_DISP_AAL, 0);
 		if (comp)
-			disp_aal_notify_backlight_changed(comp, csc_bl[index], csc_nits[index], -1, 0);
+			disp_aal_notify_backlight_changed(comp, mtk_dsi_csc_bl[index],
+							  mtk_dsi_csc_nits[index], -1, 0);
+	}
 
+	/*
+	 * Sync silky/HDR gamma gain even when panel DBV (CSC_BL) is unchanged,
+	 * e.g. low-brightness silky interpolation or HDR SDR-dimming transitions.
+	 */
+	if (mtk_crtc_state->cmdq_handle &&
+	    mtk_crtc_state->bl_sync_gamma_gain[GAMMA_GAIN_RANGE]) {
 		comp = mtk_ddp_comp_sel_in_cur_crtc_path(mtk_crtc, MTK_DISP_GAMMA, 0);
 		if (comp)
 			mtk_gamma_set_silky_brightness_gain(comp,
@@ -3716,6 +3746,7 @@ static void mtk_output_en_doze_switch(struct mtk_dsi *dsi)
 		panel_funcs->doze_disable(dsi->panel, dsi,
 			mipi_dsi_dcs_write_gce2, NULL);
 #endif /* OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT */
+		mtk_dsi_invalidate_csc_bl(dsi);
 	}
 	/* Display mode switch */
 	if (panel_funcs->doze_get_mode_flags) {
@@ -4264,6 +4295,7 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 				ext->funcs->doze_disable(dsi->panel, dsi,
 					mipi_dsi_dcs_write_gce2, NULL);
 #endif /* OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT */
+				mtk_dsi_invalidate_csc_bl(dsi);
 			}
 		}
 	}
@@ -4496,6 +4528,7 @@ SKIP_WAIT_FRAME_DONE:
 	if (dsi->panel) {
 		if ((!new_doze_state && !skip_panel_switch) || force_lcm_update) {
 			drm_panel_unprepare(dsi->panel);
+			mtk_dsi_invalidate_csc_bl(dsi);
 
 #ifdef OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT
 			if (oplus_ofp_is_supported()) {
@@ -4954,23 +4987,13 @@ static int mtk_dsi_atomic_check(struct drm_encoder *encoder,
 
 static void mtk_dsi_connector_reset(struct drm_connector *connector)
 {
-	struct drm_connector_state *conn_state;
-	struct mtk_connector_state *state;
+	struct mtk_connector_state *state = kzalloc(sizeof(*state), GFP_KERNEL);
 
 	if (connector->state) {
-		conn_state = kzalloc(sizeof(*conn_state), GFP_KERNEL);
 		__drm_atomic_helper_connector_destroy_state(connector->state);
 		kfree(connector->state);
-		__drm_atomic_helper_connector_reset(connector, conn_state);
-		state = to_mtk_connector_state(connector->state);
-		memset(state, 0, sizeof(*state));
-	} else {
-		state = kzalloc(sizeof(*state), GFP_KERNEL);
-		if (!state)
-			return;
-		connector->state = &state->base;
 	}
-	state->base.connector = connector;
+	__drm_atomic_helper_connector_reset(connector, state ? &state->base : NULL);
 }
 
 static int mtk_dsi_connector_set_property(struct drm_connector *connector,
@@ -5010,6 +5033,8 @@ static int mtk_dsi_connector_set_property(struct drm_connector *connector,
 	for (i = 0; i < CONNECTOR_PROP_MAX; i++) {
 		if (private->connector_property[index][i] == property) {
 			mtk_conn_state->prop_val[index][i] = val;
+			if (i == CONNECTOR_PROP_CSC_BL)
+				mtk_conn_state->csc_bl_set = true;
 			DDPINFO("connector:%d set property:%s %llu\n",
 					index, property->name, val);
 			return ret;
@@ -5084,6 +5109,7 @@ mtk_dsi_connector_duplicate_state(struct drm_connector *connector)
 	}
 
 	index = connector->index;
+	state->csc_bl_set = old_state->csc_bl_set;
 	state->prop_val[index][CONNECTOR_PROP_CSC_BL] =
 		old_state->prop_val[index][CONNECTOR_PROP_CSC_BL];
 	state->prop_val[index][CONNECTOR_PROP_PANEL_NITS] =
@@ -8984,6 +9010,8 @@ static int mtk_mipi_dsi_read_gce(struct mtk_dsi *dsi,
 
 	/* DCS read would switch CMD LP, which should use CLIENT_CFG */
 	cmdq_handle = cmdq_pkt_create(mtk_crtc->gce_obj.client[CLIENT_CFG]);
+	if (IS_ERR_OR_NULL(cmdq_handle))
+		return cmdq_handle ? PTR_ERR(cmdq_handle) : -ENOMEM;
 	cmdq_handle->err_cb.cb = ddic_read_timeout_cb;
 	cmdq_handle->err_cb.data = crtc;
 
@@ -9051,16 +9079,18 @@ static int mtk_mipi_dsi_read_gce(struct mtk_dsi *dsi,
 	}
 
 	read_ddic_chk_sta = 0;
-	cmdq_pkt_flush(cmdq_handle);
+	ret = cmdq_pkt_flush(cmdq_handle);
 
 	mtk_dsi_clear_rxrd_irq(dsi);
 
 	if (read_ddic_chk_sta == 0xff) {
-		ret = -EINVAL;
-		/* error handle */
-		/* TODO: set ESD_EOF event through CPU is better */
+		if (!ret)
+			ret = -ETIMEDOUT;
+		/* Restore the frame token after a command queue timeout. */
 		mtk_crtc_pkt_create(&cmdq_handle2, crtc,
 				mtk_crtc->gce_obj.client[CLIENT_CFG]);
+		if (IS_ERR_OR_NULL(cmdq_handle2))
+			goto done;
 		if (dsi_mode == 0)
 			cmdq_pkt_set_event(cmdq_handle2,
 					mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
@@ -9072,6 +9102,9 @@ static int mtk_mipi_dsi_read_gce(struct mtk_dsi *dsi,
 
 		goto done;
 	}
+
+	if (ret < 0)
+		goto done;
 
 	/* Copy slot data to data array */
 	DDPMSG("%s: Copy slot data to data array\n", __func__);
@@ -9292,7 +9325,7 @@ done:
 	cmdq_pkt_destroy(cmdq_handle);
 
 	DDPMSG("%s -\n", __func__);
-	return 0;
+	return ret;
 }
 
 static int mtk_dsi_ddic_handler_read_by_gce(struct mtk_dsi *dsi,

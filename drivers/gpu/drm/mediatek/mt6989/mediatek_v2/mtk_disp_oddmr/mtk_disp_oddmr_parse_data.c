@@ -44,9 +44,13 @@ static uint32_t mtk_oddmr_parse_table_pq(uint32_t table_idx,
 	uint32_t counts;
 
 	if (len > 0) {
+		if (len < 4) {
+			DDPINFO("%s:%d, len %u too small\n", __func__, __LINE__, len);
+			return 0;
+		}
 		counts = *(uint32_t *)data;
 		data += 4;
-		if (len != (4 + counts * 8)) {
+		if (counts > (len - 4) / 8 || len != (4 + counts * 8)) {
 			DDPINFO("%s:%d, size is invalid size:%d,cnts:%d\n",
 					__func__, __LINE__, len, counts);
 			return 0;
@@ -222,9 +226,10 @@ static int _mtk_oddmr_load_param(struct mtk_drm_oddmr_param *param)
 	uint8_t *data, *p;
 	uint32_t counting_size, sub_head_id, data_type_id, tmp_head_id;
 
-	if (param == NULL || param->data == NULL) {
-		DDPINFO("%s:%d, param is NULL\n", __func__, __LINE__);
-		return -EFAULT;
+	if (param == NULL || param->data == NULL ||
+	    param->size < 4 || param->size > (16U << 20)) {
+		DDPINFO("%s:%d, invalid param or size\n", __func__, __LINE__);
+		return -EINVAL;
 	}
 #ifndef APP_DEBUG
 	data = kzalloc(param->size, GFP_KERNEL);
@@ -249,16 +254,33 @@ static int _mtk_oddmr_load_param(struct mtk_drm_oddmr_param *param)
 	data_type_id = param->head_id >> 24;
 	DDPINFO("%s:%d, table_idx 0x%x data_type_id 0x%x size %d\n", __func__, __LINE__,
 			table_idx, data_type_id, param->size);
+	if (data_type_id == ODDMR_DMR_TABLE &&
+	    (table_idx >= DMR_TABLE_MAX || g_dmr_param.dmr_tables[table_idx] == NULL)) {
+		ret = -EINVAL;
+		goto fail;
+	}
+	if (data_type_id == ODDMR_OD_TABLE &&
+	    (table_idx >= OD_TABLE_MAX || g_od_param.od_tables[table_idx] == NULL)) {
+		ret = -EINVAL;
+		goto fail;
+	}
 	if ((param->head_id & 0xFFFF) == ODDMR_SECTION_WHOLE) {
 		p = data;
 		counting_size = 0;
-		sub_head_id = *(uint32_t *)p;
+		sub_head_id = *(uint32_t *)p & 0xFFFF;
 
 		/* sub section head + size + data_body */
 		DDPINFO("%s:%d, ++++++++ table%d 0x%x parsing begin,%d/%d\n", __func__, __LINE__,
 				table_idx, param->head_id, counting_size, param->size);
 		while (counting_size < param->size && sub_head_id != ODDMR_SECTION_END) {
 			uint32_t tmp_size = 0;
+
+			if (param->size - counting_size < 8) {
+				DDPINFO("%s:%d, truncated sub-header %u/%u\n",
+					__func__, __LINE__, counting_size, param->size);
+				ret = -EINVAL;
+				goto fail;
+			}
 			/* p is now pointing to sub head */
 			tmp_head_id = *(uint32_t *)p;
 			sub_head_id = tmp_head_id & 0xFFFF;
@@ -270,6 +292,12 @@ static int _mtk_oddmr_load_param(struct mtk_drm_oddmr_param *param)
 			counting_size += 4;
 			DDPINFO("%s:%d, parsing 0x%x size %d\n", __func__, __LINE__,
 					tmp_head_id, tmp_size);
+			if (tmp_size > param->size - counting_size) {
+				DDPINFO("%s:%d, tmp_size %u exceeds rem %u\n",
+					__func__, __LINE__, tmp_size, param->size - counting_size);
+				ret = -EINVAL;
+				goto fail;
+			}
 			/* p is now pointing to sub data_body */
 			if (tmp_size == 0) {
 				DDPINFO("%s:%d, tmp_head_id 0x%x skip due to size = 0\n",
@@ -328,7 +356,7 @@ static int _mtk_oddmr_load_param(struct mtk_drm_oddmr_param *param)
 			} else if (sub_head_id == DMR_TABLE_FPS_GAIN_TABLE &&
 					data_type_id == ODDMR_DMR_TABLE) {
 				/* p is now pointing to sub data_body */
-				uint32_t counts = *(uint32_t *)p;
+				uint32_t counts = (tmp_size >= 4) ? *(uint32_t *)p : 0;
 
 				if (tmp_size < 4
 					|| counts > DMR_GAIN_MAX
@@ -347,7 +375,7 @@ static int _mtk_oddmr_load_param(struct mtk_drm_oddmr_param *param)
 			} else if (sub_head_id == DMR_TABLE_BL_GAIN_TABLE &&
 					data_type_id == ODDMR_DMR_TABLE) {
 				/* p is now pointing to sub data_body */
-				uint32_t counts = *(uint32_t *)p;
+				uint32_t counts = (tmp_size >= 4) ? *(uint32_t *)p : 0;
 
 				if (tmp_size < 4
 					|| counts > DMR_GAIN_MAX
@@ -448,11 +476,18 @@ static int _mtk_oddmr_load_param(struct mtk_drm_oddmr_param *param)
 			} else if (sub_head_id == OD_TABLE_GAIN_TABLE &&
 					data_type_id == ODDMR_OD_TABLE) {
 				/* p is now pointing to sub data_body */
-				uint32_t counts_fps = *(uint32_t *)p;
-				uint32_t counts_bl = *(uint32_t *)(p + 4);
+				uint32_t counts_fps, counts_bl;
 
-				if (tmp_size != 8 + counts_fps * 4 + counts_bl * 4 +
-						counts_fps * counts_bl) {
+				if (tmp_size < 8) {
+					ret = -EINVAL;
+					goto fail;
+				}
+				counts_fps = *(uint32_t *)p;
+				counts_bl = *(uint32_t *)(p + 4);
+
+				if ((uint64_t)tmp_size != 8ULL + (uint64_t)counts_fps * 4ULL +
+						(uint64_t)counts_bl * 4ULL +
+						(uint64_t)counts_fps * (uint64_t)counts_bl) {
 					DDPINFO("%s:%d, table%d 0x%x size error,",
 						__func__, __LINE__, table_idx, sub_head_id);
 					DDPINFO("size %d,fps_cnt %d dbv_cnt %d\n",
@@ -477,7 +512,7 @@ static int _mtk_oddmr_load_param(struct mtk_drm_oddmr_param *param)
 			} else if (sub_head_id == OD_TABLE_FPS_GAIN_TABLE &&
 					data_type_id == ODDMR_OD_TABLE) {
 				/* p is now pointing to sub data_body */
-				uint32_t counts = *(uint32_t *)p;
+				uint32_t counts = (tmp_size >= 4) ? *(uint32_t *)p : 0;
 
 				if (tmp_size < 4
 					|| counts > OD_GAIN_MAX
@@ -496,7 +531,7 @@ static int _mtk_oddmr_load_param(struct mtk_drm_oddmr_param *param)
 			} else if (sub_head_id == OD_TABLE_DBV_GAIN_TABLE &&
 					data_type_id == ODDMR_OD_TABLE) {
 				/* p is now pointing to sub data_body */
-				uint32_t counts = *(uint32_t *)p;
+				uint32_t counts = (tmp_size >= 4) ? *(uint32_t *)p : 0;
 
 				if (tmp_size < 4 ||
 					counts > OD_GAIN_MAX
@@ -537,8 +572,16 @@ skip_loop:
 			DDPINFO("%s:%d, table%d 0x%x size %d, counting %d/%d\n",
 					__func__, __LINE__, table_idx, tmp_head_id,
 					tmp_size, counting_size, param->size);
+			if (counting_size == param->size) {
+				ret = 0;
+				break;
+			}
+			if (param->size - counting_size < 4) {
+				ret = -EINVAL;
+				goto fail;
+			}
 			sub_head_id = *(uint32_t *)p & 0xFFFF;
-			if (sub_head_id == ODDMR_SECTION_END || counting_size == param->size) {
+			if (sub_head_id == ODDMR_SECTION_END) {
 				ret = 0;
 				DDPINFO("%s:%d, -------- table%d 0x%x parsing end,(%d + 4)/%d\n",
 						__func__, __LINE__, table_idx, param->head_id,

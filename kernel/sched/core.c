@@ -9,6 +9,7 @@
  */
 #define INSTANTIATE_EXPORTED_MIGRATE_DISABLE
 #include <linux/sched.h>
+#include <linux/rothko_metis.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer_api.h>
 #include <linux/ktime_api.h>
@@ -3451,7 +3452,7 @@ int __set_cpus_allowed_ptr(struct task_struct *p, struct affinity_context *ctx)
 	 * Masking should be skipped if SCA_USER or any of the SCA_MIGRATE_*
 	 * flags are set.
 	 */
-	if (!skip_user_ptr && p->user_cpus_ptr &&
+	if (!skip_user_ptr && !(ctx->flags & SCA_METIS) && p->user_cpus_ptr &&
 	    !(ctx->flags & (SCA_USER | SCA_MIGRATE_ENABLE | SCA_MIGRATE_DISABLE)) &&
 	    cpumask_and(rq->scratch_mask, ctx->new_mask, p->user_cpus_ptr))
 		ctx->new_mask = rq->scratch_mask;
@@ -8004,6 +8005,10 @@ keep_resched:
 		 * changes to task_struct made by pick_next_task().
 		 */
 		RCU_INIT_POINTER(rq->curr, next);
+		/* Re-evaluate after the first runnable task or the idle task is current. */
+		if (IS_ENABLED(CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT) &&
+		    (prev == rq->idle || next == rq->idle))
+			sugov_ext_idle_transition(rq, next == rq->idle);
 
 		/*
 		 * The membarrier system call requires each architecture

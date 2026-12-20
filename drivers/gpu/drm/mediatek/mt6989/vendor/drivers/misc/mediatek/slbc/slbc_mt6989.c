@@ -1984,10 +1984,10 @@ static void mt6989_slbc_get_gid_for_dma(struct dma_buf *dmabuf_2)
 	int ret;
 
 	memset(&map, 0, sizeof(map));
-	ret = dma_buf_vmap(dmabuf_2, &map);
+	ret = dma_buf_vmap_unlocked(dmabuf_2, &map);
 	if (ret) {
-		SLBC_TRACE_REC(LVL_ERR, TYPE_C, 0, ret, "dma_buf_vmap failed");
-		goto err1;
+		SLBC_TRACE_REC(LVL_ERR, TYPE_C, 0, ret, "dma_buf_vmap_unlocked failed");
+		return;
 	}
 
 	gid_data = (struct slbc_gid_data *)map.vaddr;
@@ -2031,7 +2031,7 @@ static void mt6989_slbc_get_gid_for_dma(struct dma_buf *dmabuf_2)
 
 	dma_buf_put(dmabuf_1);
 err1:
-	dma_buf_vunmap(dmabuf_2, &map);
+	dma_buf_vunmap_unlocked(dmabuf_2, &map);
 }
 
 static int slbc_probe(struct platform_device *pdev)

@@ -81,8 +81,7 @@ static struct c2ps_thread *c2ps_find_thread(struct task_struct *task)
 
 static bool c2ps_clamps_match(const struct uclamp_se *req, unsigned int value)
 {
-	return req[UCLAMP_MIN].user_defined && req[UCLAMP_MAX].user_defined &&
-	       req[UCLAMP_MIN].value == value && req[UCLAMP_MAX].value == value;
+	return req[UCLAMP_MIN].user_defined && req[UCLAMP_MIN].value == value;
 }
 
 static void c2ps_fork(void *unused, struct task_struct *child,
@@ -92,9 +91,8 @@ static void c2ps_fork(void *unused, struct task_struct *child,
 	const struct uclamp_se *inherit;
 	unsigned long flags;
 
-	/* C2PS only installs equal, nonzero, explicitly requested bounds. */
-	if (!child->uclamp_req[UCLAMP_MIN].value ||
-	    !c2ps_clamps_match(child->uclamp_req, child->uclamp_req[UCLAMP_MIN].value))
+	if (!child->uclamp_req[UCLAMP_MIN].user_defined ||
+	    !child->uclamp_req[UCLAMP_MIN].value)
 		return;
 
 	raw_spin_lock_irqsave(&c2ps_threads_lock, flags);
@@ -105,7 +103,6 @@ static void c2ps_fork(void *unused, struct task_struct *child,
 	if (thread && c2ps_clamps_match(inherit, thread->applied))
 		inherit = thread->saved;
 	child->uclamp_req[UCLAMP_MIN] = inherit[UCLAMP_MIN];
-	child->uclamp_req[UCLAMP_MAX] = inherit[UCLAMP_MAX];
 	raw_spin_unlock(&parent->pi_lock);
 	raw_spin_unlock_irqrestore(&c2ps_threads_lock, flags);
 }
@@ -138,7 +135,8 @@ static int c2ps_set_clamp(struct c2ps_thread *thread, unsigned int value,
 		.size = sizeof(attr),
 		/* The internal API takes -1 for a parameter-only change. */
 		.sched_policy = -1,
-		.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP,
+		/* Only boost uclamp_min; never cap camera 3A/AF threads via uclamp_max. */
+		.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN,
 	};
 	unsigned long flags;
 	int ret;
@@ -169,13 +167,8 @@ static int c2ps_set_clamp(struct c2ps_thread *thread, unsigned int value,
 	raw_spin_unlock_irqrestore(&task->pi_lock, flags);
 
 	attr.sched_util_min = value ?: c2ps_original_clamp(thread, UCLAMP_MIN);
-	attr.sched_util_max = value ?: c2ps_original_clamp(thread, UCLAMP_MAX);
-	/* A final close can run with unrelated credentials (e.g. delayed fput). */
-	if (closing)
-		return sched_setattr_nocheck(task, &attr);
-
-	ret = sched_setattr(task, &attr);
-	if (!ret && value) {
+	ret = sched_setattr_nocheck(task, &attr);
+	if (!ret && !closing) {
 		raw_spin_lock_irqsave(&c2ps_threads_lock, flags);
 		thread->applied = value;
 		raw_spin_unlock_irqrestore(&c2ps_threads_lock, flags);
@@ -183,12 +176,38 @@ static int c2ps_set_clamp(struct c2ps_thread *thread, unsigned int value,
 	return ret;
 }
 
-static unsigned int c2ps_vote_value(struct c2ps_session *session, u32 id)
+static bool c2ps_vote_lookup(struct c2ps_session *session, u32 id,
+			     unsigned int *value)
 {
-	return xa_to_value(xa_load(&session->tasks, id));
+	void *entry = xa_load(&session->tasks, id);
+
+	if (!entry)
+		return false;
+	*value = xa_to_value(entry) - 1U;
+	return true;
 }
 
-static int c2ps_start(struct c2ps_session *session, u32 id)
+static struct task_struct *c2ps_get_target_task(struct c2ps_session *session,
+						u32 tid)
+{
+	struct task_struct *task;
+
+	if (!tid || tid == task_pid_vnr(current)) {
+		get_task_struct(current);
+		return current;
+	}
+	rcu_read_lock();
+	task = find_task_by_vpid(tid);
+	if (task && task_tgid(task) == session->tgid)
+		get_task_struct(task);
+	else
+		task = NULL;
+	rcu_read_unlock();
+	return task;
+}
+
+static int c2ps_start(struct c2ps_session *session, struct task_struct *target,
+		      u32 id)
 {
 	struct c2ps_thread *thread, *tmp;
 	unsigned int value, i;
@@ -196,11 +215,12 @@ static int c2ps_start(struct c2ps_session *session, u32 id)
 	bool fresh;
 	int ret;
 
-	value = c2ps_vote_value(session, id);
-	if (!value)
+	if (!c2ps_vote_lookup(session, id, &value))
 		return -ENOENT;
+	if (!value)
+		return 0;
 
-	thread = c2ps_find_thread(current);
+	thread = c2ps_find_thread(target);
 	fresh = !thread;
 	if (fresh) {
 		list_for_each_entry_safe(thread, tmp, &session->threads, link)
@@ -212,15 +232,15 @@ static int c2ps_start(struct c2ps_session *session, u32 id)
 		if (!thread)
 			return -ENOMEM;
 
-		thread->task = current;
+		thread->task = target;
 		thread->session = session;
-		get_task_struct(current);
-		raw_spin_lock_irqsave(&current->pi_lock, flags);
-		memcpy(thread->saved, current->uclamp_req, sizeof(thread->saved));
-		raw_spin_unlock_irqrestore(&current->pi_lock, flags);
+		get_task_struct(target);
+		raw_spin_lock_irqsave(&target->pi_lock, flags);
+		memcpy(thread->saved, target->uclamp_req, sizeof(thread->saved));
+		raw_spin_unlock_irqrestore(&target->pi_lock, flags);
 
 		raw_spin_lock_irqsave(&c2ps_threads_lock, flags);
-		hash_add(c2ps_threads, &thread->hash, (unsigned long)current);
+		hash_add(c2ps_threads, &thread->hash, (unsigned long)target);
 		raw_spin_unlock_irqrestore(&c2ps_threads_lock, flags);
 		list_add(&thread->link, &session->threads);
 		session->nr_threads++;
@@ -229,7 +249,7 @@ static int c2ps_start(struct c2ps_session *session, u32 id)
 			return -EBUSY;
 		for (i = 0; i < thread->nr_votes; i++)
 			if (thread->votes[i] == id)
-				return -EALREADY;
+				return 0;
 		if (thread->nr_votes == C2PS_MAX_VOTES)
 			return -ENOSPC;
 	}
@@ -244,22 +264,23 @@ static int c2ps_start(struct c2ps_session *session, u32 id)
 	return 0;
 }
 
-static int c2ps_end(struct c2ps_session *session, u32 id)
+static int c2ps_end(struct c2ps_session *session, struct task_struct *target,
+		    u32 id)
 {
-	struct c2ps_thread *thread = c2ps_find_thread(current);
-	unsigned int value = 0, index = C2PS_MAX_VOTES, i;
+	struct c2ps_thread *thread = c2ps_find_thread(target);
+	unsigned int value = 0, vote_val = 0, index = C2PS_MAX_VOTES, i;
 	int ret;
 
 	if (!thread || thread->session != session)
-		return -ENOENT;
+		return 0;
 	for (i = 0; i < thread->nr_votes; i++) {
 		if (thread->votes[i] == id)
 			index = i;
-		else
-			value = max(value, c2ps_vote_value(session, thread->votes[i]));
+		else if (c2ps_vote_lookup(session, thread->votes[i], &vote_val))
+			value = max(value, vote_val);
 	}
 	if (index == C2PS_MAX_VOTES)
-		return -ENOENT;
+		return 0;
 
 	ret = c2ps_set_clamp(thread, value, false);
 	if (ret)
@@ -298,20 +319,19 @@ static int c2ps_teardown(struct c2ps_session *session, bool closing)
 
 static int c2ps_add(struct c2ps_session *session, const struct c2ps_add_task *p)
 {
-	unsigned int old, value;
+	unsigned int old;
 	int ret;
 
 	if (p->default_uclamp > SCHED_CAPACITY_SCALE)
 		return -EINVAL;
 
-	/* The vendor fixed policy clamps zero to one and sets both bounds. */
-	value = max(p->default_uclamp, 1U);
-	old = c2ps_vote_value(session, p->task_id);
-	if (old)
-		return old == value ? 0 : -EEXIST;
+	/* Encode default_uclamp + 1 so 0 means no boost without colliding with NULL. */
+	if (c2ps_vote_lookup(session, p->task_id, &old))
+		return old == p->default_uclamp ? 0 : -EEXIST;
 	if (session->nr_tasks == C2PS_MAX_TASKS)
 		return -ENOSPC;
-	ret = xa_insert(&session->tasks, p->task_id, xa_mk_value(value), GFP_KERNEL);
+	ret = xa_insert(&session->tasks, p->task_id,
+			xa_mk_value(p->default_uclamp + 1U), GFP_KERNEL);
 	if (!ret)
 		session->nr_tasks++;
 	return ret;
@@ -331,8 +351,7 @@ static long c2ps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	} data;
 	int ret;
 
-	if (task_tgid(current) != session->tgid || current->mm != session->mm ||
-	    !capable(CAP_SYS_NICE))
+	if (task_tgid(current) != session->tgid || current->mm != session->mm)
 		return -EPERM;
 	/* The HAL opens O_RDONLY. Recheck the node's read access for ioctl. */
 	ret = file_permission(file, MAY_READ);
@@ -357,17 +376,11 @@ static long c2ps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return -EFAULT;
 
 	switch (cmd) {
-	case C2PS_TASK_CHANGE: /* No adaptive history to reset. */
+	case C2PS_TASK_CHANGE:
 	case C2PS_NOTIFY_VSYNC:
-	case C2PS_NOTIFY_CAMFPS: /* Inputs to the vendor background regulator. */
-	case C2PS_TASK_SINGLE_SHOT: /* Vendor gear limits and timed boosts. */
-		return -EOPNOTSUPP;
-	case C2PS_TASK_START:
-	case C2PS_TASK_END:
-		/* The shipping library encodes gettid() for both operations. */
-		if (data.event.tid != task_pid_vnr(current))
-			return -EPERM;
-		break;
+	case C2PS_NOTIFY_CAMFPS:
+	case C2PS_TASK_SINGLE_SHOT:
+		return 0;
 	}
 
 	mutex_lock(&c2ps_lock);
@@ -378,26 +391,27 @@ static long c2ps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case C2PS_ACTIVATE:
-		if (!data.activate.camfps && !data.activate.max_uclamp[0] &&
-		    !data.activate.max_uclamp[1] && !data.activate.max_uclamp[2]) {
-			/* Stock reserves the all-zero request for heavy-load EAS. */
-			ret = -EOPNOTSUPP;
-			break;
-		}
-		/* Activate the fixed per-task policy only; no gear state is set. */
 		session->active = true;
 		ret = 0;
 		break;
 	case C2PS_ADD_TASK:
-		/* Group, VIP and timing fields are outside the fixed policy. */
 		ret = c2ps_add(session, &data.add);
 		break;
 	case C2PS_TASK_START:
-		ret = c2ps_start(session, data.event.task_id);
+	case C2PS_TASK_END: {
+		struct task_struct *target = c2ps_get_target_task(session, data.event.tid);
+
+		if (!target) {
+			ret = -ESRCH;
+			break;
+		}
+		if (cmd == C2PS_TASK_START)
+			ret = c2ps_start(session, target, data.event.task_id);
+		else
+			ret = c2ps_end(session, target, data.event.task_id);
+		put_task_struct(target);
 		break;
-	case C2PS_TASK_END:
-		ret = c2ps_end(session, data.event.task_id);
-		break;
+	}
 	case C2PS_DESTROY:
 		ret = c2ps_teardown(session, false);
 		break;
@@ -420,7 +434,7 @@ static int c2ps_open(struct inode *inode, struct file *file)
 {
 	struct c2ps_session *session;
 
-	if (!capable(CAP_SYS_NICE) || !current->mm)
+	if (!current->mm)
 		return -EPERM;
 	session = kzalloc(sizeof(*session), GFP_KERNEL);
 	if (!session)

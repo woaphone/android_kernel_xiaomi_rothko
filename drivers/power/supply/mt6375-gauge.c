@@ -3635,9 +3635,16 @@ static long adc_cali_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 #endif /*OPLUS_FEATURE_CHG_BASIC*/
 
 	gm = get_mtk_battery();
+	if (!gm || !gm->gauge)
+		return -ENODEV;
+	if (!arg)
+		return -EINVAL;
 	mutex_lock(&gm->gauge->fg_mutex);
-	user_data_addr = (int *)arg;
-	ret = copy_from_user(adc_in_data, user_data_addr, sizeof(adc_in_data));
+	user_data_addr = (int __user *)arg;
+	if (copy_from_user(adc_in_data, user_data_addr, sizeof(adc_in_data))) {
+		mutex_unlock(&gm->gauge->fg_mutex);
+		return -EFAULT;
+	}
 	if (adc_in_data[1] < 0) {
 		bm_err("%s unknown data: %d\n", __func__, adc_in_data[1]);
 		mutex_unlock(&gm->gauge->fg_mutex);
@@ -3761,7 +3768,11 @@ static long adc_cali_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 				fakeoff_out_data[4] = 0;
 		}
 
-		ret = copy_to_user(user_data_addr, fakeoff_out_data, 20);
+		if (copy_to_user(user_data_addr, fakeoff_out_data,
+				 sizeof(fakeoff_out_data))) {
+			mutex_unlock(&gm->gauge->fg_mutex);
+			return -EFAULT;
+		}
 		bm_err("ioctl : Get_FakeOff_Param: ui_soc:%d, g_NotifyFlag:%d, chr_det:%d, fast_chg:%d\n",
 			fakeoff_out_data[0], fakeoff_out_data[1], fakeoff_out_data[2], fakeoff_out_data[3]);
 		break;
@@ -4017,6 +4028,7 @@ static int psy_gauge_set_property(struct power_supply *psy,
 static int mtk_gauge_proprietary_init(struct mt6375_priv *priv)
 {
 	struct mtk_gauge *gauge = &priv->gauge;
+	int ret;
 	/* Variable initialization */
 	gauge->regmap = priv->regmap;
 	gauge->regmap_type = REGMAP_TYPE_I2C;
@@ -4042,7 +4054,15 @@ static int mtk_gauge_proprietary_init(struct mt6375_priv *priv)
 	mt6375_sysfs_create_group(gauge);
 	bat_create_netlink(gauge->pdev);
 	initial_set(gauge, 0, 0);
-	battery_init(gauge->pdev);
+	ret = battery_init(gauge->pdev);
+	if (ret) {
+		if (gauge->gm->mtk_battery_sk)
+			netlink_kernel_release(gauge->gm->mtk_battery_sk);
+		sysfs_remove_group(&gauge->psy->dev.kobj, &mt6375_sysfs_attr_group);
+		power_supply_unregister(gauge->psy);
+		power_supply_unregister(gauge->gm->bs_data.psy);
+		return ret;
+	}
 	adc_cali_cdev_init(gauge->pdev);
 
 	return 0;

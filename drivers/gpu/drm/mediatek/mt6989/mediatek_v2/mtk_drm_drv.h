@@ -122,6 +122,7 @@ struct mtk_connector_state {
 
 	/* property */
 	uint64_t prop_val[MAX_CONNECTOR][CONNECTOR_PROP_MAX];
+	bool csc_bl_set;
 };
 
 #define to_mtk_connector_state(x) container_of(x, struct mtk_connector_state, base)

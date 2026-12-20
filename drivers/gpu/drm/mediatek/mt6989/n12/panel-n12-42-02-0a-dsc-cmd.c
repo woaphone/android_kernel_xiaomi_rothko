@@ -26,9 +26,17 @@ static char build_id[16];
 module_param_string(build_id, build_id, sizeof(build_id), 0600);
 MODULE_PARM_DESC(build_id, "Panel revision supplied by LK, hexadecimal");
 
-/* N12-42 LK supplies 21 four-hex-digit calibration fields. */
+/* N12-42 LK supplies 21 four-hex-digit calibration fields, white-point and panel SN. */
 static char oled_lhbm[90];
 module_param_string(oled_lhbm, oled_lhbm, sizeof(oled_lhbm), 0);
+
+static char oled_wp[32];
+module_param_string(oled_wp, oled_wp, sizeof(oled_wp), 0600);
+MODULE_PARM_DESC(oled_wp, "Panel white-point calibration supplied by LK");
+
+static char panel_sn[40];
+module_param_string(panel_sn, panel_sn, sizeof(panel_sn), 0600);
+MODULE_PARM_DESC(panel_sn, "Panel serial number supplied by LK");
 
 /* This driver is built in. Keep the separate 0b LK parameter namespace. */
 static char n12_36_build_id[16] = "03";
@@ -45,6 +53,56 @@ static const struct kernel_param n12_36_revision_param
 	.str = &n12_36_build_id_param,
 };
 
+static char n12_36_oled_wp[32];
+static const struct kparam_string n12_36_oled_wp_param = {
+	.maxlen = sizeof(n12_36_oled_wp),
+	.string = n12_36_oled_wp,
+};
+static const struct kernel_param n12_36_wp_param
+	__used __section("__param") __aligned(__alignof__(struct kernel_param)) = {
+	.name = "panel_n12_36_02_0b_dsc_cmd.oled_wp",
+	.mod = THIS_MODULE,
+	.ops = &param_ops_string,
+	.level = -1,
+	.str = &n12_36_oled_wp_param,
+};
+
+static char n12_36_panel_sn[40];
+static const struct kparam_string n12_36_panel_sn_param = {
+	.maxlen = sizeof(n12_36_panel_sn),
+	.string = n12_36_panel_sn,
+};
+static const struct kernel_param n12_36_sn_param
+	__used __section("__param") __aligned(__alignof__(struct kernel_param)) = {
+	.name = "panel_n12_36_02_0b_dsc_cmd.panel_sn",
+	.mod = THIS_MODULE,
+	.ops = &param_ops_string,
+	.level = -1,
+	.str = &n12_36_panel_sn_param,
+};
+
+/* N12-36 LK supplies 9 four-hex-digit LHBM calibration fields (w250/w1300/g500). */
+static char n12_36_oled_lhbm[80];
+static const struct kparam_string n12_36_oled_lhbm_param = {
+	.maxlen = sizeof(n12_36_oled_lhbm),
+	.string = n12_36_oled_lhbm,
+};
+static const struct kernel_param n12_36_lhbm_param
+	__used __section("__param") __aligned(__alignof__(struct kernel_param)) = {
+	.name = "panel_n12_36_02_0b_dsc_cmd.oled_lhbm",
+	.mod = THIS_MODULE,
+	.ops = &param_ops_string,
+	.level = -1,
+	.str = &n12_36_oled_lhbm_param,
+};
+
+static unsigned int n12_36_lhbm_last_bl;
+
+static bool n12_36_lhbm_is_interval2(unsigned int dbv)
+{
+	return dbv >= 1308 && dbv <= 11467;
+}
+
 static struct n12_42 *n12_42_active;
 
 static ssize_t panel_info_show(struct device *dev,
@@ -57,8 +115,126 @@ static ssize_t panel_info_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(panel_info);
 
+static ssize_t doze_brightness_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct n12_42 *ctx = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", ctx->doze_brightness);
+}
+static DEVICE_ATTR_RO(doze_brightness);
+
+static unsigned int n12_calib_state;
+static unsigned int n12_flatmode_mode;
+static unsigned int n12_disp_count;
+
+static ssize_t calib_show(struct device *dev,
+			  struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(n12_calib_state));
+}
+
+static ssize_t calib_store(struct device *dev,
+			   struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val))
+		return -EINVAL;
+	WRITE_ONCE(n12_calib_state, val);
+	return count;
+}
+static DEVICE_ATTR_RW(calib);
+
+static ssize_t flatmode_mode_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(n12_flatmode_mode));
+}
+
+static ssize_t flatmode_mode_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val))
+		return -EINVAL;
+	WRITE_ONCE(n12_flatmode_mode, val ? 1 : 0);
+	return count;
+}
+static DEVICE_ATTR_RW(flatmode_mode);
+
+static ssize_t sn_info_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct n12_42 *ctx = dev_get_drvdata(dev);
+	const char *src = ctx->variant_36 ? n12_36_panel_sn : panel_sn;
+	u8 raw[14] = { 0 };
+	int i;
+
+	if (strlen(src) < 28)
+		return 0;
+
+	for (i = 0; i < 14; i++) {
+		if (sscanf(src + i * 2, "%02hhx", &raw[i]) != 1)
+			return 0;
+	}
+
+	memcpy(buf, raw, sizeof(raw));
+	return sizeof(raw);
+}
+static DEVICE_ATTR_RO(sn_info);
+
+static ssize_t disp_count_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(n12_disp_count));
+}
+
+static ssize_t disp_count_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val))
+		return -EINVAL;
+	WRITE_ONCE(n12_disp_count, val);
+	return count;
+}
+static DEVICE_ATTR_RW(disp_count);
+
+static ssize_t wp_info_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct n12_42 *ctx = dev_get_drvdata(dev);
+	const char *src = ctx->variant_36 ? n12_36_oled_wp : oled_wp;
+	u8 b[6] = { 0 };
+
+	if (sscanf(src, "%02hhx%02hhx%02hhx%02hhx%02hhx%02hhx",
+		   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+		return 0;
+
+	/* Stock sentinel when no panel is connected. */
+	if (b[0] == 1 && b[1] == 2 && b[2] == 3 &&
+	    b[3] == 4 && b[4] == 5 && b[5] == 6)
+		return 0;
+
+	return sysfs_emit(buf, "%02hhx%02hhx%02hhx%02hhx%02hhx%02hhx\n",
+			  b[0], b[1], b[2], b[3], b[4], b[5]);
+}
+static DEVICE_ATTR_RO(wp_info);
+
 static struct attribute *n12_42_info_attrs[] = {
 	&dev_attr_panel_info.attr,
+	&dev_attr_doze_brightness.attr,
+	&dev_attr_calib.attr,
+	&dev_attr_flatmode_mode.attr,
+	&dev_attr_sn_info.attr,
+	&dev_attr_disp_count.attr,
+	&dev_attr_wp_info.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(n12_42_info);
@@ -99,21 +275,15 @@ static void n12_42_unregister_panel_info(struct n12_42 *ctx)
 	.vtotal = 2786, \
 }
 static const struct drm_display_mode n12_mode_165 = N12_HIGH_REFRESH_MODE(165);
-#ifndef CONFIG_DRM_ROTHKO_N12_165_REPLACE_144
 static const struct drm_display_mode n12_mode_185 = N12_HIGH_REFRESH_MODE(185);
-#endif
 #endif
 
 static const struct drm_display_mode * const n12_42_modes[] = {
 	&n12_42_default_mode, &n12_42_middle_mode,
 	&n12_42_performence_mode,
-#ifdef CONFIG_DRM_ROTHKO_N12_165_REPLACE_144
-	&n12_42_performence_mode_144, &n12_mode_165,
-#else
 	&n12_42_performence_mode_144,
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	&n12_mode_165, &n12_mode_185,
-#endif
 #endif
 };
 
@@ -133,14 +303,10 @@ static const struct drm_display_mode * const n12_42_modes[] = {
 static struct mtk_panel_params n12_42_params[] = {
 	N12_42_PARAMS(16666, 3000, 560), N12_42_PARAMS(11111, 0, 560),
 	N12_42_PARAMS(8333, 0, 560),
-#ifdef CONFIG_DRM_ROTHKO_N12_165_REPLACE_144
-	N12_42_PARAMS(6944, 0, 560), N12_42_PARAMS(6061, 0, 642),
-#else
 	N12_42_PARAMS(6944, 0, 560),
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	/* Scale the stock link rate by fps, rounding PLL MHz up. */
 	N12_42_PARAMS(6061, 0, 642), N12_42_PARAMS(5405, 0, 720),
-#endif
 #endif
 };
 
@@ -169,15 +335,10 @@ static int n12_42_param_index(struct drm_display_mode *mode)
 	case 60: return 0;
 	case 90: return 1;
 	case 120: return 2;
-#ifdef CONFIG_DRM_ROTHKO_N12_165_REPLACE_144
-	case 144: return 3;
-	case 165: return 4;
-#else
 	case 144: return 3;
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	case 165: return 4;
 	case 185: return 5;
-#endif
 #endif
 	default: return -EINVAL;
 	}
@@ -602,7 +763,11 @@ static int n12_doze_enable(struct drm_panel *panel, void *dsi_drv,
 	/* Use the caller's command path; do not flush a second CMDQ packet. */
 	if (ctx->lhbm_active) {
 		u8 restore[] = { 0x51, ctx->last_backlight >> 8, ctx->last_backlight };
-		static const u8 alpha_off[] = { 0x87, 0x24 };
+		u8 alpha_off[] = {
+			0x87,
+			(ctx->variant_36 && n12_36_lhbm_is_interval2(n12_36_lhbm_last_bl)) ?
+				0x04 : 0x24,
+		};
 		static const u8 spot_off[] = { 0x8b, 0x00 };
 
 		cb(dsi_drv, handle, restore, sizeof(restore));
@@ -623,7 +788,11 @@ static void n12_doze_stop_lhbm(struct n12_42 *ctx, void *dsi_drv,
 {
 	unsigned int dbv = ctx->last_backlight;
 	u8 restore[] = { 0x51, dbv >> 8, dbv };
-	static const u8 alpha_off[] = { 0x87, 0x24 };
+	u8 alpha_off[] = {
+		0x87,
+		(ctx->variant_36 && n12_36_lhbm_is_interval2(n12_36_lhbm_last_bl)) ?
+			0x04 : 0x24,
+	};
 	static const u8 spot_off[] = { 0x8b, 0x00 };
 
 	if (!ctx->lhbm_active || !ctx->doze_active)
@@ -774,6 +943,200 @@ static int n12_42_lhbm_off_locked(struct n12_42 *ctx, unsigned int dbv)
 	return ret;
 }
 
+/* Stock N12-36 white-point transform from panel-n12-36-02-0b-dsc-cmd.ko. */
+static int n12_36_lhbm_white(unsigned int dbv, unsigned int cmd_type, u8 *rgb)
+{
+	static const u16 ratio_w250[3][3] = {
+		{ 40700, 40848, 40854 },
+		{ 40432, 40590, 40547 },
+		{ 36939, 37020, 36957 },
+	};
+	static const u16 ratio_w1300[17][3] = {
+		{ 47302, 47417, 49058 }, { 47091, 47234, 48762 },
+		{ 46971, 47041, 48407 }, { 46856, 46883, 48085 },
+		{ 46775, 46767, 47836 }, { 46708, 46665, 47668 },
+		{ 46658, 46605, 47490 }, { 46619, 46546, 47368 },
+		{ 46576, 46486, 47263 }, { 46542, 46438, 47173 },
+		{ 46514, 46406, 47095 }, { 46482, 46364, 47038 },
+		{ 46444, 46326, 46959 }, { 46422, 46300, 46917 },
+		{ 46407, 46273, 46887 }, { 46355, 46223, 46805 },
+		{ 42366, 42248, 42474 },
+	};
+	static const u16 ratio_g500[3][3] = {
+		{ 19998, 41902, 20244 },
+		{ 19607, 41481, 19890 },
+		{ 17178, 37907, 18182 },
+	};
+	static const u16 w1300_mid_end[] = {
+		1799, 2291, 2783, 3275, 4257, 5241, 6224,
+		7207, 8190, 8845, 9500, 10155, 10810, 11466,
+	};
+	const u16 *ratio;
+	u8 calibration[18];
+	unsigned int band, first, interval, i;
+
+	if (strlen(n12_36_oled_lhbm) < 2 * sizeof(calibration) ||
+	    hex2bin(calibration, n12_36_oled_lhbm, sizeof(calibration)))
+		return -ENODATA;
+
+	interval = dbv <= 1307 ? 0 : (dbv <= 11467 ? 1 : 2);
+	switch (cmd_type) {
+	case 0: /* NORMAL_W1300 */
+	case 4: /* HLPM_W1300 */
+		first = 3;
+		if (interval == 0) {
+			ratio = ratio_w1300[0];
+		} else if (interval == 1) {
+			for (band = 0; band < ARRAY_SIZE(w1300_mid_end) &&
+			     dbv > w1300_mid_end[band]; band++)
+				continue;
+			ratio = ratio_w1300[band + 1];
+		} else {
+			ratio = ratio_w1300[16];
+		}
+		break;
+	case 1: /* NORMAL_W250 */
+	case 5: /* HLPM_W250 */
+		first = 0;
+		ratio = ratio_w250[interval];
+		break;
+	case 2: /* NORMAL_G500 */
+		first = 6;
+		ratio = ratio_g500[interval];
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	for (i = 0; i < 3; i++) {
+		u32 value = get_unaligned_be16(calibration + 2 * (first + i));
+
+		put_unaligned_be16((value * ratio[i]) / 10000U, rgb + 2 * i);
+	}
+	return 0;
+}
+
+static int n12_36_lhbm_off_locked(struct n12_42 *ctx, unsigned int dbv)
+{
+	struct mi_ddic_cmd table[ARRAY_SIZE(n12_36_lhbm_off_bl_interval_1)];
+	const struct mi_ddic_cmd *src;
+	int ret;
+
+	BUILD_BUG_ON(ARRAY_SIZE(n12_36_lhbm_off_bl_interval_1) !=
+		     ARRAY_SIZE(n12_36_lhbm_off_bl_interval_2));
+	src = n12_36_lhbm_is_interval2(n12_36_lhbm_last_bl) ?
+		n12_36_lhbm_off_bl_interval_2 : n12_36_lhbm_off_bl_interval_1;
+	memcpy(table, src, sizeof(table));
+	put_unaligned_be16(dbv, table[0].para_list);
+	ret = n12_42_send_lhbm(table, ARRAY_SIZE(table));
+	if (!ret)
+		ctx->lhbm_active = false;
+	return ret;
+}
+
+static int n12_36_set_local_hbm(struct n12_42 *ctx, unsigned int mode)
+{
+	const struct mi_ddic_cmd *template;
+	struct mi_ddic_cmd *table;
+	unsigned int cmd_type, count, dbv;
+	bool hlpm;
+	u8 rgb[6];
+	int ret;
+
+	if (!ctx->prepared || !ctx->enabled)
+		return -EHOSTDOWN;
+
+	switch (mode) {
+	case 0: /* OFF_TO_NORMAL */
+		if (ctx->doze_active)
+			return -EOPNOTSUPP;
+		if (!ctx->last_backlight)
+			return -EAGAIN;
+		return n12_36_lhbm_off_locked(ctx, ctx->last_backlight);
+	case 10: /* OFF_TO_NORMAL_BACKLIGHT */
+	case 11: /* OFF_TO_NORMAL_BACKLIGHT_RESTORE */
+		if (!ctx->doze_active)
+			return -EINVAL;
+		if (!ctx->lhbm_active)
+			return 0;
+		dbv = ctx->last_backlight;
+		if (mode == 10 && !dbv)
+			dbv = ctx->doze_brightness == N12_DOZE_HBM ? 1024 : 61;
+		return n12_36_lhbm_off_locked(ctx, dbv);
+	case 1: /* NORMAL_WHITE_1300NIT */
+		cmd_type = 0;
+		break;
+	case 4: /* NORMAL_WHITE_250NIT */
+		cmd_type = 1;
+		break;
+	case 5: /* NORMAL_GREEN_500NIT */
+		cmd_type = 2;
+		break;
+	case 6: /* HLPM_WHITE_1300NIT */
+		cmd_type = 4;
+		break;
+	case 7: /* HLPM_WHITE_250NIT */
+		cmd_type = 5;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	hlpm = cmd_type >= 4;
+	if (hlpm != ctx->doze_active)
+		return -EOPNOTSUPP;
+	if (hlpm) {
+		dbv = ctx->doze_brightness == N12_DOZE_HBM ? 1024 : 61;
+	} else {
+		if (!ctx->last_backlight)
+			return -EAGAIN;
+		dbv = clamp(ctx->last_backlight, 15U, 15603U);
+	}
+
+	ret = n12_36_lhbm_white(dbv, cmd_type, rgb);
+	if (ret)
+		return ret;
+
+	if (dbv <= 1307) {
+		template = n12_36_lhbm_on_bl_interval_1;
+		count = ARRAY_SIZE(n12_36_lhbm_on_bl_interval_1);
+	} else if (dbv <= 11467) {
+		template = n12_36_lhbm_on_bl_interval_2;
+		count = ARRAY_SIZE(n12_36_lhbm_on_bl_interval_2);
+	} else {
+		template = n12_36_lhbm_on_bl_interval_3;
+		count = ARRAY_SIZE(n12_36_lhbm_on_bl_interval_3);
+	}
+
+	table = kmemdup_array(template, count, sizeof(*table), GFP_KERNEL);
+	if (!table)
+		return -ENOMEM;
+
+	/* Global units patch 0xdf (after 0x6f 0x34) per stock update_lhbm_by_country_flag. */
+	if (get_hw_country_version())
+		table[5].para_list[0] = dbv <= 1307 ? 0x39 : 0x16;
+
+	if (dbv <= 1307)
+		put_unaligned_be16(n12_36_lhbm_alpha_low[dbv], table[23].para_list + 1);
+	else if (dbv <= 11467)
+		put_unaligned_be16(dbv, table[22].para_list);
+	else
+		put_unaligned_be16(n12_36_lhbm_alpha_high[dbv - 11468], table[30].para_list + 1);
+
+	memcpy(table[count - 1].para_list, rgb, sizeof(rgb));
+
+	n12_36_lhbm_last_bl = dbv;
+	ctx->lhbm_active = true;
+	/* Normal mode skips entry 0 (0x38 exit idle); HLPM sends the full table. */
+	ret = n12_42_send_lhbm(hlpm ? table : table + 1, hlpm ? count : count - 1);
+	kfree(table);
+	if (hlpm)
+		ctx->doze_suspended = false;
+	if (ret)
+		n12_36_lhbm_off_locked(ctx, hlpm ? dbv : ctx->last_backlight);
+	return ret;
+}
+
 static int n12_42_set_local_hbm(struct drm_panel *panel, unsigned int mode)
 {
 	struct n12_42 *ctx = n12_42_from_panel(panel);
@@ -786,7 +1149,9 @@ static int n12_42_set_local_hbm(struct drm_panel *panel, unsigned int mode)
 	bool hlpm = mode == 6 || mode == 7;
 	int ret;
 
-	if (ctx->variant_36 || ctx->build_id != 0x5b || get_hw_country_version())
+	if (ctx->variant_36)
+		return n12_36_set_local_hbm(ctx, mode);
+	if (ctx->build_id != 0x5b || get_hw_country_version())
 		return -EOPNOTSUPP;
 	if (!ctx->prepared || !ctx->enabled)
 		return -EHOSTDOWN;

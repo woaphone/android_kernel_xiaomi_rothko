@@ -27,6 +27,7 @@
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_qos.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/sysfs.h>
@@ -59,6 +60,10 @@ static void _ufs_mtk_clk_scale(struct ufs_hba *hba, bool scale_up);
 	((enum ufs_mtk_host_caps)(1 << 11))
 #define UFS_MTK_CAP_UFS_QOS_LOCAL \
 	((enum ufs_mtk_host_caps)(1 << 12))
+#define UFS_MTK_PM_QOS_LATENCY_US	100
+
+static struct pm_qos_request ufs_mtk_qos_req;
+static bool ufs_mtk_qos_added;
 
 static const struct ufs_dev_quirk ufs_mtk_dev_fixups[] = {
 	{ .wmanufacturerid = UFS_ANY_VENDOR,
@@ -280,8 +285,13 @@ static void ufs_mtk_init_reset(struct ufs_hba *hba)
 				   "unipro_rst");
 	ufs_mtk_init_reset_control(hba, &host->crypto_reset,
 				   "crypto_rst");
-	ufs_mtk_init_reset_control(hba, &host->mphy_reset,
-				   "mphy_rst");
+	host->mphy_reset = devm_reset_control_get_optional_exclusive(hba->dev,
+								     "mphy_rst");
+	if (IS_ERR(host->mphy_reset)) {
+		dev_info(hba->dev, "Failed to get reset control mphy_rst: %ld\n",
+			 PTR_ERR(host->mphy_reset));
+		host->mphy_reset = NULL;
+	}
 }
 
 static int ufs_mtk_hce_enable_notify(struct ufs_hba *hba,
@@ -734,11 +744,8 @@ static void ufs_mtk_init_host_caps(struct ufs_hba *hba)
 		host->caps |= UFS_MTK_CAP_MCQ_BROKEN_RTC;
 
 	/*
-	 * mediatek,ufs-qos: the original 6.1 driver sets qos_enabled and
-	 * qos_allowed as intent flags; its PM QoS requests themselves are
-	 * installed unconditionally and those bools have no other reader.
-	 * Record the flag locally with no behavioral change. Wiring a real
-	 * PM QoS request is pending vendor 6.1 behavior comparison.
+	 * mediatek,ufs-qos: enable CPU latency PM QoS during active UFS
+	 * performance scaling / I/O windows and release on suspend.
 	 */
 	if (of_property_read_bool(np, "mediatek,ufs-qos"))
 		host->caps |= UFS_MTK_CAP_UFS_QOS_LOCAL;
@@ -799,9 +806,20 @@ static const struct attribute_group ufs_mtk_vendor_dt_attr_group = {
 	.attrs = ufs_mtk_vendor_dt_attrs,
 };
 
+static void ufs_mtk_pm_qos(struct ufs_hba *hba, bool enable)
+{
+	if (!ufs_mtk_is_ufs_qos(hba) || !ufs_mtk_qos_added)
+		return;
+
+	cpu_latency_qos_update_request(&ufs_mtk_qos_req,
+				       enable ? UFS_MTK_PM_QOS_LATENCY_US :
+						PM_QOS_DEFAULT_VALUE);
+}
+
 static void ufs_mtk_scale_perf(struct ufs_hba *hba, bool scale_up)
 {
 	ufs_mtk_boost_crypt(hba, scale_up);
+	ufs_mtk_pm_qos(hba, scale_up);
 }
 
 static void ufs_mtk_pwr_ctrl(struct ufs_hba *hba, bool on)
@@ -1869,6 +1887,7 @@ static int ufs_mtk_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 		ufs_mtk_device_reset_ctrl(0, res);
 
 	ufs_mtk_sram_pwr_ctrl(false, res);
+	ufs_mtk_pm_qos(hba, false);
 
 	return 0;
 fail:
@@ -2449,6 +2468,12 @@ skip_phy:
 	 */
 	ufs_mtk_dev_vreg_set_lpm(hba, false);
 
+	if (ufs_mtk_is_ufs_qos(hba) && !ufs_mtk_qos_added) {
+		cpu_latency_qos_add_request(&ufs_mtk_qos_req,
+					    PM_QOS_DEFAULT_VALUE);
+		ufs_mtk_qos_added = true;
+	}
+
 	/* Read-only vendor DT flags; failure must not break probe. */
 	if (devm_device_add_group(dev, &ufs_mtk_vendor_dt_attr_group))
 		dev_warn(dev, "failed to create vendor DT sysfs group\n");
@@ -2467,6 +2492,10 @@ out:
  */
 static void ufs_mtk_remove(struct platform_device *pdev)
 {
+	if (ufs_mtk_qos_added) {
+		cpu_latency_qos_remove_request(&ufs_mtk_qos_req);
+		ufs_mtk_qos_added = false;
+	}
 	ufshcd_pltfrm_remove(pdev);
 }
 

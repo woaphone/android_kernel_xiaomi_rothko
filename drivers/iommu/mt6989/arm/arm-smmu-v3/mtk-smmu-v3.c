@@ -1216,12 +1216,23 @@ static int collect_smmu_dma_regions(struct device *dev, struct list_head *head)
 		return -ENODEV;
 
 	len /= sizeof(u32);
-	err = of_property_read_u32(np, "#address-cells", &naddr);
-	if (err)
-		naddr = of_n_addr_cells(np);
-	err = of_property_read_u32(np, "#size-cells", &nsize);
-	if (err)
-		nsize = of_n_size_cells(np);
+	{
+		struct device_node *iter;
+
+		err = of_property_read_u32(np, "#address-cells", &naddr);
+		for (iter = of_get_parent(np); err && iter; iter = of_get_next_parent(iter))
+			err = of_property_read_u32(iter, "#address-cells", &naddr);
+		of_node_put(iter);
+		if (err)
+			naddr = 2;
+
+		err = of_property_read_u32(np, "#size-cells", &nsize);
+		for (iter = of_get_parent(np); err && iter; iter = of_get_next_parent(iter))
+			err = of_property_read_u32(iter, "#size-cells", &nsize);
+		of_node_put(iter);
+		if (err)
+			nsize = 1;
+	}
 
 	if (!naddr || !nsize || len % (naddr + nsize)) {
 		pr_info("%s err:%d, p:%s, len:%d, naddr:%d, nsize:%d, dev:%s, np:%s\n",

@@ -15,7 +15,9 @@
 #include <linux/dma-heap.h>
 #include <uapi/linux/dma-heap.h>
 #include <linux/dma-direction.h>
+#include <linux/math.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 
 #include "mtk_drm_drv.h"
 #include "mtk_drm_gem.h"
@@ -305,17 +307,18 @@ struct mtk_drm_gem_obj *mtk_drm_gem_create_from_heap(struct drm_device *dev,
 		dma_heap_buffer_free(dma_buf);
 		goto err_gem_free;
 	}
-	sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 	if (IS_ERR(sgt)) {
 		DDPPR_ERR("map failed, detach and return\n");
 		dma_buf_detach(dma_buf, attach);
 		dma_heap_buffer_free(dma_buf);
 		goto err_gem_free;
 	}
+	obj->import_attach = attach;
 	mtk_gem->dma_addr = sg_dma_address(sgt->sgl);
 	mtk_gem->sg = sgt;
 	mtk_gem->size = dma_buf->size;
-	ret = dma_buf_vmap(dma_buf, &map);
+	ret = dma_buf_vmap_unlocked(dma_buf, &map);
 	if (ret) {
 		DDPPR_ERR("map failed\n");
 		/* svp buff can not be mapped */
@@ -343,8 +346,15 @@ void mtk_drm_gem_free_object(struct drm_gem_object *obj)
 		(unsigned long)((unsigned long long)(mtk_gem->dma_addr >> 4 & 0x030000000ul)
 		| mtk_gem->size));
 
-	if (mtk_gem->sg)
+	if (mtk_gem->sg) {
+		if (obj->import_attach && obj->import_attach->dmabuf && mtk_gem->kvaddr) {
+			struct iosys_map map = IOSYS_MAP_INIT_VADDR(mtk_gem->kvaddr);
+
+			dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, &map);
+			mtk_gem->kvaddr = NULL;
+		}
 		drm_prime_gem_destroy(obj, mtk_gem->sg);
+	}
 	else if (!mtk_gem->sec)
 		mtk_gem_dma_free(priv->dma_dev, obj->size, mtk_gem->cookie,
 			       mtk_gem->dma_addr, mtk_gem->dma_attrs,
@@ -448,32 +458,50 @@ int mtk_drm_gem_mmap(struct file *filp, struct vm_area_struct *vma)
 	return drm_gem_mmap(filp, vma);
 }
 
-void mtk_drm_invalidate_slc(struct dma_buf *buf_hnd)
+static void mtk_drm_release_slc_gid(int gid)
 {
-	int gid;
+	int ret = slbc_gid_release(ID_OVL_R, gid);
 
-	gid = dma_buf_get_gid(buf_hnd);
-	if (gid < 0)
-		return;
-
-	DDPDBG("%s gid:%d\n", __func__, gid);
-	slbc_invalidate(ID_OVL_R, gid);
-	slbc_gid_release(ID_OVL_R, gid);
+	if (ret)
+		pr_err_ratelimited("%s gid:%d ret:%d\n", __func__, gid, ret);
 }
 
-void mtk_drm_validate_slc(struct dma_buf *buf_hnd)
+void mtk_drm_invalidate_slc(int gid)
 {
-	struct slbc_gid_data slbc_data = {0};
-	int gid = 0;
-
-	gid = dma_buf_get_gid(buf_hnd);
-	if (gid < 0)
-		return;
+	int ret;
 
 	DDPDBG("%s gid:%d\n", __func__, gid);
-	slbc_data.dma_size = buf_hnd->size;
-	slbc_gid_request(ID_OVL_R, &gid, &slbc_data);
-	slbc_validate(ID_OVL_R, gid);
+	ret = slbc_invalidate(ID_OVL_R, gid);
+	if (ret)
+		pr_err_ratelimited("%s gid:%d ret:%d\n", __func__, gid, ret);
+	mtk_drm_release_slc_gid(gid);
+}
+
+int mtk_drm_validate_slc(struct dma_buf *buf_hnd)
+{
+	struct slbc_gid_data slbc_data = { .sign = SLC_DATA_MAGIC };
+	int gid, ret;
+
+	gid = dma_buf_get_gid(buf_hnd);
+	if (gid < 0 || gid != slbc_gid_val(ID_OVL_R))
+		return -1;
+
+	DDPDBG("%s gid:%d\n", __func__, gid);
+	slbc_data.dma_size = DIV_ROUND_UP_POW2(buf_hnd->size, SZ_1M);
+	ret = slbc_gid_request(ID_OVL_R, &gid, &slbc_data);
+	if (ret) {
+		pr_err_ratelimited("%s request gid:%d ret:%d\n", __func__, gid, ret);
+		return -1;
+	}
+
+	ret = slbc_validate(ID_OVL_R, gid);
+	if (ret) {
+		pr_err_ratelimited("%s validate gid:%d ret:%d\n", __func__, gid, ret);
+		mtk_drm_release_slc_gid(gid);
+		return -1;
+	}
+
+	return gid;
 }
 
 void mtk_drm_gem_ion_free_handle(struct dma_buf *buf_hnd,
@@ -912,6 +940,13 @@ int mtk_drm_ioctl_mml_gem_submit(struct drm_device *dev, void *data,
 	}
 
 	memcpy(submit_kernel, submit_user, sizeof(struct mml_submit));
+	submit_kernel->job = NULL;
+	for (i = 0; i < MML_MAX_OUTPUTS; i++)
+		submit_kernel->pq_param[i] = NULL;
+	if (submit_kernel->info.dest_cnt > MML_MAX_OUTPUTS) {
+		ret = -EINVAL;
+		goto err_handle_create;
+	}
 	submit_kernel->job = kzalloc(sizeof(struct mml_job), GFP_KERNEL);
 	if (!submit_kernel->job) {
 		ret = -EFAULT;
@@ -963,61 +998,65 @@ int mtk_drm_ioctl_mml_gem_submit(struct drm_device *dev, void *data,
 		DDPINFO("%s:%d\n", __func__, __LINE__);
 	}
 
-	if (mml_ctx > 0) {
-		DDPINFO("%s:%d mml_drm_submit +\n", __func__, __LINE__);
-		ret = mml_drm_submit(mml_ctx, submit_kernel, NULL);
-		DDPINFO("%s:%d mml_drm_submit - ret:%d, job(id,fence):(%d,%d)\n",
-			__func__, __LINE__, ret,
-			submit_kernel->job->jobid, submit_kernel->job->fence);
+	{
+		struct mml_job job_out = *submit_kernel->job;
 
-		if (ret == 0 && priv && priv->dpc_dev &&
-			mtk_drm_helper_get_opt(priv->helper_opt,
-				MTK_DRM_OPT_VIDLE_DECOUPLE_MODE)) {
-			new_mode = submit_kernel->info.mode;
-			if (new_mode == MML_MODE_MML_DECOUPLE && !mtk_crtc->is_mml_dc)
-				mtk_crtc->mml_link_state = MML_DC_ENTERING;
-			else if (new_mode != MML_MODE_MML_DECOUPLE && mtk_crtc->is_mml_dc)
-				mtk_crtc->mml_link_state = MML_STOP_DC;
-			else
-				mtk_crtc->mml_link_state = NON_MML;
-			mtk_crtc->is_mml_dc = (new_mode == MML_MODE_MML_DECOUPLE);
+		if (mml_ctx > 0) {
+			DDPINFO("%s:%d mml_drm_submit +\n", __func__, __LINE__);
+			ret = mml_drm_submit(mml_ctx, submit_kernel, NULL);
+			job_out = *submit_kernel->job;
+			DDPINFO("%s:%d mml_drm_submit - ret:%d, job(id,fence):(%d,%d)\n",
+				__func__, __LINE__, ret,
+				job_out.jobid, job_out.fence);
 
-			if ((mtk_crtc->mml_link_state == MML_DC_ENTERING) &&
-			    !mtk_vidle_is_ff_enabled()) {
+			if (ret == 0 && priv && priv->dpc_dev &&
+				mtk_drm_helper_get_opt(priv->helper_opt,
+					MTK_DRM_OPT_VIDLE_DECOUPLE_MODE)) {
 				DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
-				mtk_drm_idlemgr_kick(__func__, crtc, false);
-				CRTC_MMP_MARK((int)drm_crtc_index(crtc), enter_vidle,
-						mtk_crtc->mml_link_state, new_mode);
-				mtk_vidle_enable(true, priv);
-				mtk_vidle_config_ff(true);
-				DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-			} else if ((mtk_crtc->mml_link_state == MML_STOP_DC) &&
-				   mtk_vidle_is_ff_enabled()) {
-				DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
-				mtk_drm_idlemgr_kick(__func__, crtc, false);
-				CRTC_MMP_MARK((int)drm_crtc_index(crtc), leave_vidle,
-						mtk_crtc->mml_link_state, new_mode);
-				mtk_vidle_config_ff(false);
-				mtk_vidle_enable(false, priv);
-				DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-			}
-			if (mtk_crtc->mml_cfg_dc != NULL) {
-				for (i = 0; i < MML_MAX_OUTPUTS; i++)
-					kfree(mtk_crtc->mml_cfg_dc->pq_param[i]);
-				kfree(mtk_crtc->mml_cfg_dc->job);
-				kfree(mtk_crtc->mml_cfg_dc);
-				mtk_crtc->mml_cfg_dc = NULL;
-			}
-			mtk_crtc->mml_cfg_dc = submit_kernel;
-			skip_free = true;
-		} else if (ret)
-			DDPMSG("%s, submit failed: %d\n", __func__, ret);
-	}
+				new_mode = submit_kernel->info.mode;
+				if (new_mode == MML_MODE_MML_DECOUPLE && !mtk_crtc->is_mml_dc)
+					mtk_crtc->mml_link_state = MML_DC_ENTERING;
+				else if (new_mode != MML_MODE_MML_DECOUPLE && mtk_crtc->is_mml_dc)
+					mtk_crtc->mml_link_state = MML_STOP_DC;
+				else
+					mtk_crtc->mml_link_state = NON_MML;
+				mtk_crtc->is_mml_dc = (new_mode == MML_MODE_MML_DECOUPLE);
 
-	if (submit_user->job) {
-		ret = copy_to_user(submit_user->job, submit_kernel->job, sizeof(struct mml_job));
-		if (ret)
-			DDPMSG("[%s][%d][%d] copy_to_user fail\n", __func__, __LINE__, ret);
+				if ((mtk_crtc->mml_link_state == MML_DC_ENTERING) &&
+				    !mtk_vidle_is_ff_enabled()) {
+					mtk_drm_idlemgr_kick(__func__, crtc, false);
+					CRTC_MMP_MARK((int)drm_crtc_index(crtc), enter_vidle,
+							mtk_crtc->mml_link_state, new_mode);
+					mtk_vidle_enable(true, priv);
+					mtk_vidle_config_ff(true);
+				} else if ((mtk_crtc->mml_link_state == MML_STOP_DC) &&
+					   mtk_vidle_is_ff_enabled()) {
+					mtk_drm_idlemgr_kick(__func__, crtc, false);
+					CRTC_MMP_MARK((int)drm_crtc_index(crtc), leave_vidle,
+							mtk_crtc->mml_link_state, new_mode);
+					mtk_vidle_config_ff(false);
+					mtk_vidle_enable(false, priv);
+				}
+				if (mtk_crtc->mml_cfg_dc != NULL) {
+					for (i = 0; i < MML_MAX_OUTPUTS; i++)
+						kfree(mtk_crtc->mml_cfg_dc->pq_param[i]);
+					kfree(mtk_crtc->mml_cfg_dc->job);
+					kfree(mtk_crtc->mml_cfg_dc);
+					mtk_crtc->mml_cfg_dc = NULL;
+				}
+				mtk_crtc->mml_cfg_dc = submit_kernel;
+				skip_free = true;
+				DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+			} else if (ret)
+				DDPMSG("%s, submit failed: %d\n", __func__, ret);
+		}
+
+		if (submit_user->job) {
+			if (copy_to_user(submit_user->job, &job_out, sizeof(struct mml_job))) {
+				ret = -EFAULT;
+				DDPMSG("[%s][%d][%d] copy_to_user fail\n", __func__, __LINE__, ret);
+			}
+		}
 	}
 
 	if (skip_free)

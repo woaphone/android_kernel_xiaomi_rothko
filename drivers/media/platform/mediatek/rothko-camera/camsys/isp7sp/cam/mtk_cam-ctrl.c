@@ -1175,6 +1175,7 @@ static u64 query_interval_from_sensor(struct v4l2_subdev *sensor)
 {
 	struct v4l2_subdev_frame_interval fi; /* in seconds */
 	u64 frame_interval_ns;
+	int ret;
 
 	if (!sensor) {
 		pr_info("%s: warn. without sensor\n", __func__);
@@ -1184,15 +1185,16 @@ static u64 query_interval_from_sensor(struct v4l2_subdev *sensor)
 	memset(&fi, 0, sizeof(fi));
 
 	fi.pad = 0;
-	v4l2_subdev_call(sensor, pad, get_frame_interval, NULL, &fi);
+	fi.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+	ret = v4l2_subdev_call(sensor, pad, get_frame_interval, NULL, &fi);
 
-	if (fi.interval.denominator)
+	if (!ret && fi.interval.numerator && fi.interval.denominator)
 		frame_interval_ns = (fi.interval.numerator * 1000000000ULL) /
 			fi.interval.denominator;
 	else {
-		pr_info("%s: warn. wrong fi (%u/%u)\n", __func__,
+		pr_info("%s: wrong fi (%u/%u), ret=%d, assume 30fps\n", __func__,
 			fi.interval.numerator,
-			fi.interval.denominator);
+			fi.interval.denominator, ret);
 		frame_interval_ns = 1000000000ULL / 30ULL;
 	}
 
@@ -1208,11 +1210,14 @@ static int mtk_cam_ctrl_stream_on_job(struct mtk_cam_job *job)
 	struct mtk_cam_ctx *ctx = job->src_ctx;
 	struct mtk_cam_ctrl *ctrl = &ctx->cam_ctrl;
 	struct device *dev = ctx->cam->dev;
+	int ret;
 
-	if (mtk_cam_job_manually_apply_sensor(job))
+	ret = mtk_cam_job_manually_apply_sensor(job);
+	if (ret)
 		goto STREAM_ON_FAIL;
 
-	if (mtk_cam_job_manually_apply_isp_sync(job))
+	ret = mtk_cam_job_manually_apply_isp_sync(job);
+	if (ret)
 		goto STREAM_ON_FAIL;
 
 	ctrl->frame_interval_ns =
@@ -1223,19 +1228,29 @@ static int mtk_cam_ctrl_stream_on_job(struct mtk_cam_job *job)
 	ctrl->r_info.sof_l_ts_ns = ktime_get_boottime_ns();
 	ctrl->fs_event_subframe_cnt = job->frame_cnt;
 
-	call_jobop(job, stream_on, true);
+	ret = call_jobop(job, stream_on, true);
+	if (ret)
+		goto STREAM_ON_FAIL;
+	ret = mtk_cam_watchdog_start(&ctrl->watchdog, 1);
+	if (ret) {
+		int stop_ret = call_jobop(job, stream_on, false);
+
+		if (stop_ret)
+			dev_err(dev, "ctx %d stream rollback failed: %d\n",
+				ctx->stream_id, stop_ret);
+		goto STREAM_ON_FAIL;
+	}
 	if (ctrl->r_info.extisp_enable)
 		mtk_cam_event_extisp_camsys_ready(ctrl);
-	mtk_cam_watchdog_start(&ctrl->watchdog, 1);
 
 	return 0;
 
 STREAM_ON_FAIL:
-	dev_info(dev, "%s: failed. ctx=%d\n", __func__, ctx->stream_id);
+	dev_info(dev, "%s: failed. ctx=%d ret=%d\n", __func__, ctx->stream_id, ret);
 	mtk_smi_dbg_hang_detect("camsys-raw");
 	mtk_cam_event_error(ctrl, MSG_STREAM_ON_ERROR);
 	WRAP_AEE_EXCEPTION(MSG_STREAM_ON_ERROR, "stream on failed");
-	return -1;
+	return ret;
 }
 
 static void trigger_fake_sof_event(struct mtk_cam_ctrl *ctrl)
@@ -1312,7 +1327,8 @@ static void mtk_cam_ctrl_seamless_switch_flow(struct mtk_cam_job *job)
 
 	call_job_seamless_ops(job, before_sensor);
 
-	mtk_cam_job_manually_apply_sensor(job);
+	if (mtk_cam_job_manually_apply_sensor(job))
+		goto SWITCH_FAILURE;
 
 	if (call_job_seamless_ops(job, after_sensor))
 		goto SWITCH_FAILURE;
@@ -1416,7 +1432,8 @@ static void mtk_cam_ctrl_raw_switch_flow(struct mtk_cam_job *job)
 	/**
 	 * Reuse stream on flow to start the new stream of the new sensor
 	 */
-	mtk_cam_ctrl_stream_on_job(job);
+	if (mtk_cam_ctrl_stream_on_job(job))
+		return;
 	atomic_dec(&ctrl->stream_on_cnt);
 	mtk_cam_ctrl_loop_job(ctrl, ctrl_enable_job_fsm_until_switch, job);
 
@@ -1515,6 +1532,8 @@ static void mtk_cam_ctrl_queue_for_flow_control(struct mtk_cam_ctrl *ctrl,
 void mtk_cam_ctrl_job_enque(struct mtk_cam_ctrl *cam_ctrl,
 			    struct mtk_cam_job *job)
 {
+	int ret;
+
 	if (mtk_cam_ctrl_get(cam_ctrl))
 		return;
 
@@ -1535,7 +1554,13 @@ void mtk_cam_ctrl_job_enque(struct mtk_cam_ctrl *cam_ctrl,
 		if (is_m2m(job)) {
 
 			atomic_set(&cam_ctrl->stream_on_cnt, 0);
-			mtk_cam_watchdog_start(&cam_ctrl->watchdog, 0);
+			ret = mtk_cam_watchdog_start(&cam_ctrl->watchdog, 0);
+			if (ret) {
+				atomic_set(&cam_ctrl->is_error, 1);
+				mtk_cam_event_error(cam_ctrl, MSG_STREAM_ON_ERROR);
+				mtk_cam_ctrl_put(cam_ctrl);
+				return;
+			}
 		}
 		if (is_extisp(job)) {
 			cam_ctrl->r_info.extisp_enable = job->extisp_data;
@@ -2092,8 +2117,14 @@ static int watchdog_schedule_debug_work(struct mtk_cam_watchdog *wd,
 	struct watchdog_debug_work *work;
 
 	work = kmalloc(sizeof(*work), GFP_ATOMIC);
-	if (WARN_ON(!work))
-		return -1;
+	if (!work) {
+		struct mtk_cam_ctrl *ctrl =
+			container_of(wd, struct mtk_cam_ctrl, watchdog);
+
+		dev_err(ctrl->ctx->cam->dev,
+			"watchdog debug work allocation failed: %s\n", desc);
+		return -ENOMEM;
+	}
 
 	work->wd = wd;
 	INIT_WORK(&work->work, func);
@@ -2127,6 +2158,7 @@ static int try_launch_watchdog_sensor_worker(struct mtk_cam_watchdog *wd,
 	struct mtk_cam_ctx *ctx = ctrl->ctx;
 	bool completed;
 	int reset_cnt = -1;
+	int ret;
 
 	completed = try_wait_for_completion(&wd->work_complete);
 	if (!completed)
@@ -2140,7 +2172,13 @@ static int try_launch_watchdog_sensor_worker(struct mtk_cam_watchdog *wd,
 
 	dev_info(ctx->cam->dev, "schedule work for sensor_reset: ctx-%d\n",
 		 ctx->stream_id);
-	mtk_cam_watchdog_schedule_sensor_reset(wd, MSG_VSYNC_TIMEOUT, check_timeout);
+	ret = mtk_cam_watchdog_schedule_sensor_reset(wd, MSG_VSYNC_TIMEOUT,
+						   check_timeout);
+	if (ret) {
+		atomic_dec(&wd->reset_sensor_cnt);
+		complete(&wd->work_complete);
+		return ret;
+	}
 	return 0;
 
 SKIP_SCHEDULE_WORK:
@@ -2191,6 +2229,7 @@ static int mtk_cam_watchdog_monitor_job(struct mtk_cam_watchdog *wd)
 	u64 job_ts;
 	u64 ts;
 	bool completed;
+	int ret;
 
 	if (!ctx)
 		return -1;
@@ -2227,7 +2266,12 @@ static int mtk_cam_watchdog_monitor_job(struct mtk_cam_watchdog *wd)
 	/* job is not updated */
 	dev_info(ctx->cam->dev, "schedule work for job_dump: ctx-%d req %d\n",
 		 ctx->stream_id, wd->req_seq);
-	mtk_cam_watchdog_schedule_job_dump(wd, MSG_DEQUE_ERROR);
+	ret = mtk_cam_watchdog_schedule_job_dump(wd, MSG_DEQUE_ERROR);
+	if (ret) {
+		atomic_set(&wd->dump_job, 0);
+		complete(&wd->work_complete);
+		return ret;
+	}
 	return -1;
 
 SKIP_SCHEDULE_WORK:
@@ -2319,27 +2363,22 @@ void mtk_cam_watchdog_init(struct mtk_cam_watchdog *wd)
 	atomic_set(&wd->dump_job, 0);
 }
 
-static int launch_monitor_work(struct mtk_cam_watchdog *wd)
-{
-	struct mtk_cam_watchdog_monitor *monitor;
-
-	monitor = kmalloc(sizeof(*monitor), GFP_ATOMIC);
-	if (WARN_ON(!monitor))
-		return -1;
-
-	monitor->wd = wd;
-	INIT_WORK(&monitor->work, mtk_cam_watchdog_monitor_loop);
-
-	schedule_work(&monitor->work);
-	return 0;
-}
-
 int mtk_cam_watchdog_start(struct mtk_cam_watchdog *wd, bool monitor_vsync)
 {
 	struct mtk_cam_ctrl *ctrl =
 		container_of(wd, struct mtk_cam_ctrl, watchdog);
+	struct mtk_cam_watchdog_monitor *monitor;
 
-	atomic_set(&wd->started, 1);
+	monitor = kmalloc(sizeof(*monitor), GFP_ATOMIC);
+	if (!monitor) {
+		dev_err(ctrl->ctx->cam->dev,
+			"watchdog monitor allocation failed\n");
+		return -ENOMEM;
+	}
+
+	monitor->wd = wd;
+	INIT_WORK(&monitor->work, mtk_cam_watchdog_monitor_loop);
+	reinit_completion(&wd->monitor_complete);
 
 	wd->monitor_vsync = monitor_vsync;
 
@@ -2347,7 +2386,8 @@ int mtk_cam_watchdog_start(struct mtk_cam_watchdog *wd, bool monitor_vsync)
 
 	wd->req_seq = 0;
 
-	launch_monitor_work(wd);
+	atomic_set(&wd->started, 1);
+	schedule_work(&monitor->work);
 
 	wd->timer.expires = jiffies + msecs_to_jiffies(WATCHDOG_INTERVAL_MS);
 	add_timer(&wd->timer);
@@ -2375,6 +2415,7 @@ int mtk_cam_ctrl_reset_sensor(struct mtk_cam_device *cam,
 	unsigned int ctx_id = ctx_from_fh_cookie(inner_cookie);
 	struct mtk_cam_ctrl *ctrl = &cam->ctxs[ctx_id].cam_ctrl;
 	bool check_timeout = 0; /* not to check if timeout */
+	int ret;
 
 	dev_info(cam->dev, "%s: engine %d id %d seq 0x%x\n",
 		 __func__, engine_type, engine_id, inner_cookie);
@@ -2382,10 +2423,10 @@ int mtk_cam_ctrl_reset_sensor(struct mtk_cam_device *cam,
 	if (mtk_cam_ctrl_get(ctrl))
 		return 0;
 
-	try_launch_watchdog_sensor_worker(&ctrl->watchdog, check_timeout);
+	ret = try_launch_watchdog_sensor_worker(&ctrl->watchdog, check_timeout);
 
 	mtk_cam_ctrl_put(ctrl);
-	return 0;
+	return ret;
 }
 
 int mtk_cam_ctrl_dump_request(struct mtk_cam_device *cam,
@@ -2396,6 +2437,7 @@ int mtk_cam_ctrl_dump_request(struct mtk_cam_device *cam,
 	struct mtk_cam_ctrl *ctrl = &cam->ctxs[ctx_id].cam_ctrl;
 	struct mtk_cam_watchdog *wd = &ctrl->watchdog;
 	bool completed;
+	int ret;
 
 	dev_info(cam->dev, "%s: engine %d id %d seq 0x%x\n",
 		 __func__, engine_type, engine_id, inner_cookie);
@@ -2423,9 +2465,14 @@ int mtk_cam_ctrl_dump_request(struct mtk_cam_device *cam,
 	// #ifdef OPLUS_FEATURE_CAMERA_COMMON
 	atomic_set(&ctrl->is_error, 1);
 	// #endif /*OPLUS_FEATURE_CAMERA_COMMON*/
-	mtk_cam_watchdog_schedule_job_dump(wd, desc);
+	ret = mtk_cam_watchdog_schedule_job_dump(wd, desc);
 
 	mtk_cam_ctrl_put(ctrl);
+	if (ret) {
+		atomic_set(&wd->dump_job, 0);
+		complete(&wd->work_complete);
+		return ret;
+	}
 
 	return 0;
 

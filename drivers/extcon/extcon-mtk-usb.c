@@ -42,11 +42,14 @@ struct mtk_extcon_info {
 	u32 vbus_vol;
 	u32 vbus_cur;
 	bool vbus_on;
+	bool vbus_enabled;
+	bool vbus_config_dirty;
 	bool bypss_typec_sink;
 	struct mutex lock;
 	enum usb_role cur_role;
 	bool role_synced;
 	unsigned int attach_seq;
+	unsigned int psy_retry;
 
 	struct tcpc_device *tcpc_dev;
 	struct notifier_block tcpc_nb;
@@ -58,7 +61,6 @@ struct mtk_extcon_info {
 	enum usb_role pending_role;
 	bool role_dirty;
 
-	struct work_struct wq_vbus;
 	bool pending_vbus;
 	bool vbus_dirty;
 };
@@ -69,92 +71,132 @@ static const unsigned int usb_extcon_cable[] = {
 	EXTCON_NONE,
 };
 
-static void mtk_usb_extcon_set_vbus_sync(struct mtk_extcon_info *extcon, bool is_on)
+static int mtk_usb_extcon_set_vbus_sync(struct mtk_extcon_info *extcon, bool is_on)
 {
 	struct charger_device *cp_master;
-	int ret;
+	int ret = 0, rollback_ret;
 
-	if (!extcon->vbus)
-		return;
-
+	/* No DT vbus regulator: still drive cp_master OTG boost below. */
 	mutex_lock(&extcon->lock);
-	if (extcon->vbus_on == is_on) {
+	if (extcon->vbus_on == is_on && !extcon->vbus_config_dirty) {
 		mutex_unlock(&extcon->lock);
-		return;
+		return 0;
 	}
+	extcon->vbus_config_dirty = true;
 
 	cp_master = get_charger_by_name("cp_master");
 	dev_info(extcon->dev, "vbus turn %s (cp_master=%s)\n",
 		 is_on ? "on" : "off", cp_master ? "ok" : "none");
 
 	if (is_on) {
+		sc858x_set_global_otg_active(true);
 		if (cp_master) {
+			ret = sc858x_cp_set_usb_gate_en(cp_master, true);
+			if (ret) {
+				dev_warn(extcon->dev, "cp_master OTG gate on failed: %d\n", ret);
+				goto rollback;
+			}
 			ret = sc858x_cp_set_otg_mode(cp_master, true);
-			if (ret)
+			if (ret) {
 				dev_warn(extcon->dev, "cp_master OTG mode on failed: %d\n", ret);
+				goto rollback;
+			}
 		}
-		if (extcon->vbus_vol) {
+		if (extcon->vbus && extcon->vbus_vol) {
 			ret = regulator_set_voltage(extcon->vbus, extcon->vbus_vol, INT_MAX);
-			if (ret)
+			if (ret) {
 				dev_warn(extcon->dev, "vbus set voltage %u failed: %d\n",
 					 extcon->vbus_vol, ret);
+				goto rollback;
+			}
 		}
-		if (extcon->vbus_cur) {
+		if (extcon->vbus && extcon->vbus_cur) {
 			ret = regulator_set_current_limit(extcon->vbus,
 							  extcon->vbus_cur, extcon->vbus_cur);
-			if (ret)
+			if (ret) {
 				dev_warn(extcon->dev, "vbus set current %u failed: %d\n",
 					 extcon->vbus_cur, ret);
+				goto rollback;
+			}
 		}
-		ret = regulator_enable(extcon->vbus);
-		if (ret) {
-			dev_err(extcon->dev, "vbus regulator enable failed: %d\n", ret);
-			if (cp_master)
-				sc858x_cp_set_otg_mode(cp_master, false);
-			mutex_unlock(&extcon->lock);
-			return;
+		if (extcon->vbus && !extcon->vbus_enabled) {
+			ret = regulator_enable(extcon->vbus);
+			if (ret) {
+				dev_err(extcon->dev, "vbus regulator enable failed: %d\n", ret);
+				goto rollback;
+			}
+			extcon->vbus_enabled = true;
 		}
-		extcon->vbus_on = true;
 	} else {
-		regulator_disable(extcon->vbus);
+		if (extcon->vbus && extcon->vbus_enabled) {
+			ret = regulator_disable(extcon->vbus);
+			if (ret) {
+				dev_err(extcon->dev, "vbus regulator disable failed: %d\n", ret);
+				goto out;
+			}
+			extcon->vbus_enabled = false;
+		}
 		if (cp_master) {
 			ret = sc858x_cp_set_otg_mode(cp_master, false);
-			if (ret)
+			if (ret) {
 				dev_warn(extcon->dev, "cp_master OTG mode off failed: %d\n", ret);
+				goto out;
+			}
 		}
-		extcon->vbus_on = false;
+		sc858x_set_global_otg_active(false);
 	}
+	extcon->vbus_on = is_on;
+	extcon->vbus_config_dirty = false;
+out:
 	mutex_unlock(&extcon->lock);
+	return ret;
+
+rollback:
+	if (cp_master && !extcon->vbus_enabled) {
+		rollback_ret = sc858x_cp_set_otg_mode(cp_master, false);
+		if (rollback_ret)
+			dev_err(extcon->dev, "cp_master OTG rollback failed: %d\n", rollback_ret);
+	}
+	if (!extcon->vbus_enabled)
+		sc858x_set_global_otg_active(false);
+	goto out;
 }
 
-static void mtk_usb_extcon_apply_vbus_work(struct work_struct *work)
+static bool mtk_extcon_is_sink(u8 state)
 {
-	struct mtk_extcon_info *extcon =
-		container_of(work, struct mtk_extcon_info, wq_vbus);
-	bool want_on;
-
-	mutex_lock(&extcon->lock);
-	if (!extcon->vbus_dirty) {
-		mutex_unlock(&extcon->lock);
-		return;
-	}
-	want_on = extcon->pending_vbus;
-	extcon->vbus_dirty = false;
-	mutex_unlock(&extcon->lock);
-
-	mtk_usb_extcon_set_vbus_sync(extcon, want_on);
+	return state == TYPEC_ATTACHED_SNK || state == TYPEC_ATTACHED_NORP_SRC ||
+	       state == TYPEC_ATTACHED_CUSTOM_SRC || state == TYPEC_ATTACHED_DBGACC_SNK;
 }
 
 static void mtk_usb_extcon_queue_vbus(struct mtk_extcon_info *extcon, bool is_on)
 {
-	if (!extcon->vbus)
-		return;
-
 	mutex_lock(&extcon->lock);
 	extcon->pending_vbus = is_on;
 	extcon->vbus_dirty = true;
 	mutex_unlock(&extcon->lock);
-	queue_work(extcon->extcon_wq, &extcon->wq_vbus);
+	queue_work(extcon->extcon_wq, &extcon->wq_role);
+}
+
+static int mtk_usb_extcon_publish_role(struct mtk_extcon_info *extcon,
+				       enum usb_role role)
+{
+	int ret;
+
+	if (role != USB_ROLE_HOST) {
+		ret = extcon_set_state_sync(extcon->edev, EXTCON_USB_HOST, false);
+		if (ret)
+			return ret;
+	}
+	if (role != USB_ROLE_DEVICE) {
+		ret = extcon_set_state_sync(extcon->edev, EXTCON_USB, false);
+		if (ret)
+			return ret;
+	}
+	if (role == USB_ROLE_HOST)
+		return extcon_set_state_sync(extcon->edev, EXTCON_USB_HOST, true);
+	if (role == USB_ROLE_DEVICE)
+		return extcon_set_state_sync(extcon->edev, EXTCON_USB, true);
+	return 0;
 }
 
 static void mtk_usb_extcon_apply_role_work(struct work_struct *work)
@@ -162,37 +204,79 @@ static void mtk_usb_extcon_apply_role_work(struct work_struct *work)
 	struct mtk_extcon_info *extcon =
 		container_of(work, struct mtk_extcon_info, wq_role);
 	enum usb_role new_role, old_role;
-	bool synced;
+	bool synced, want_vbus, apply_vbus, apply_role;
+	int ret, vbus_ret = 0, role_ret;
 
 	mutex_lock(&extcon->lock);
-	if (!extcon->role_dirty) {
+	if (!extcon->role_dirty && !extcon->vbus_dirty) {
 		mutex_unlock(&extcon->lock);
 		return;
 	}
 	new_role = extcon->pending_role;
 	old_role = extcon->cur_role;
 	synced = extcon->role_synced;
+	want_vbus = extcon->pending_vbus;
+	apply_vbus = extcon->vbus_dirty || extcon->vbus_config_dirty ||
+		     new_role == USB_ROLE_HOST;
+	apply_role = extcon->role_dirty || new_role == USB_ROLE_HOST ||
+		     old_role == USB_ROLE_HOST;
+	extcon->vbus_dirty = false;
 	extcon->role_dirty = false;
-	if (synced && new_role == old_role) {
-		mutex_unlock(&extcon->lock);
-		return;
-	}
-	extcon->cur_role = new_role;
-	extcon->role_synced = true;
 	mutex_unlock(&extcon->lock);
+
+	if (apply_vbus) {
+		vbus_ret = mtk_usb_extcon_set_vbus_sync(extcon, want_vbus);
+		if (vbus_ret)
+			dev_err(extcon->dev, "failed to apply VBUS state %d: %d\n",
+				want_vbus, vbus_ret);
+	}
+	if (!apply_role)
+		return;
+	if (new_role == USB_ROLE_HOST) {
+		u8 state = tcpm_inquire_typec_attach_state(extcon->tcpc_dev);
+
+		if (vbus_ret || (!want_vbus && !mtk_extcon_is_sink(state)))
+			new_role = USB_ROLE_NONE;
+	}
+	if (synced && new_role == old_role)
+		return;
 
 	dev_info(extcon->dev, "switch USB role: %s -> %s\n",
 		 usb_role_string(old_role), usb_role_string(new_role));
 
-	if (extcon->role_sw)
-		usb_role_switch_set_role(extcon->role_sw, new_role);
+	if (new_role == USB_ROLE_HOST && !extcon->role_sw)
+		role_ret = -ENODEV;
+	else
+		role_ret = usb_role_switch_set_role(extcon->role_sw, new_role);
 
-	if (extcon->edev) {
-		extcon_set_state_sync(extcon->edev, EXTCON_USB_HOST,
-				      new_role == USB_ROLE_HOST);
-		extcon_set_state_sync(extcon->edev, EXTCON_USB,
-				      new_role == USB_ROLE_DEVICE);
+	mutex_lock(&extcon->lock);
+	extcon->role_synced = false;
+	if ((new_role != extcon->pending_role && extcon->role_dirty) ||
+	    (extcon->pending_role == USB_ROLE_HOST && want_vbus != extcon->pending_vbus)) {
+		mutex_unlock(&extcon->lock);
+		return;
 	}
+	mutex_unlock(&extcon->lock);
+
+	if (role_ret) {
+		dev_err(extcon->dev, "failed to set %s role: %d\n",
+			usb_role_string(new_role), role_ret);
+		if (new_role == USB_ROLE_HOST && want_vbus) {
+			ret = mtk_usb_extcon_set_vbus_sync(extcon, false);
+			if (ret)
+				dev_err(extcon->dev, "failed to roll back VBUS: %d\n", ret);
+		}
+		new_role = USB_ROLE_NONE;
+	}
+	ret = mtk_usb_extcon_publish_role(extcon, new_role);
+	if (ret)
+		dev_err(extcon->dev, "failed to publish %s role: %d\n",
+			usb_role_string(new_role), ret);
+
+	mutex_lock(&extcon->lock);
+	extcon->cur_role = new_role;
+	extcon->role_synced = !role_ret && !ret;
+	mutex_unlock(&extcon->lock);
 }
 
 static void mtk_usb_extcon_set_role(struct mtk_extcon_info *extcon, enum usb_role role)
@@ -204,49 +288,69 @@ static void mtk_usb_extcon_set_role(struct mtk_extcon_info *extcon, enum usb_rol
 	queue_work(extcon->extcon_wq, &extcon->wq_role);
 }
 
-static bool mtk_usb_psy_check_one(const char *name)
+enum mtk_usb_psy_class {
+	MTK_USB_PSY_UNKNOWN = 0,
+	MTK_USB_PSY_DATA_HOST,
+	MTK_USB_PSY_CHARGER_ONLY,
+};
+
+#define MTK_USB_PSY_MAX_RETRIES	25
+
+static enum mtk_usb_psy_class mtk_usb_psy_check_one(const char *name)
 {
 	union power_supply_propval online = { 0 }, usb_type = { 0 }, ptype = { 0 };
+	enum mtk_usb_psy_class cls = MTK_USB_PSY_UNKNOWN;
 	struct power_supply *psy;
-	bool is_data = false;
 
 	psy = power_supply_get_by_name(name);
 	if (!psy)
-		return false;
+		return MTK_USB_PSY_UNKNOWN;
 
 	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online) ||
 	    !online.intval) {
 		power_supply_put(psy);
-		return false;
+		return MTK_USB_PSY_UNKNOWN;
 	}
 
-	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &usb_type))
-		is_data = usb_type.intval == POWER_SUPPLY_USB_TYPE_SDP ||
-			  usb_type.intval == POWER_SUPPLY_USB_TYPE_CDP;
-	else if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_TYPE, &ptype) &&
-		 (ptype.intval == POWER_SUPPLY_TYPE_USB ||
-		  ptype.intval == POWER_SUPPLY_TYPE_USB_CDP))
-		is_data = true;
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &usb_type)) {
+		if (usb_type.intval == POWER_SUPPLY_USB_TYPE_SDP ||
+		    usb_type.intval == POWER_SUPPLY_USB_TYPE_CDP)
+			cls = MTK_USB_PSY_DATA_HOST;
+		else if (usb_type.intval != POWER_SUPPLY_USB_TYPE_UNKNOWN)
+			cls = MTK_USB_PSY_CHARGER_ONLY;
+	} else if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_TYPE, &ptype)) {
+		if (ptype.intval == POWER_SUPPLY_TYPE_USB ||
+		    ptype.intval == POWER_SUPPLY_TYPE_USB_CDP)
+			cls = MTK_USB_PSY_DATA_HOST;
+		else if (ptype.intval == POWER_SUPPLY_TYPE_USB_DCP ||
+			 ptype.intval == POWER_SUPPLY_TYPE_APPLE_BRICK_ID ||
+			 ptype.intval == POWER_SUPPLY_TYPE_MAINS)
+			cls = MTK_USB_PSY_CHARGER_ONLY;
+	}
 
 	power_supply_put(psy);
-	return is_data;
+	return cls;
 }
 
-static bool mtk_usb_psy_is_data_host(void)
+static enum mtk_usb_psy_class mtk_usb_psy_classify(void)
 {
-	if (mtk_usb_psy_check_one("mtk-master-charger"))
-		return true;
-	if (mtk_usb_psy_check_one("primary_chg"))
-		return true;
-	if (mtk_usb_psy_check_one("usb"))
-		return true;
-	return false;
-}
+	static const char * const names[] = {
+		"primary_chg",
+		"usb",
+		"mtk-master-charger",
+	};
+	enum mtk_usb_psy_class res = MTK_USB_PSY_UNKNOWN;
+	int i;
 
-static bool mtk_extcon_is_sink(u8 state)
-{
-	return state == TYPEC_ATTACHED_SNK || state == TYPEC_ATTACHED_NORP_SRC ||
-	       state == TYPEC_ATTACHED_CUSTOM_SRC || state == TYPEC_ATTACHED_DBGACC_SNK;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		enum mtk_usb_psy_class one = mtk_usb_psy_check_one(names[i]);
+
+		if (one == MTK_USB_PSY_DATA_HOST)
+			return MTK_USB_PSY_DATA_HOST;
+		if (one == MTK_USB_PSY_CHARGER_ONLY)
+			res = MTK_USB_PSY_CHARGER_ONLY;
+	}
+	return res;
 }
 
 static void mtk_usb_extcon_psy_detector(struct work_struct *work)
@@ -266,38 +370,43 @@ static void mtk_usb_extcon_psy_detector(struct work_struct *work)
 		return;
 
 	/*
-	 * A transient Type-C detach/re-attach clears the charger's BC1.2
-	 * result, so psy still reports UNKNOWN when this detector runs.
-	 * The CC Rp advertisement tells a PC (default 500 mA) from a wall
-	 * charger (1.5/3 A) without waiting for BC1.2: treat a default-Rp
-	 * sink as a data host and restore device role. This keeps the
-	 * "no File Transfer on AC charger" behavior.
+	 * 56k-ohm USB-A to Type-C cables always advertise default Rp (500 mA),
+	 * even on wall chargers (DCP / NONSTANDARD_CHARGER). Never infer a data
+	 * host from remote_rp_curr == 500 alone, otherwise pure chargers keep
+	 * USB_ROLE_DEVICE active and hold the Gadget wakelock indefinitely.
 	 */
-	if (!mtk_usb_psy_is_data_host() &&
-	    !(tcpm_inquire_pd_connected(tcpc) && tcpm_inquire_usb_comm(tcpc)) &&
-	    tcpm_inquire_typec_remote_rp_curr(tcpc) >= 1500)
-		return;
+	{
+		enum mtk_usb_psy_class psy_cls = mtk_usb_psy_classify();
+		bool pd_data = tcpm_inquire_pd_connected(tcpc) &&
+			       tcpm_inquire_usb_comm(tcpc);
 
-	/*
-	 * Charger classification can select device mode, but an established
-	 * role is owned by Type-C attach/detach and data-role swap events.
-	 */
-	mutex_lock(&extcon->lock);
-	cur = extcon->role_dirty ? extcon->pending_role : extcon->cur_role;
-	role_pending = extcon->role_dirty;
-	if (attach_seq == extcon->attach_seq && cur == USB_ROLE_NONE &&
-	    mtk_extcon_is_sink(tcpm_inquire_typec_attach_state(tcpc))) {
-		extcon->pending_role = USB_ROLE_DEVICE;
-		extcon->role_dirty = true;
-		queue_work(extcon->extcon_wq, &extcon->wq_role);
-	} else if (cur == USB_ROLE_NONE && !role_pending) {
-		/* Classification may still be running; retry without waiting
-		 * for another power_supply_changed() that may not arrive.
-		 */
-		queue_delayed_work(extcon->extcon_wq, &extcon->wq_psy,
-				   msecs_to_jiffies(100));
+		if (!pd_data && psy_cls == MTK_USB_PSY_CHARGER_ONLY) {
+			mutex_lock(&extcon->lock);
+			if (attach_seq == extcon->attach_seq)
+				extcon->psy_retry = 0;
+			mutex_unlock(&extcon->lock);
+			return;
+		}
+
+		mutex_lock(&extcon->lock);
+		cur = extcon->role_dirty ? extcon->pending_role : extcon->cur_role;
+		role_pending = extcon->role_dirty;
+		if (attach_seq == extcon->attach_seq && cur == USB_ROLE_NONE &&
+		    mtk_extcon_is_sink(tcpm_inquire_typec_attach_state(tcpc))) {
+			if (pd_data || psy_cls == MTK_USB_PSY_DATA_HOST) {
+				extcon->psy_retry = 0;
+				extcon->pending_role = USB_ROLE_DEVICE;
+				extcon->role_dirty = true;
+				queue_work(extcon->extcon_wq, &extcon->wq_role);
+			} else if (!role_pending &&
+				   extcon->psy_retry < MTK_USB_PSY_MAX_RETRIES) {
+				extcon->psy_retry++;
+				queue_delayed_work(extcon->extcon_wq, &extcon->wq_psy,
+						   msecs_to_jiffies(100));
+			}
+		}
+		mutex_unlock(&extcon->lock);
 	}
-	mutex_unlock(&extcon->lock);
 }
 
 static int mtk_usb_extcon_psy_notifier(struct notifier_block *nb,
@@ -337,6 +446,7 @@ static int mtk_extcon_tcpc_notifier(struct notifier_block *nb,
 		new_state = noti->typec_state.new_state;
 		mutex_lock(&extcon->lock);
 		extcon->attach_seq++;
+		extcon->psy_retry = 0;
 		mutex_unlock(&extcon->lock);
 		dev_info(extcon->dev, "TCPC typec state %u -> %u\n",
 			 old_state, new_state);
@@ -351,8 +461,11 @@ static int mtk_extcon_tcpc_notifier(struct notifier_block *nb,
 		} else if (new_state == TYPEC_ATTACHED_AUDIO) {
 			mtk_usb_extcon_queue_vbus(extcon, false);
 			mtk_usb_extcon_set_role(extcon, USB_ROLE_NONE);
-		} else if (old_state == TYPEC_UNATTACHED &&
+		} else if (!mtk_extcon_is_sink(old_state) &&
 			   mtk_extcon_is_sink(new_state)) {
+			if (old_state == TYPEC_ATTACHED_SRC ||
+			    old_state == TYPEC_ATTACHED_DEBUG)
+				mtk_usb_extcon_queue_vbus(extcon, false);
 			if (extcon->bypss_typec_sink)
 				queue_delayed_work(extcon->extcon_wq, &extcon->wq_psy,
 						   msecs_to_jiffies(100));
@@ -371,11 +484,32 @@ static int mtk_extcon_tcpc_notifier(struct notifier_block *nb,
 			queue_delayed_work(extcon->extcon_wq, &extcon->wq_psy, 0);
 		break;
 	case TCP_NOTIFY_DR_SWAP:
-		dev_info(extcon->dev, "TCPC dr_swap new_role=%u\n",
+		dev_info(extcon->dev, "TCPC dr_swap new_role=%u",
 			 noti->swap_state.new_role);
-		if (noti->swap_state.new_role == PD_ROLE_DFP)
-			mtk_usb_extcon_set_role(extcon, USB_ROLE_HOST);
-		else if (noti->swap_state.new_role == PD_ROLE_UFP)
+		if (noti->swap_state.new_role == PD_ROLE_DFP) {
+			/*
+			 * A pure PD charger (e.g. Xiaomi 120W brick) can request
+			 * DR_SWAP although it has no USB data capability; becoming
+			 * USB host for it is wrong. Only switch to HOST when the
+			 * peer actually supports USB communication. Genuine OTG
+			 * (USB-comm capable PD peer, or non-PD Type-C SRC attach
+		 * handled in TCP_NOTIFY_TYPEC_STATE) is unaffected.
+			 */
+			/*
+			 * Only ignore when a PD contract exists with a peer
+			 * that has no USB comm (pure charger). With no PD
+			 * contract (raw Type-C OTG peripheral / try-source)
+			 * usb_comm is always false, yet HOST must be allowed
+			 * or OTG devices are never enumerated.
+			 */
+			if (extcon->tcpc_dev &&
+			    tcpm_inquire_pd_connected(extcon->tcpc_dev) &&
+			    !tcpm_inquire_usb_comm(extcon->tcpc_dev))
+				dev_info_ratelimited(extcon->dev,
+					"ignore DR_SWAP to DFP: peer has no USB comm capability");
+			else
+				mtk_usb_extcon_set_role(extcon, USB_ROLE_HOST);
+		} else if (noti->swap_state.new_role == PD_ROLE_UFP)
 			mtk_usb_extcon_set_role(extcon, USB_ROLE_DEVICE);
 		break;
 	default:
@@ -411,7 +545,6 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
 	extcon->cur_role = USB_ROLE_NONE;
 	extcon->role_synced = false;
 	INIT_WORK(&extcon->wq_role, mtk_usb_extcon_apply_role_work);
-	INIT_WORK(&extcon->wq_vbus, mtk_usb_extcon_apply_vbus_work);
 	INIT_DELAYED_WORK(&extcon->wq_psy, mtk_usb_extcon_psy_detector);
 
 	extcon->edev = devm_extcon_dev_allocate(dev, usb_extcon_cable);
@@ -517,6 +650,7 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
 static void mtk_usb_extcon_remove(struct platform_device *pdev)
 {
 	struct mtk_extcon_info *extcon = platform_get_drvdata(pdev);
+	int ret;
 
 	if (extcon->tcpc_registered)
 		unregister_tcp_dev_notifier(extcon->tcpc_dev, &extcon->tcpc_nb,
@@ -525,8 +659,9 @@ static void mtk_usb_extcon_remove(struct platform_device *pdev)
 	power_supply_unreg_notifier(&extcon->psy_nb);
 	cancel_delayed_work_sync(&extcon->wq_psy);
 	cancel_work_sync(&extcon->wq_role);
-	cancel_work_sync(&extcon->wq_vbus);
-	mtk_usb_extcon_set_vbus_sync(extcon, false);
+	ret = mtk_usb_extcon_set_vbus_sync(extcon, false);
+	if (ret)
+		dev_err(extcon->dev, "failed to disable VBUS on removal: %d\n", ret);
 	if (extcon->extcon_wq)
 		destroy_workqueue(extcon->extcon_wq);
 	if (extcon->role_sw)
@@ -536,8 +671,11 @@ static void mtk_usb_extcon_remove(struct platform_device *pdev)
 static void mtk_usb_extcon_shutdown(struct platform_device *pdev)
 {
 	struct mtk_extcon_info *extcon = platform_get_drvdata(pdev);
+	int ret;
 
-	mtk_usb_extcon_set_vbus_sync(extcon, false);
+	ret = mtk_usb_extcon_set_vbus_sync(extcon, false);
+	if (ret)
+		dev_err(extcon->dev, "failed to disable VBUS on shutdown: %d\n", ret);
 }
 
 static const struct of_device_id mtk_usb_extcon_of_match[] = {

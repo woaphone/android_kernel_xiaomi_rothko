@@ -15,7 +15,9 @@
 
 #include <linux/capability.h>
 #include <linux/cpu.h>
+#include <linux/cpuhplock.h>
 #include <linux/cpuidle.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/hrtimer.h>
 #include <linux/init.h>
@@ -23,15 +25,20 @@
 #include <linux/irq.h>
 #include <linux/interrupt.h>
 #include <linux/list.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/pm_qos.h>
 #include <linux/proc_fs.h>
+#include <linux/rothko_pstore.h>
+#include <linux/sched/idle.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include "cpuidle-psci.h"
 #include "mt6989/lpm_module.h"
@@ -65,15 +72,26 @@ static void __iomem *mt6989_mcusys_base;
 static void __iomem *mt6989_sysram_base;
 static struct pm_qos_request mt6989_idle_qos;
 static struct hrtimer mt6989_common_sodi_timer;
+static DEFINE_RAW_SPINLOCK(mt6989_s2idle_lock);
+static cpumask_t mt6989_s2idle_cpumask;
 static bool mt6989_spm_suspend_ready;
+static bool mt6989_s2idle_hp_disabled;
 static bool mt6989_common_sodi_enabled;
 static bool mt6989_common_sodi_saved;
 static bool mt6989_common_sodi_suspended;
 static bool mt6989_common_sodi_timer_paused;
 static bool mt6989_lpm_present __ro_after_init;
+/* 0=WFI, 1=state4(system-vcore 0x020100ff), 2=state5(SPM s2idle 0x020180ff) */
+static unsigned int s2idle_psci_mode = 2;
+module_param(s2idle_psci_mode, uint, 0644);
 static bool mt6989_lpm_ready __ro_after_init;
 static int mt6989_init_error = -ENODEV;
 static s32 mt6989_runtime_latency = PM_QOS_DEFAULT_VALUE;
+
+unsigned int mt6989_lpm_s2idle_psci_mode(void)
+{
+	return READ_ONCE(s2idle_psci_mode);
+}
 
 bool mt6989_lpm_spm_suspend_ready(void)
 {
@@ -87,15 +105,21 @@ static long mt6989_lpm_spm_dram_state(void)
 }
 
 /*
- * System suspend may only enter s2idle once the firmware advertises a valid
- * SPM DRAM constraint (BIT(1)). Otherwise the power-down sequence is left
- * half-done and the board loses power instead of resuming.
+ * MT6989 BL31 RC_SWITCH GET checks ((rc->valid & 0x3) == 0x3) -- both
+ * VALID_SW (BIT(0)) and VALID_FW (BIT(1)) -- and returns boolean 1 when ready.
+ * Legacy firmware returned the raw bitmask with BIT(1) set. Accept both.
  */
+static bool mt6989_lpm_rc_ready(long state)
+{
+	return state > 0 && ((state == 1) || (state & MT6989_SPM_VALID_FW));
+}
+
 bool mt6989_lpm_s2idle_allowed(void)
 {
-	long state = mt6989_lpm_spm_dram_state();
+	if (!mt6989_lpm_ready)
+		return false;
 
-	return state >= 0 && (state & MT6989_SPM_VALID_FW);
+	return mt6989_lpm_rc_ready(mt6989_lpm_spm_dram_state());
 }
 EXPORT_SYMBOL_GPL(mt6989_lpm_s2idle_allowed);
 
@@ -107,6 +131,61 @@ void mt6989_lpm_suspend_source(unsigned int cpu, bool enter)
 	lpm_smc_cpu_pm_lp(SUSPEND_SRC,
 			  enter ? MT_LPM_SMC_ACT_SET : MT_LPM_SMC_ACT_CLR,
 			  cpu, 0);
+}
+
+void mt6989_lpm_s2idle_enter(unsigned int cpu)
+{
+	unsigned long flags;
+	bool last_cpu;
+
+	if (!mt6989_lpm_ready)
+		return;
+
+	/* Match stock mtk-lpm.ko: set SUSPEND_SRC before updating s2idle_cpumask. */
+	lpm_smc_cpu_pm_lp(SUSPEND_SRC, MT_LPM_SMC_ACT_SET, cpu, 0);
+
+	raw_spin_lock_irqsave(&mt6989_s2idle_lock, flags);
+	cpumask_set_cpu(cpu, &mt6989_s2idle_cpumask);
+	last_cpu = (cpumask_weight(&mt6989_s2idle_cpumask) == num_online_cpus());
+	raw_spin_unlock_irqrestore(&mt6989_s2idle_lock, flags);
+
+	if (last_cpu)
+		rothko_pstore_suspend_stage(rothko_s2idle_attempt(),
+					    "s2idle last cpu enter psci", (int)cpu);
+}
+
+void mt6989_lpm_s2idle_exit(unsigned int cpu, int ret)
+{
+	unsigned long flags;
+	bool all_entered;
+	unsigned int other;
+
+	if (!mt6989_lpm_ready)
+		return;
+
+	raw_spin_lock_irqsave(&mt6989_s2idle_lock, flags);
+	all_entered = (cpumask_weight(&mt6989_s2idle_cpumask) == num_online_cpus());
+	cpumask_clear_cpu(cpu, &mt6989_s2idle_cpumask);
+	raw_spin_unlock_irqrestore(&mt6989_s2idle_lock, flags);
+
+	if (all_entered) {
+		rothko_pstore_suspend_stage(rothko_s2idle_attempt(),
+					    "s2idle first cpu exit psci", ret);
+		if (ret >= 0) {
+			/*
+			 * DT idle states carry CPUIDLE_FLAG_RCU_IDLE and arm64 cpu_suspend()
+			 * already brackets itself with ct_cpuidle_enter/exit(), so RCU is
+			 * already watching here.
+			 */
+			for_each_online_cpu(other) {
+				if (other != cpu)
+					wake_up_if_idle(other);
+			}
+			pm_system_wakeup();
+		}
+	}
+
+	lpm_smc_cpu_pm_lp(SUSPEND_SRC, MT_LPM_SMC_ACT_CLR, cpu, 0);
 }
 
 static int __init mt6989_lpm_smc_result(const char *operation,
@@ -423,89 +502,100 @@ static int __init mt6989_lpm_idle_init(void)
 	return 0;
 }
 
-static enum hrtimer_restart mt6989_lpm_enable_common_sodi(struct hrtimer *timer)
-{
-	int ret;
-
-	ret = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_COMMON_SODI5_CTRL,
-			      MT_LPM_SMC_ACT_SET, 1, 0);
-	if (ret < 0)
-		pr_err("Common SODI5 enable failed: firmware status %d\n", ret);
-	else
-		pr_info("Common SODI5 enable returned firmware status %d\n", ret);
-
-	return HRTIMER_NORESTART;
-}
-
 static int mt6989_lpm_get_common_sodi(void)
 {
 	return lpm_smc_spm_dbg(MT_SPM_DBG_SMC_COMMON_SODI5_CTRL,
 			       MT_LPM_SMC_ACT_GET, 0, 0);
 }
 
-static int mt6989_lpm_set_common_sodi(bool enable)
+static void mt6989_lpm_set_common_sodi(bool enable)
 {
-	int ret;
+	long ret;
 
-	/* Quiesce idle while the SPM firmware switches its software flag. */
 	cpuidle_pause_and_lock();
 	udelay(MT6989_COMMON_SODI_SETTLE_US);
 	ret = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_COMMON_SODI5_CTRL,
-			      MT_LPM_SMC_ACT_SET, enable, 0);
+			      MT_LPM_SMC_ACT_SET, !!enable, 0);
 	udelay(MT6989_COMMON_SODI_SETTLE_US);
 	cpuidle_resume_and_unlock();
-
-	return ret;
+	if (ret < 0)
+		pr_err("Common SODI5 %s failed: firmware status %ld\n",
+		       enable ? "enable" : "disable", ret);
 }
 
-static void mt6989_lpm_resume_sodi_timer(void)
+static void mt6989_lpm_common_sodi_workfn(struct work_struct *work)
 {
-	if (mt6989_common_sodi_timer_paused) {
-		mt6989_common_sodi_timer_paused = false;
-		hrtimer_restart(&mt6989_common_sodi_timer);
-	}
+	mt6989_lpm_set_common_sodi(true);
+}
+
+static DECLARE_WORK(mt6989_common_sodi_work, mt6989_lpm_common_sodi_workfn);
+
+static enum hrtimer_restart mt6989_lpm_enable_common_sodi(struct hrtimer *timer)
+{
+	schedule_work(&mt6989_common_sodi_work);
+	return HRTIMER_NORESTART;
 }
 
 static int mt6989_lpm_common_sodi_pm(struct notifier_block *nb,
 				    unsigned long event, void *unused)
 {
-	int ret, state;
 	long dram_state;
+	int state;
 
+	/*
+	 * Match stock 6.1 lpm_dbg_logger.c: pause COMMON_SODI5_CTRL before
+	 * suspend and restore it on PM_POST_SUSPEND, while gating hotplug
+	 * and s2idle readiness.
+	 */
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
+		mt6989_common_sodi_saved = false;
+		mt6989_common_sodi_suspended = false;
+		mt6989_common_sodi_timer_paused = false;
 		if (mt6989_common_sodi_enabled) {
 			mt6989_common_sodi_timer_paused =
-				hrtimer_cancel(&mt6989_common_sodi_timer);
+				hrtimer_cancel(&mt6989_common_sodi_timer) > 0;
+			if (cancel_work_sync(&mt6989_common_sodi_work))
+				mt6989_common_sodi_timer_paused = true;
 			state = mt6989_lpm_get_common_sodi();
-			ret = state < 0 ? state : mt6989_lpm_set_common_sodi(false);
-			if (ret < 0) {
-				mt6989_lpm_resume_sodi_timer();
-				return notifier_from_errno(ret);
+			if (state > 0) {
+				mt6989_lpm_set_common_sodi(false);
+				mt6989_common_sodi_saved = true;
+				mt6989_common_sodi_suspended = true;
 			}
-			mt6989_common_sodi_saved = state;
-			mt6989_common_sodi_suspended = true;
 		}
-
-		/* Deep system suspend needs a valid firmware DRAM constraint. */
+		cpumask_clear(&mt6989_s2idle_cpumask);
 		dram_state = mt6989_lpm_spm_dram_state();
 		WRITE_ONCE(mt6989_spm_suspend_ready,
-			   dram_state >= 0 && (dram_state & MT6989_SPM_VALID_FW));
+			   mt6989_lpm_ready && mt6989_lpm_rc_ready(dram_state));
 		if (!mt6989_lpm_spm_suspend_ready())
-			pr_info_ratelimited("SPM DRAM constraint not ready (%ld), using WFI for s2idle\n",
+			pr_info_ratelimited("SPM constraint not ready (%ld), using WFI for s2idle\n",
 					    dram_state);
+		else if (pm_suspend_default_s2idle() && !mt6989_s2idle_hp_disabled) {
+			cpu_hotplug_disable();
+			mt6989_s2idle_hp_disabled = true;
+		}
 		return NOTIFY_OK;
 	case PM_POST_SUSPEND:
 		WRITE_ONCE(mt6989_spm_suspend_ready, false);
-		if (!mt6989_common_sodi_suspended)
-			return NOTIFY_OK;
+		cpumask_clear(&mt6989_s2idle_cpumask);
+		if (mt6989_s2idle_hp_disabled) {
+			mt6989_s2idle_hp_disabled = false;
+			cpu_hotplug_enable();
+		}
+		if (mt6989_common_sodi_suspended) {
+			bool saved = mt6989_common_sodi_saved;
 
-		mt6989_common_sodi_suspended = false;
-		/* GET reports the firmware's cached flag, not the SPM state. */
-		ret = mt6989_lpm_set_common_sodi(mt6989_common_sodi_saved);
-		if (ret < 0)
-			pr_err("Common SODI5 restore failed: firmware status %d\n", ret);
-		mt6989_lpm_resume_sodi_timer();
+			mt6989_common_sodi_suspended = false;
+			mt6989_common_sodi_saved = false;
+			mt6989_lpm_set_common_sodi(saved);
+		}
+		if (mt6989_common_sodi_timer_paused) {
+			mt6989_common_sodi_timer_paused = false;
+			hrtimer_start(&mt6989_common_sodi_timer,
+				      ktime_set(MT6989_COMMON_SODI_DELAY_S, 0),
+				      HRTIMER_MODE_REL);
+		}
 		return NOTIFY_OK;
 	default:
 		return NOTIFY_DONE;
@@ -763,7 +853,7 @@ static int mt6989_spm_fw_show(struct seq_file *m, void *unused)
 	if (index < 0 || ready < 0)
 		return index < 0 ? index : ready;
 	seq_printf(m, "spmfw index: %ld\nspmfw ready: %u\n",
-		   index, !!(ready & MT6989_SPM_VALID_FW));
+		   index, mt6989_lpm_rc_ready(ready));
 	return 0;
 }
 
@@ -791,18 +881,39 @@ static int mt6989_spm_sodi_show(struct seq_file *m, void *unused)
 
 static int mt6989_spm_rc_diag_show(struct seq_file *m, void *unused)
 {
+	static const char * const rc_name[4] = { "vcore", "bus26m", "syspll", "unused" };
 	int id;
 
-	seq_printf(m, "spm_status=0x%lx fw_type=%ld\n",
+	seq_printf(m, "spm_status=0x%lx fw_type=%ld lpm_ready=%u s2idle_allowed=%u\n",
 		   (unsigned long)lpm_smc_spm(MT_SPM_SMC_UID_STATUS, MT_LPM_SMC_ACT_GET, 0, 0),
-		   (long)lpm_smc_spm(MT_SPM_SMC_UID_FW_TYPE, MT_LPM_SMC_ACT_GET, 0, 0));
+		   (long)lpm_smc_spm(MT_SPM_SMC_UID_FW_TYPE, MT_LPM_SMC_ACT_GET, 0, 0),
+		   mt6989_lpm_ready, mt6989_lpm_s2idle_allowed());
 	for (id = 0; id < 4; id++) {
 		long sw_m1 = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_SWITCH, MT_LPM_SMC_ACT_GET, id, -1);
 		long sw_0 = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_SWITCH, MT_LPM_SMC_ACT_GET, id, 0);
 		long cnt = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_CNT, MT_LPM_SMC_ACT_GET, id, 0);
 		long blk = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_COND_BLOCK, MT_LPM_SMC_ACT_GET, id, 0);
-		seq_printf(m, "rc[%d]: switch(-1)=0x%lx switch(0)=0x%lx cnt=%ld block=0x%lx\n",
-			   id, (unsigned long)sw_m1, (unsigned long)sw_0, cnt, (unsigned long)blk);
+		seq_printf(m, "rc[%d](%s): switch(-1)=0x%lx switch(0)=0x%lx cnt=%ld block=0x%lx\n",
+			   id, rc_name[id], (unsigned long)sw_m1, (unsigned long)sw_0, cnt,
+			   (unsigned long)blk);
+		if (blk) {
+			long pll = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_DUMP_PLL,
+						   MT_LPM_SMC_ACT_GET, id, 0);
+			int idx;
+
+			if (pll > 0)
+				seq_printf(m, "  rc[%d] pll=0x%lx\n", id, (unsigned long)pll);
+			for (idx = 0; idx < 32; idx++) {
+				long detail = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_BLOCK_DETAIL,
+							      MT_LPM_SMC_ACT_GET, id, idx);
+
+				if (detail < 0)
+					break;
+				if (detail)
+					seq_printf(m, "  rc[%d] block_detail[%d]=0x%lx\n",
+						   id, idx, (unsigned long)detail);
+			}
+		}
 	}
 	return 0;
 }

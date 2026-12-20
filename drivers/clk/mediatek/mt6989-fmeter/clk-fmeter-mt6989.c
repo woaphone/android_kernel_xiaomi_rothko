@@ -836,6 +836,7 @@ static void __iomem *get_base_from_comp(const char *comp)
 	node = of_find_compatible_node(NULL, NULL, comp);
 	if (node) {
 		base = of_iomap(node, 0);
+		of_node_put(node);
 		if (!base) {
 			pr_err("%s() can't find iomem for %s\n",
 					__func__, comp);

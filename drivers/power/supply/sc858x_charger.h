@@ -41,5 +41,7 @@ int sc858x_cp_get_chip_ok(struct charger_device *chgdev, bool *ok);
 int sc858x_cp_set_usb_gate_en(struct charger_device *chgdev, bool enable);
 int sc858x_cp_enable_acdrv_manual(struct charger_device *chgdev, bool manual);
 int sc858x_cp_set_otg_mode(struct charger_device *chgdev, bool enable);
+void sc858x_set_global_otg_active(bool active);
+bool sc858x_is_global_otg_active(void);
 
 #endif

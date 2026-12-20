@@ -22,6 +22,8 @@ struct power_caps {
 #endif
 
 struct tcpc_device;
+struct attribute_group;
+extern const struct attribute_group rothko_otg_attr_group;
 
 /*
  * Type-C Port Notify Chain
@@ -995,6 +997,7 @@ extern int tcpm_typec_change_role(
 
 extern int tcpm_typec_change_role_postpone(
 	struct tcpc_device *tcpc, uint8_t typec_role, bool postpone);
+int tcpm_typec_set_unattached_role(struct tcpc_device *tcpc, u8 role);
 
 extern int tcpm_typec_error_recovery(struct tcpc_device *tcpc);
 

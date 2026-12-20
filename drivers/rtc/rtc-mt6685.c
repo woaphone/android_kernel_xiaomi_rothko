@@ -1546,7 +1546,10 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	ret = devm_rtc_register_device(rtc->rtc_dev);
 	if (ret) {
 		dev_err(&pdev->dev, "register rtc device failed\n");
-	};
+		rtc_pm_notifier_registered = false;
+		unregister_pm_notifier(&rtc->pm_nb);
+		return ret;
+	}
 
 	enable_irq_wake(rtc->irq);
 

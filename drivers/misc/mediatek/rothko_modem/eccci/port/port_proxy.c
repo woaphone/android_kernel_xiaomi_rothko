@@ -127,6 +127,9 @@ static int port_dev_kernel_read(struct port_t *port, char *buf, int size)
 		return -ENODEV;
 	}
 
+	if (mutex_lock_interruptible(&port->read_mutex))
+		return -EINTR;
+
 READ_START:
 	if (skb_queue_empty(&port->rx_skb_list)) {
 		spin_lock_irq(&port->rx_wq.lock);
@@ -153,9 +156,9 @@ READ_START:
 
 	read_len = skb->len;
 
+	__skb_unlink(skb, &port->rx_skb_list);
 	if (size >= read_len) {
 		read_done = 1;
-		__skb_unlink(skb, &port->rx_skb_list);
 		/*
 		 * here we only ask for more request when rx list is empty.
 		 * no need to be too gready, because
@@ -175,14 +178,21 @@ READ_START:
 	spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
 	if (port->flags & PORT_F_CH_TRAFFIC)
 		port_ch_dump(port, 0, skb->data, read_len);
-	/* 3. copy to user */
+	/* 3. copy to caller */
 	memcpy(buf, skb->data, read_len);
 	skb_pull(skb, read_len);
-	/* 4. free request */
-	if (read_done)
+	/* 4. free request or re-queue remaining partial data */
+	if (read_done || skb->len == 0) {
 		ccci_free_skb(skb);
+	} else {
+		spin_lock_irqsave(&port->rx_skb_list.lock, flags);
+		__skb_queue_head(&port->rx_skb_list, skb);
+		spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
+		wake_up_all(&port->rx_wq);
+	}
 
  exit:
+	mutex_unlock(&port->read_mutex);
 	return ret ? ret : read_len;
 }
 
@@ -380,6 +390,9 @@ ssize_t port_dev_read(struct file *file, char *buf, size_t count, loff_t *ppos)
 	unsigned long flags = 0;
 	u64 ts_s, ts_1, ts_e;
 
+	if (mutex_lock_interruptible(&port->read_mutex))
+		return -EINTR;
+
 READ_START:
 	/* 1. get incoming request */
 	spin_lock_irqsave(&port->rx_skb_list.lock, flags);
@@ -423,19 +436,9 @@ READ_START:
 
 	read_len = skb->len;
 
+	__skb_unlink(skb, &port->rx_skb_list);
 	if (count >= read_len) {
 		full_req_done = 1;
-		__skb_unlink(skb, &port->rx_skb_list);
-		/*
-		 * here we only ask for more request when rx list is empty.
-		 * no need to be too gready, because
-		 * for most of the case, queue will not stop
-		 * sending request to port.
-		 * actually we just need to ask by ourselves when
-		 * we rejected requests before. these
-		 * rejected requests will staty in queue's buffer and may
-		 * never get a chance to be handled again.
-		 */
 		if (port->rx_skb_list.qlen == 0)
 			port_ask_more_req_to_md(port);
 	} else {
@@ -452,13 +455,24 @@ READ_START:
 			"read on %s, copy to user failed, %d/%zu\n",
 			port->name, read_len, count);
 		ret = -EFAULT;
+		spin_lock_irqsave(&port->rx_skb_list.lock, flags);
+		__skb_queue_head(&port->rx_skb_list, skb);
+		spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
+		wake_up_all(&port->rx_wq);
+		goto exit;
 	}
 	ts_1 = local_clock();
 
 	skb_pull(skb, read_len);
-	/* 4. free request */
-	if (full_req_done)
+	/* 4. free request or re-queue remaining partial data */
+	if (full_req_done || skb->len == 0) {
 		ccci_free_skb(skb);
+	} else {
+		spin_lock_irqsave(&port->rx_skb_list.lock, flags);
+		__skb_queue_head(&port->rx_skb_list, skb);
+		spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
+		wake_up_all(&port->rx_wq);
+	}
 
 	ts_e = local_clock();
 	if (ts_e - ts_s > 1000000000ULL)
@@ -470,6 +484,7 @@ READ_START:
 
 
  exit:
+	mutex_unlock(&port->read_mutex);
 	return ret ? ret : read_len;
 }
 
@@ -672,30 +687,36 @@ long port_dev_compat_ioctl(struct file *filp, unsigned int cmd,
 int port_dev_mmap(struct file *fp, struct vm_area_struct *vma)
 {
 	struct port_t *port = fp->private_data;
-	int len, ret;
-	unsigned long pfn;
+	int ret;
+	unsigned long pfn, len, smem_size;
 	struct ccci_smem_region *wifi_smem = NULL;
 
 	if (port->rx_ch != CCCI_WIFI_RX)
 		return -EFAULT;
 
+	if (vma->vm_pgoff != 0 || (vma->vm_flags & VM_EXEC) ||
+	    vma->vm_end <= vma->vm_start)
+		return -EINVAL;
+
 	wifi_smem = ccci_md_get_smem_by_user_id(SMEM_USER_MD_WIFI_PROXY);
 	if (wifi_smem == NULL)
 		return -EFAULT;
-	wifi_smem->size &= ~(PAGE_SIZE - 1);
+	if (!PAGE_ALIGNED(wifi_smem->base_ap_view_phy))
+		return -EINVAL;
+	smem_size = wifi_smem->size & ~(PAGE_SIZE - 1);
+	wifi_smem->size = smem_size;
+	len = vma->vm_end - vma->vm_start;
 	CCCI_NORMAL_LOG(0, CHAR,
 			"remap wifi smem addr:0x%llx len:%d  map-len:%lu\n",
 			(unsigned long long)wifi_smem->base_ap_view_phy,
-			wifi_smem->size, vma->vm_end - vma->vm_start);
-	if ((vma->vm_end - vma->vm_start) > wifi_smem->size) {
+			wifi_smem->size, len);
+	if (smem_size == 0 || !PAGE_ALIGNED(len) || len > smem_size) {
 		CCCI_ERROR_LOG(0, CHAR,
 			"invalid mm size request from %s\n",
 			port->name);
 		return -EINVAL;
 	}
 
-	len = (vma->vm_end - vma->vm_start) < wifi_smem->size ?
-		vma->vm_end - vma->vm_start : wifi_smem->size;
 	pfn = wifi_smem->base_ap_view_phy;
 	pfn >>= PAGE_SHIFT;
 	/* ensure that memory does not get swapped to disk */
@@ -736,6 +757,7 @@ static inline int port_struct_init(struct port_t *port,
 	if (port->tx_ch == CCCI_UDC_TX)
 		skb_queue_head_init(&port->rx_skb_list_hp);
 	init_waitqueue_head(&port->rx_wq);
+	mutex_init(&port->read_mutex);
 	port->tx_busy_count = 0;
 	port->rx_busy_count = 0;
 	atomic_set(&port->usage_cnt, 0);

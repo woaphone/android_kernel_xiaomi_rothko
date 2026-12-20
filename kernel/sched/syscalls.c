@@ -9,6 +9,7 @@
  */
 #include <linux/sched.h>
 #include <linux/cpuset.h>
+#include <linux/rothko_metis.h>
 #include <linux/sched/debug.h>
 
 #include <uapi/linux/sched/types.h>
@@ -1237,6 +1238,103 @@ out_free_cpus_allowed:
 	return retval;
 }
 
+#ifdef ROTHKO_TASK_POLICY
+/* Keep the requested user mask separate from a temporary cluster override.
+ * __sched_setaffinity() intersects the effective mask with the live cpuset
+ * and rechecks it after migration. Never edit cpus_mask directly.
+ */
+static DEFINE_MUTEX(metis_affinity_lock);
+
+int metis_rebind(struct task_struct *p, unsigned long cluster)
+{
+	struct affinity_context ac = {};
+	cpumask_t target;
+	int ret;
+
+	if (p->flags & (PF_KTHREAD | PF_NO_SETAFFINITY))
+		return -EINVAL;
+	if (!capable(CAP_SYS_NICE) &&
+	    !uid_eq(current_euid(), KUIDT_INIT(1000)))
+		return -EPERM;
+	ret = security_task_setscheduler(p);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&metis_affinity_lock);
+	if (cluster) {
+		cpumask_clear(&target);
+		cpumask_bits(&target)[0] = cluster;
+	} else {
+		guard(raw_spinlock_irqsave)(&p->pi_lock);
+		cpumask_copy(&target, p->user_cpus_ptr ?: task_cpu_possible_mask(p));
+	}
+	ac.new_mask = &target;
+	ac.flags = SCA_METIS;
+	ret = __sched_setaffinity(p, &ac);
+	if (!ret)
+		WRITE_ONCE(metis_cluster(p), cluster);
+	return ret;
+}
+
+/* Only break inherited single-CPU constraints for a managed app thread.
+ * Keep explicit parent requests on the parent, and never cross cpusets.
+ */
+bool metis_fork_mask(struct task_struct *child)
+{
+	struct affinity_context ac = { .flags = SCA_USER | SCA_CHECK };
+	cpumask_t allowed;
+	int ret;
+
+	if (!same_thread_group(current, child) || current->flags & PF_KTHREAD ||
+	    current->nr_cpus_allowed != 1 ||
+	    !(READ_ONCE(metis_game(current)) || READ_ONCE(metis_cluster(current)) ||
+	      metis_uid_mask(current)))
+		return false;
+
+	cpuset_cpus_allowed(child, &allowed);
+	if (cpumask_weight(&allowed) <= 1)
+		return false;
+	ac.new_mask = &allowed;
+	ret = __set_cpus_allowed_ptr(child, &ac);
+	kfree(ac.user_mask);
+	return !ret;
+}
+
+static int metis_user_affinity(struct task_struct *p, struct affinity_context *ac)
+{
+	unsigned long cluster, uid_mask;
+	cpumask_t allowed;
+	int ret;
+
+	if (p->flags & PF_KTHREAD)
+		return __sched_setaffinity(p, ac);
+
+	uid_mask = metis_uid_mask(p);
+	if (!uid_mask && !READ_ONCE(metis_cluster(p)))
+		return __sched_setaffinity(p, ac);
+
+	guard(mutex)(&metis_affinity_lock);
+	cluster = READ_ONCE(metis_cluster(p));
+	if (!cluster && !uid_mask)
+		return __sched_setaffinity(p, ac);
+
+	cpuset_cpus_allowed(p, &allowed);
+	if (!cpumask_intersects(&allowed, ac->new_mask))
+		return -EINVAL;
+	if (cluster) {
+		cpumask_bits(&allowed)[0] &= cluster;
+	} else {
+		/* A cluster UID policy is a preference, not an exclusive CPU. */
+		cpumask_copy(ac->user_mask, &allowed);
+	}
+	ac->new_mask = &allowed;
+	ret = __sched_setaffinity(p, ac);
+	if (!ret && !cluster)
+		WRITE_ONCE(metis_prefer(p), uid_mask);
+	return ret;
+}
+#endif
+
 long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 {
 	struct affinity_context ac;
@@ -1281,7 +1379,11 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 		.flags     = SCA_USER,
 	};
 
+#ifdef ROTHKO_TASK_POLICY
+	retval = metis_user_affinity(p, &ac);
+#else
 	retval = __sched_setaffinity(p, &ac);
+#endif
 	trace_android_rvh_sched_setaffinity(p, in_mask, &retval);
 	kfree(ac.user_mask);
 

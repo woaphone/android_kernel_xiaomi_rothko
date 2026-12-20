@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 
+#include <tcpci_core.h>
 #include <tcpm.h>
 #include "adapter_class.h"
 
@@ -25,6 +26,7 @@ struct mtk_pd_adapter_info {
 	int active_idx;
 	struct mutex idx_lock;
 	u32 nr_port;
+	unsigned int nr_notifiers;
 	struct tcpc_device **tcpc;
 	int *pd_type;
 	struct info_notifier_block *pd_nb;
@@ -124,7 +126,7 @@ static void find_active_idx_and_notification(struct mtk_pd_adapter_info *info,
 {
 	int i = 0, active_idx = 0, pre_active_idx = info->active_idx;
 	struct adapter_device *adapter = info->adapter;
-	unsigned long evt = pd_type_to_adapter_event(info->pd_type[active_idx]);
+	unsigned long evt;
 
 	/* lower index has higher priority */
 	for (i = 0; i < info->nr_port; i++) {
@@ -135,6 +137,7 @@ static void find_active_idx_and_notification(struct mtk_pd_adapter_info *info,
 	}
 	if (i >= info->nr_port)
 		active_idx = pre_active_idx;
+	evt = pd_type_to_adapter_event(info->pd_type[active_idx]);
 
 	if (active_idx != pre_active_idx) {
 		if (info->pd_type[pre_active_idx] != MTK_PD_CONNECT_NONE)
@@ -167,6 +170,20 @@ static void pd_reset_xiaomi_state(struct adapter_device *adapter)
 	adapter->verify_done = false;
 	memset(&adapter->vdm_data, 0, sizeof(adapter->vdm_data));
 	memset(adapter->received_pdos, 0, sizeof(adapter->received_pdos));
+}
+
+static void pd_report_connect_state(struct mtk_pd_adapter_info *info, int idx, u8 state)
+{
+	if (state >= ARRAY_SIZE(pd_connect_tbl))
+		info->pd_type[idx] = MTK_PD_CONNECT_NONE;
+	else
+		info->pd_type[idx] = pd_connect_tbl[state];
+	if (state == PD_CONNECT_NONE)
+		pd_reset_xiaomi_state(info->adapter);
+	else if (state == PD_CONNECT_PE_READY_SNK || state == PD_CONNECT_PE_READY_SNK_PD30 ||
+		 state == PD_CONNECT_PE_READY_SNK_APDO)
+		info->adapter->uvdm_state = USBPD_UVDM_CONNECT;
+	find_active_idx_and_notification(info, idx);
 }
 
 static void pd_handle_cvdm_response(struct mtk_pd_adapter_info *info,
@@ -257,18 +274,7 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 		dev_info(info->dev, "%s: pd state = %d\n",
 			 __func__, noti->pd_state.connected);
 		mutex_lock(&info->idx_lock);
-		if (noti->pd_state.connected >= ARRAY_SIZE(pd_connect_tbl))
-			info->pd_type[idx] = MTK_PD_CONNECT_NONE;
-		else
-			info->pd_type[idx] =
-				pd_connect_tbl[noti->pd_state.connected];
-		if (noti->pd_state.connected == PD_CONNECT_NONE)
-			pd_reset_xiaomi_state(adapter);
-		else if (noti->pd_state.connected == PD_CONNECT_PE_READY_SNK ||
-			 noti->pd_state.connected == PD_CONNECT_PE_READY_SNK_PD30 ||
-			 noti->pd_state.connected == PD_CONNECT_PE_READY_SNK_APDO)
-			adapter->uvdm_state = USBPD_UVDM_CONNECT;
-		find_active_idx_and_notification(info, idx);
+		pd_report_connect_state(info, idx, noti->pd_state.connected);
 		mutex_unlock(&info->idx_lock);
 		break;
 	case TCP_NOTIFY_TYPEC_STATE:
@@ -536,8 +542,7 @@ static int pd_get_cap(struct adapter_device *dev, enum adapter_cap_type type,
 	if (info == NULL)
 		return ret;
 
-	if (info->adapter && info->adapter->verify_process &&
-	    type != MTK_PD_APDO_REGAIN)
+	if (dev->verify_process && type != MTK_PD_APDO_REGAIN)
 		return MTK_ADAPTER_ERROR;
 
 	mutex_lock(&info->idx_lock);
@@ -581,9 +586,8 @@ static int pd_get_cap(struct adapter_device *dev, enum adapter_cap_type type,
 			info->pd_type[active_idx] = MTK_PD_CONNECT_PE_READY_SNK_APDO;
 			mutex_unlock(&info->idx_lock);
 		}
-		if (type == MTK_PD_APDO_REGAIN && info->adapter)
-			srcu_notifier_call_chain(&info->adapter->evt_nh,
-						 TA_ATTACH, &active_idx);
+		if (type == MTK_PD_APDO_REGAIN)
+			srcu_notifier_call_chain(&dev->evt_nh, TA_ATTACH, &active_idx);
 	} else if (type == MTK_PD) {
 		ret = pd_get_cap_pdo(info, active_idx, cap);
 		if (ret == MTK_ADAPTER_OK && cap->attach_gen != fixed_cap.attach_gen)
@@ -803,13 +807,12 @@ static int pd_send_hardreset(struct adapter_device *dev)
 static int tcp_dpm_event_cb_uvdm(struct tcpc_device *tcpc, int ret,
 				 struct tcp_dpm_event *event)
 {
-	struct mtk_pd_adapter_info *info = event->user_data;
+	struct adapter_device *adapter = event->user_data;
 
-	if (!info)
-		return 0;
-	dev_info(info->dev, "%s: ret=%d\n", __func__, ret);
-	if (ret != TCP_DPM_RET_SUCCESS && info->adapter)
-		info->adapter->uvdm_state = USBPD_UVDM_NAN_ACK;
+	dev_info(&adapter->dev, "%s: ret=%d\n", __func__, ret);
+	if (ret != TCP_DPM_RET_SUCCESS)
+		adapter->uvdm_state = USBPD_UVDM_NAN_ACK;
+	put_device(&adapter->dev);
 	return 0;
 }
 
@@ -880,7 +883,7 @@ static int pd_request_vdm_cmd(struct adapter_device *dev, enum uvdm_state cmd,
 	struct tcp_dpm_custom_vdm_data cvdm_data;
 	struct tcp_dpm_event_cb_data cb_data = {
 		.event_cb = tcp_dpm_event_cb_uvdm,
-		.user_data = info,
+		.user_data = dev,
 	};
 	u32 out[USBPD_UVDM_SS_LEN] = {0};
 	int active_idx, ret, i;
@@ -930,7 +933,10 @@ static int pd_request_vdm_cmd(struct adapter_device *dev, enum uvdm_state cmd,
 
 	dev_info(info->dev, "%s: cmd=%d hdr=0x%08x cnt=%u\n",
 		 __func__, cmd, cvdm_data.data[0], cvdm_data.cnt);
+	get_device(&dev->dev);
 	ret = tcpm_dpm_send_custom_vdm(info->tcpc[active_idx], &cvdm_data, &cb_data);
+	if (ret != TCPM_SUCCESS)
+		put_device(&dev->dev);
 	return to_mtk_adapter_ret(ret);
 }
 
@@ -1033,23 +1039,19 @@ static struct adapter_ops adapter_ops = {
 
 static void mtk_pd_adapter_remove_helper(struct mtk_pd_adapter_info *info)
 {
-	int i = 0, ret = 0;
+	int i;
 
-	mutex_destroy(&info->idx_lock);
-	if (!info->tcpc)
-		return;
-	for (i = 0; i < info->nr_port; i++) {
-		if (!info->tcpc[i])
-			return;
-		ret = unregister_tcp_dev_notifier(info->tcpc[i],
-						  &info->pd_nb[i].nb,
-						  TCP_NOTIFY_TYPE_ALL);
-		if (ret < 0)
-			return;
+	while (info->nr_notifiers) {
+		i = --info->nr_notifiers;
+		unregister_tcp_dev_notifier(info->tcpc[i], &info->pd_nb[i].nb,
+					    TCP_NOTIFY_TYPE_ALL);
 	}
-	if (IS_ERR(info->adapter))
-		return;
-	adapter_device_unregister(info->adapter);
+	if (!IS_ERR_OR_NULL(info->adapter))
+		adapter_device_unregister(info->adapter);
+	if (info->tcpc)
+		for (i = 0; i < info->nr_port && info->tcpc[i]; i++)
+			put_device(&info->tcpc[i]->dev);
+	mutex_destroy(&info->idx_lock);
 }
 
 #define INFO_DEVM_KCALLOC(member)					\
@@ -1078,6 +1080,8 @@ static int mtk_pd_adapter_probe(struct platform_device *pdev)
 				      __func__, ret);
 		info->nr_port = 1;
 	}
+	if (!info->nr_port)
+		return -EINVAL;
 	INFO_DEVM_KCALLOC(tcpc);
 	INFO_DEVM_KCALLOC(pd_type);
 	INFO_DEVM_KCALLOC(pd_nb);
@@ -1099,18 +1103,6 @@ static int mtk_pd_adapter_probe(struct platform_device *pdev)
 					    "waiting for %s\n", name);
 			goto out;
 		}
-
-		info->pd_nb[i].nb.notifier_call = pd_tcp_notifier_call;
-		info->pd_nb[i].info = info;
-		ret = register_tcp_dev_notifier(info->tcpc[i],
-						&info->pd_nb[i].nb,
-						TCP_NOTIFY_TYPE_ALL);
-		if (ret < 0) {
-			dev_notice(info->dev,
-				   "%s register port%d notifier fail(%d)",
-				   __func__, i, ret);
-			goto out;
-		}
 	}
 
 	info->force_cv = of_property_read_bool(np, "force-cv");
@@ -1130,7 +1122,28 @@ static int mtk_pd_adapter_probe(struct platform_device *pdev)
 				      __func__, adapter_name, ret);
 		goto out;
 	}
-	adapter_dev_set_drvdata(info->adapter, info);
+	for (i = 0; i < info->nr_port; i++) {
+		info->pd_nb[i].nb.notifier_call = pd_tcp_notifier_call;
+		info->pd_nb[i].info = info;
+		ret = register_tcp_dev_notifier(info->tcpc[i], &info->pd_nb[i].nb,
+						TCP_NOTIFY_TYPE_ALL);
+		if (ret < 0) {
+			dev_err(info->dev, "cannot register port%d notifier: %d\n", i, ret);
+			goto out;
+		}
+		info->nr_notifiers++;
+#if IS_ENABLED(CONFIG_USB_POWER_DELIVERY)
+		/* A charger may already have negotiated before this port subscribed. */
+		mutex_lock(&info->idx_lock);
+		if (info->pd_type[i] == MTK_PD_CONNECT_NONE) {
+			u8 state = READ_ONCE(info->tcpc[i]->pd_port.pd_connect_state);
+
+			if (state != PD_CONNECT_NONE)
+				pd_report_connect_state(info, i, state);
+		}
+		mutex_unlock(&info->idx_lock);
+#endif
+	}
 
 	dev_info(info->dev, "%s successfully\n", __func__);
 

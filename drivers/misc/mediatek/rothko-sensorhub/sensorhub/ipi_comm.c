@@ -242,8 +242,8 @@ static void ipi_comm_complete(unsigned char *buffer, unsigned int len)
 	spin_lock(&hw_transfer_lock);
 	if (!hw->context)
 		goto out;
-	/* only copy hw->rx_len bytes to hw->rx to avoid memory corruption */
-	memcpy(hw->rx, buffer, hw->rx_len);
+	/* only copy min(len, hw->rx_len) bytes to hw->rx to avoid OOB read/write */
+	memcpy(hw->rx, buffer, min(len, hw->rx_len));
 	/* hw->count give real len */
 	hw->count = len;
 	hw->wakeup_time = ktime_get_boottime_ns();

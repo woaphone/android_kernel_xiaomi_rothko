@@ -18,6 +18,7 @@
 #include <linux/init.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/limits.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -46,9 +47,10 @@
 #define MT6989_FDVFS_MAGIC	0xabcd0001
 #define MT6989_MAX_DOMAINS	8U
 #define ANDROID_AID_SYSTEM	1000
-#define MT6989_CCI_MIN_KHZ		300000U
+#define MT6989_DSU_FREQ_OFFSET		0x370
+#define MT6989_CCI_MIN_KHZ		500000U
 #define MT6989_CCI_MAX_KHZ		1950000U
-#define MT6989_CCI_SINGLE_RATIO_PCT	50U
+#define MT6989_CCI_SINGLE_RATIO_PCT	57U
 #define MT6989_CCI_MULTI_RATIO_PCT	57U
 #define MT6989_CCI_MULTI_THRESH_KHZ	1600000U
 
@@ -70,7 +72,10 @@ struct mtk_cpufreq_priv {
 	void __iomem *fdvfs_cci;
 	raw_spinlock_t fdvfs_cci_lock;
 	unsigned int domain_freq[MT6989_MAX_DOMAINS];
+	unsigned int cci_min_khz;
+	unsigned int cci_max_khz;
 	u32 last_cci_code;
+	u8 cci_init_mask;
 	bool perf_state_in_khz;
 };
 
@@ -82,6 +87,7 @@ struct mtk_cpufreq_domain {
 	void __iomem *base;
 	int nr_opp;
 	unsigned int domain_idx;
+	unsigned int last_index;
 };
 
 struct mtk_cpufreq_variant {
@@ -169,6 +175,33 @@ static int mtk_cpufreq_hw_mt6989_init(struct mtk_cpufreq_priv *priv)
 		return -ENOMEM;
 
 	priv->perf_state_in_khz = !!readl_relaxed(base + MT6989_CPUFREQ_SCALING);
+	priv->cci_min_khz = MT6989_CCI_MIN_KHZ;
+	priv->cci_max_khz = MT6989_CCI_MAX_KHZ;
+	{
+		u32 opp, raw, freq, prev_freq = 0;
+		unsigned int dsu_max = 0, dsu_min = UINT_MAX;
+		unsigned int nr_dsu = 0;
+
+		for (opp = 0; opp < LUT_MAX_ENTRIES; opp++) {
+			raw = readl_relaxed(base + MT6989_DSU_FREQ_OFFSET + opp * LUT_ROW_SIZE);
+			freq = FIELD_GET(LUT_FREQ, raw) * 1000;
+			if (!freq || freq == prev_freq)
+				break;
+			if (freq > dsu_max)
+				dsu_max = freq;
+			if (freq < dsu_min)
+				dsu_min = freq;
+			prev_freq = freq;
+			nr_dsu++;
+		}
+		if (nr_dsu > 0 && dsu_min >= 300000U && dsu_max <= 3000000U &&
+		    dsu_min <= dsu_max) {
+			priv->cci_min_khz = dsu_min;
+			priv->cci_max_khz = dsu_max;
+			dev_info(priv->dev, "MT6989 DSU OPP range: %u-%u kHz (%u OPPs)\n",
+				 dsu_min, dsu_max, nr_dsu);
+		}
+	}
 	iounmap(base);
 
 	fdvfs = of_find_compatible_node(NULL, NULL, "mediatek,fdvfs");
@@ -266,19 +299,20 @@ static void mtk_cpufreq_hw_mt6989_update_cci(struct mtk_cpufreq_priv *priv,
 			active_high++;
 	}
 	/*
-	 * Single-cluster bursts (e.g. solo P7 @ 3400 MHz) rarely saturate L3/DSU,
-	 * so 50% (1700 MHz) avoids pinning the shared vbuck9 rail to CCI's
-	 * 1950 MHz ceiling. When 2+ clusters run >= 1.6 GHz concurrently (real
-	 * multi-core / gaming loads), step up to 57% (up to full 1950 MHz).
+	 * Match stock MT6989 6.1 per-OPP DSU table scaling (~57%, up to 1950 MHz)
+	 * and v12 smoothness baseline (dropping single-cluster ratio to 50% in v11
+	 * caused UI jank regression). Deduplicate writes via last_cci_code and use
+	 * writel_relaxed() matching stock cpufreq_fdvfs_cci_switch().
 	 */
 	ratio_pct = active_high >= 2 ? MT6989_CCI_MULTI_RATIO_PCT
 				     : MT6989_CCI_SINGLE_RATIO_PCT;
 	cci_freq = clamp((unsigned int)div_u64((u64)max_freq * ratio_pct, 100),
-			 MT6989_CCI_MIN_KHZ, MT6989_CCI_MAX_KHZ);
+			 priv->cci_min_khz ?: MT6989_CCI_MIN_KHZ,
+			 priv->cci_max_khz ?: MT6989_CCI_MAX_KHZ);
 	cci_code = DIV_ROUND_UP(cci_freq, FDVFS_FDIV_HZ);
 	if (cci_code != priv->last_cci_code) {
 		priv->last_cci_code = cci_code;
-		writel(cci_code, priv->fdvfs_cci);
+		writel_relaxed(cci_code, priv->fdvfs_cci);
 	}
 	raw_spin_unlock_irqrestore(&priv->fdvfs_cci_lock, flags);
 }
@@ -310,10 +344,13 @@ static int mtk_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 			   priv->perf_state_in_khz)) {
 		mtk_cpufreq_hw_fdvfs_switch(target_freq, policy);
 	} else if (priv->perf_state_in_khz) {
+		mtk_cpufreq_hw_mt6989_update_cci(priv, data->domain_idx, target_freq);
 		writel_relaxed(target_freq, data->reg_bases[REG_FREQ_PERF_STATE]);
 	} else {
+		mtk_cpufreq_hw_mt6989_update_cci(priv, data->domain_idx, target_freq);
 		writel_relaxed(index, data->reg_bases[REG_FREQ_PERF_STATE]);
 	}
+	data->last_index = index;
 
 	return 0;
 }
@@ -352,19 +389,27 @@ static unsigned int mtk_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 					       unsigned int target_freq)
 {
 	struct mtk_cpufreq_domain *data = policy->driver_data;
-	unsigned int index;
+	unsigned int index, resolved_freq;
 
 	index = cpufreq_table_find_index_dl(policy, target_freq, false);
 
-	/* Fast requests use FDVFS whenever its request interface is live. */
-	if (data->parent->fdvfs)
-		mtk_cpufreq_hw_fdvfs_switch(target_freq, policy);
-	else if (data->parent->perf_state_in_khz)
-		writel_relaxed(target_freq, data->reg_bases[REG_FREQ_PERF_STATE]);
-	else
-		writel_relaxed(index, data->reg_bases[REG_FREQ_PERF_STATE]);
+	resolved_freq = policy->freq_table[index].frequency;
 
-	return policy->freq_table[index].frequency;
+	/* Fast requests use FDVFS whenever its request interface is live. */
+	if (data->parent->fdvfs) {
+		mtk_cpufreq_hw_fdvfs_switch(resolved_freq, policy);
+	} else if (data->parent->perf_state_in_khz) {
+		mtk_cpufreq_hw_mt6989_update_cci(data->parent, data->domain_idx,
+						 resolved_freq);
+		writel_relaxed(resolved_freq, data->reg_bases[REG_FREQ_PERF_STATE]);
+	} else {
+		mtk_cpufreq_hw_mt6989_update_cci(data->parent, data->domain_idx,
+						 resolved_freq);
+		writel_relaxed(index, data->reg_bases[REG_FREQ_PERF_STATE]);
+	}
+
+	data->last_index = index;
+	return resolved_freq;
 }
 
 static int mtk_cpu_create_freq_table(struct platform_device *pdev,
@@ -492,6 +537,7 @@ static int mtk_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	}
 
 	data = policy->driver_data;
+	data->last_index = UINT_MAX;
 
 	latency = readl_relaxed(data->reg_bases[REG_FREQ_LATENCY]) * 1000;
 	if (!latency)
@@ -514,13 +560,24 @@ static int mtk_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		pr_info("SVS of CPU%d is not enabled\n", policy->cpu);
 	}
 
-	if (data->parent->fdvfs_cci) {
+	if (data->parent->fdvfs_cci &&
+	    data->domain_idx < ARRAY_SIZE(data->parent->domain_freq)) {
+		struct mtk_cpufreq_priv *priv = data->parent;
 		unsigned int cur_freq = mtk_cpufreq_hw_get(policy->cpu);
+		unsigned long flags;
+		bool all_ready;
 
 		if (!cur_freq && data->nr_opp > 0)
-			cur_freq = data->table[data->nr_opp - 1].frequency;
-		mtk_cpufreq_hw_mt6989_update_cci(data->parent, data->domain_idx,
-						 cur_freq);
+			cur_freq = data->table[0].frequency;
+		raw_spin_lock_irqsave(&priv->fdvfs_cci_lock, flags);
+		priv->domain_freq[data->domain_idx] = cur_freq;
+		if (data->domain_idx < 8)
+			priv->cci_init_mask |= BIT(data->domain_idx);
+		all_ready = (priv->cci_init_mask & 0x7) == 0x7;
+		raw_spin_unlock_irqrestore(&priv->fdvfs_cci_lock, flags);
+		if (all_ready)
+			mtk_cpufreq_hw_mt6989_update_cci(priv, data->domain_idx,
+							 cur_freq);
 	}
 
 	return 0;
@@ -551,22 +608,28 @@ static void mtk_cpufreq_register_em(struct cpufreq_policy *policy)
 
 static void mtk_cpufreq_hw_ready(struct cpufreq_policy *policy)
 {
-	static const struct attribute scaling_min = { .name = "scaling_min_freq" };
+	static const struct attribute scaling_attrs[] = {
+		{ .name = "scaling_min_freq" },
+		{ .name = "scaling_max_freq" },
+	};
 	struct mtk_cpufreq_domain *data = policy->driver_data;
+	unsigned int i;
 	int ret;
 
 	if (data->parent->variant != &cpufreq_mtk_mt6989_variant)
 		return;
 
 	/* Match the vendor PowerHAL account and mode used by init. */
-	ret = sysfs_file_change_owner(&policy->kobj, scaling_min.name,
-				      KUIDT_INIT(ANDROID_AID_SYSTEM),
-				      KGIDT_INIT(ANDROID_AID_SYSTEM));
-	if (!ret)
-		ret = sysfs_chmod_file(&policy->kobj, &scaling_min, 0660);
-	if (ret)
-		dev_warn(data->parent->dev, "policy%u minimum frequency permissions: %d\n",
-			 policy->cpu, ret);
+	for (i = 0; i < ARRAY_SIZE(scaling_attrs); i++) {
+		ret = sysfs_file_change_owner(&policy->kobj, scaling_attrs[i].name,
+					      KUIDT_INIT(ANDROID_AID_SYSTEM),
+					      KGIDT_INIT(ANDROID_AID_SYSTEM));
+		if (!ret)
+			ret = sysfs_chmod_file(&policy->kobj, &scaling_attrs[i], 0660);
+		if (ret)
+			dev_warn(data->parent->dev, "policy%u %s permissions: %d\n",
+				 policy->cpu, scaling_attrs[i].name, ret);
+	}
 }
 
 static struct cpufreq_driver cpufreq_mtk_hw_driver = {

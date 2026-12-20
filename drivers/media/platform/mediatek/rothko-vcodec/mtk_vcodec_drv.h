@@ -517,9 +517,13 @@ struct venc_frm_buf {
 	struct dma_buf *qpmap_dma;
 	dma_addr_t qpmap_dma_addr;
 	struct dma_buf *metabuffer_dma;
+	struct dma_buf_attachment *metabuffer_dma_att;
+	struct sg_table *metabuffer_sgt;
 	dma_addr_t metabuffer_addr;
 	dma_addr_t dyparams_dma_addr;
 	struct dma_buf *dyparams_dma;
+	struct dma_buf_attachment *dyparams_dma_att;
+	struct sg_table *dyparams_sgt;
 };
 
 struct dma_gen_buf {

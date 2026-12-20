@@ -12,6 +12,7 @@
  * Copyright (c) 2020 MediaTek Inc.
  */
 
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -1449,20 +1450,33 @@ static int mt6375_enable_floating_ground(struct mt6375_tcpc_data *ddata,
 	return 0;
 }
 
-static int mt6375_floating_ground_evt_process(struct mt6375_tcpc_data *ddata)
+static int mt6375_get_wd0_state(struct tcpc_device *tcpc)
 {
+	struct mt6375_tcpc_data *ddata = tcpc_get_dev_data(tcpc);
 	int ret;
 	bool en;
 	u8 data;
 
 	ret = mt6375_is_floating_ground_enabled(ddata, &en);
-	if (ret < 0 || !en)
+	if (ret < 0)
 		return ret;
+	if (!en)
+		return -ENODATA;
 	ret = mt6375_read8(ddata, MT6375_REG_WD0SET, &data);
 	if (ret < 0)
 		return ret;
-	return tcpci_notify_wd0_state(ddata->tcpc,
-				      !!(data & MT6375_MSK_WD0PULL_STS));
+	return !!(data & MT6375_MSK_WD0PULL_STS);
+}
+
+static int mt6375_floating_ground_evt_process(struct mt6375_tcpc_data *ddata)
+{
+	int state = mt6375_get_wd0_state(ddata->tcpc);
+
+	if (state == -ENODATA)
+		return 0;
+	if (state < 0)
+		return state;
+	return tcpci_notify_wd0_state(ddata->tcpc, state);
 }
 
 /*
@@ -1575,8 +1589,17 @@ static int mt6375_tcpc_init(struct tcpc_device *tcpc, bool sw_reset)
 		mt6375_enable_wd_polling(ddata, true);
 	}
 
-	if (tcpc->tcpc_flags & TCPC_FLAGS_FLOATING_GROUND)
-		mt6375_enable_floating_ground(ddata, true);
+	if (tcpc->tcpc_flags & TCPC_FLAGS_FLOATING_GROUND) {
+		/* tcpc_typec_init() consumes this sample under the same Type-C lock. */
+		tcpc->tcpc_flags &= ~TCPC_FLAGS_WD0_INITIAL_HIGH;
+		ret = mt6375_enable_floating_ground(ddata, true);
+		if (!ret)
+			ret = mt6375_get_wd0_state(tcpc);
+		if (ret > 0)
+			tcpc->tcpc_flags |= TCPC_FLAGS_WD0_INITIAL_HIGH;
+		else if (ret < 0)
+			dev_warn(ddata->dev, "unable to sample initial WD0 state: %d\n", ret);
+	}
 
 	return 0;
 }
@@ -2623,15 +2646,28 @@ static struct tcpc_ops mt6375_tcpc_ops = {
 static irqreturn_t mt6375_pd_evt_handler(int irq, void *data)
 {
 	struct mt6375_tcpc_data *ddata = data;
-	int ret = 0;
+	unsigned int errors = 0;
+	int ret;
 
 	MT6375_DBGINFO("++\n");
 	pm_stay_awake(ddata->dev);
-	do {
+	for (;;) {
 		tcpci_lock_typec(ddata->tcpc);
 		ret = tcpci_alert(ddata->tcpc, false);
 		tcpci_unlock_typec(ddata->tcpc);
-	} while (ret != -ENODATA);
+		if (ret == -ENODATA)
+			break;
+		if (ret >= 0) {
+			errors = 0;
+			continue;
+		}
+		/* The parent PMIC has already acknowledged this nested IRQ. */
+		if (++errors == 3) {
+			dev_err_ratelimited(ddata->dev, "PD alert I/O failed: %d\n", ret);
+			break;
+		}
+		usleep_range(1000, 2000);
+	}
 	pm_relax(ddata->dev);
 	MT6375_DBGINFO("--\n");
 

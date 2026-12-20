@@ -633,7 +633,7 @@ static ssize_t ssmr_store(struct kobject *kobj, struct kobj_attribute *attr,
 	int buf_size;
 	int feat = 0, ret;
 
-	ret = sscanf(cmd, "%s", buf);
+	ret = sscanf(cmd, "%63s", buf);
 	if (ret) {
 
 		buf_size = min(count - 1, (sizeof(buf) - 1));

@@ -320,18 +320,29 @@ static void handle_init_ack_msg(struct mtk_vcodec_dev *dev, struct vdec_vcu_ipi_
 	struct vdec_vcu_inst *vcu = (struct vdec_vcu_inst *)
 		(unsigned long)msg->ap_inst_addr;
 	__u64 shmem_pa_start = (__u64)vcp_get_reserve_mem_phys(VDEC_MEM_ID);
-	__u64 inst_offset = ((msg->vcu_inst_addr & 0x0FFFFFFF) - (shmem_pa_start & 0x0FFFFFFF));
+	__u64 shmem_va_start = (__u64)vcp_get_reserve_mem_virt(VDEC_MEM_ID);
+	__u64 mem_size = (__u64)vcp_get_reserve_mem_size(VDEC_MEM_ID);
+	__u64 inst_offset = ((msg->vcu_inst_addr - shmem_pa_start) & 0x0FFFFFFFULL);
 
 	if (vcu == NULL)
 		return;
+	if (!shmem_va_start || inst_offset >= mem_size ||
+	    sizeof(struct vdec_vsi) > mem_size - inst_offset) {
+		mtk_vcodec_err(vcu, "invalid vcu_inst_addr 0x%llx (pa 0x%llx sz 0x%llx)",
+			       msg->vcu_inst_addr, shmem_pa_start, mem_size);
+		vcu->vsi = NULL;
+		vcu->inst_addr = 0;
+		return;
+	}
 	mtk_vcodec_debug(vcu, "+ ap_inst_addr = 0x%lx",
 		(uintptr_t)msg->ap_inst_addr);
 
-	vcu->vsi = (void *)((__u64)vcp_get_reserve_mem_virt(VDEC_MEM_ID) + inst_offset);
+	vcu->vsi = (void *)(shmem_va_start + inst_offset);
 	vcu->inst_addr = msg->vcu_inst_addr;
 
-	dev->tf_info = (struct mtk_tf_info *)
-		((__u64)vcp_get_reserve_mem_virt(VDEC_MEM_ID) + VDEC_TF_INFO_OFFSET);
+	if (VDEC_TF_INFO_OFFSET < mem_size &&
+	    sizeof(struct mtk_tf_info) <= mem_size - VDEC_TF_INFO_OFFSET)
+		dev->tf_info = (struct mtk_tf_info *)(shmem_va_start + VDEC_TF_INFO_OFFSET);
 
 	mtk_vcodec_debug(vcu, "- vcu_inst_addr = 0x%llx", vcu->inst_addr);
 }
@@ -340,28 +351,30 @@ static void handle_query_cap_ack_msg(struct vdec_vcu_ipi_query_cap_ack *msg)
 {
 	struct vdec_vcu_inst *vcu = (struct vdec_vcu_inst *)msg->ap_inst_addr;
 	void *data;
-	int size = 0;
+	size_t copy_size = 0;
 	__u64 shmem_pa_start = (__u64)vcp_get_reserve_mem_phys(VDEC_MEM_ID);
-	__u64 data_offset = ((msg->vcu_data_addr & 0x0FFFFFFF) - (shmem_pa_start & 0x0FFFFFFF));
+	__u64 shmem_va_start = (__u64)vcp_get_reserve_mem_virt(VDEC_MEM_ID);
+	__u64 mem_size = (__u64)vcp_get_reserve_mem_size(VDEC_MEM_ID);
+	__u64 data_offset = ((msg->vcu_data_addr - shmem_pa_start) & 0x0FFFFFFFULL);
 
-	if (vcu == NULL)
+	if (vcu == NULL || !shmem_va_start || !msg->ap_data_addr || data_offset >= mem_size)
 		return;
 	mtk_vcodec_debug(vcu, "+ ap_inst_addr = 0x%lx, vcu_data_addr = 0x%llx, id = %d",
 		(uintptr_t)msg->ap_inst_addr, msg->vcu_data_addr, msg->id);
 	/* mapping VCU address to kernel virtual address */
-	data =  (void *)((__u64)vcp_get_reserve_mem_virt(VDEC_MEM_ID) + data_offset);
-	if (data == NULL)
-		return;
+	data = (void *)(shmem_va_start + data_offset);
 	switch (msg->id) {
 	case GET_PARAM_VDEC_CAP_SUPPORTED_FORMATS:
-		size = sizeof(struct mtk_video_fmt);
-		memcpy((void *)msg->ap_data_addr, data,
-			 size * MTK_MAX_DEC_CODECS_SUPPORT);
+		copy_size = sizeof(struct mtk_video_fmt) * MTK_MAX_DEC_CODECS_SUPPORT;
+		if (copy_size > mem_size - data_offset)
+			return;
+		memcpy((void *)msg->ap_data_addr, data, copy_size);
 		break;
 	case GET_PARAM_VDEC_CAP_FRAME_SIZES:
-		size = sizeof(struct mtk_codec_framesizes);
-		memcpy((void *)msg->ap_data_addr, data,
-			size * MTK_MAX_DEC_CODECS_SUPPORT);
+		copy_size = sizeof(struct mtk_codec_framesizes) * MTK_MAX_DEC_CODECS_SUPPORT;
+		if (copy_size > mem_size - data_offset)
+			return;
+		memcpy((void *)msg->ap_data_addr, data, copy_size);
 		break;
 	default:
 		break;
@@ -1264,6 +1277,11 @@ static int vdec_vcp_init(struct mtk_vcodec_ctx *ctx, unsigned long *h_vdec)
 	}
 
 	inst->vsi = (struct vdec_vsi *)inst->vcu.vsi;
+	if (!inst->vsi) {
+		mtk_vcodec_err(inst, "%s vsi is NULL", __func__);
+		err = -EIO;
+		goto error_free_inst_and_list;
+	}
 	inst->vcu.signaled = false;
 	inst->vcu.signaled_res = false;
 	ctx->input_driven = inst->vsi->input_driven;

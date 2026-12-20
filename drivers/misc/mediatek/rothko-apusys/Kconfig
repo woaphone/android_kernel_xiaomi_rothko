@@ -1,0 +1,33 @@
+config MTK_APUSYS_SUPPORT
+	tristate "MediaTek MT6989 APUSYS driver (Rothko)"
+	depends on ARCH_MEDIATEK && RPMSG && REMOTEPROC
+	help
+	  Enable MediaTek MT6989 APUSYS driver (apu_top, apusys_rv, apummu,
+	  midware 2.0 /dev/apusys, mdla, mvpu, edma, reviser, mnoc).
+
+config MTK_APUSYS_DEBUG
+	bool "APUSYS debug support"
+	depends on MTK_APUSYS_SUPPORT
+	default y
+	help
+	  Enable APUSYS debug tags and debugfs helpers.
+
+config MTK_APUSYS_RT_SUPPORT
+	bool "APUSYS preemption support"
+	depends on MTK_APUSYS_SUPPORT
+	default n
+
+config MTK_APUSYS_MDLA_SUPPORT
+	bool "APUSYS MDLA driver"
+	depends on MTK_APUSYS_SUPPORT
+	default y
+
+config MTK_APUSYS_VPU
+	bool "APUSYS legacy VPU driver"
+	depends on MTK_APUSYS_SUPPORT
+	default n
+
+config MTK_APUSYS_EDMA_SUPPORT
+	bool "APUSYS EDMA driver"
+	depends on MTK_APUSYS_SUPPORT
+	default y

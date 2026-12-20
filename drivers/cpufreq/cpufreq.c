@@ -2227,9 +2227,13 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
 {
 	unsigned int freq;
 	unsigned int old_target_freq = target_freq;
+	unsigned int min_freq = READ_ONCE(policy->min);
+	unsigned int max_freq = READ_ONCE(policy->max);
 	int cpu;
 
-	target_freq = clamp_val(target_freq, policy->min, policy->max);
+	if (unlikely(min_freq > max_freq))
+		min_freq = max_freq;
+	target_freq = clamp_val(target_freq, min_freq, max_freq);
 	trace_android_vh_cpufreq_fast_switch(policy, &target_freq, old_target_freq);
 	freq = cpufreq_driver->fast_switch(policy, target_freq);
 

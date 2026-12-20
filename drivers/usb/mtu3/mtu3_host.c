@@ -191,7 +191,8 @@ int ssusb_host_enable(struct ssusb_mtk *ssusb)
 		}
 
 		value = mtu3_readl(ibase, SSUSB_U3_CTRL(i));
-		value &= ~(SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS);
+		value &= ~(SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS |
+			   SSUSB_U3_PORT_DUAL_MODE);
 		value |= SSUSB_U3_PORT_HOST_SEL;
 		mtu3_writel(ibase, SSUSB_U3_CTRL(i), value);
 	}
@@ -202,7 +203,8 @@ int ssusb_host_enable(struct ssusb_mtk *ssusb)
 			continue;
 
 		value = mtu3_readl(ibase, SSUSB_U2_CTRL(i));
-		value &= ~(SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS);
+		value &= ~(SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS |
+			   SSUSB_U2_PORT_OTG_SEL);
 		value |= SSUSB_U2_PORT_HOST_SEL;
 		mtu3_writel(ibase, SSUSB_U2_CTRL(i), value);
 	}
@@ -211,7 +213,10 @@ int ssusb_host_enable(struct ssusb_mtk *ssusb)
 	if (num_u3p > u3_ports_disabled)
 		check_clk = SSUSB_U3_MAC_RST_B_STS;
 
-	return ssusb_check_clocks(ssusb, check_clk);
+	if (ssusb_check_clocks(ssusb, check_clk))
+		return -ETIMEDOUT;
+	ssusb_set_txdeemph(ssusb);
+	return 0;
 }
 
 int ssusb_host_disable(struct ssusb_mtk *ssusb)
@@ -368,6 +373,7 @@ int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn)
 		return ret;
 	}
 
+	ssusb_set_noise_still_tr(ssusb);
 	dev_info(parent_dev, "xHCI platform device register success...\n");
 
 	return 0;

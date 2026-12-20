@@ -700,6 +700,7 @@ source "drivers/misc/mediatek/rothko-irtx/Kconfig"
 source "drivers/misc/mediatek/c2ps/Kconfig"
 source "drivers/misc/mediatek/mdpm/Kconfig"
 source "drivers/misc/mediatek/dlpt/Kconfig"
+source "drivers/misc/mediatek/log_store/Kconfig"
 
 config MTPROF
 	tristate "MediaTek boot profiler"
@@ -723,5 +724,8 @@ config OPLUS_HANS_GENL
 	  hans service can resolve it. The stock OPlus driver is not part of
 	  the published kernel trees; this stub keeps the client from
 	  exiting and being respawned in a loop. It does not freeze tasks.
+
+source "drivers/misc/mediatek/rothko-apusys/Kconfig"
+source "drivers/misc/xiaomi_nodes/Kconfig"
 
 endmenu

@@ -36,9 +36,75 @@ static inline void dpm_extract_apdo_info(
 	info->type = TCPM_POWER_CAP_VAL_TYPE_UNKNOWN;
 }
 
-void dpm_extract_pdo_info(uint32_t pdo, struct dpm_pdo_info_t *info)
+static bool dpm_is_valid_pdo(uint32_t pdo)
+{
+	int vmin, vmax, power;
+
+	switch (PDO_TYPE(pdo)) {
+	case PDO_TYPE_FIXED:
+		vmin = vmax = PDO_FIXED_EXTRACT_VOLT(pdo);
+		power = PDO_FIXED_EXTRACT_CURR(pdo);
+		break;
+	case PDO_TYPE_VARIABLE:
+		vmin = PDO_VAR_EXTRACT_MIN_VOLT(pdo);
+		vmax = PDO_VAR_EXTRACT_MAX_VOLT(pdo);
+		power = PDO_VAR_EXTRACT_CURR(pdo);
+		break;
+	case PDO_TYPE_BATTERY:
+		vmin = PDO_BATT_EXTRACT_MIN_VOLT(pdo);
+		vmax = PDO_BATT_EXTRACT_MAX_VOLT(pdo);
+		power = PDO_BATT_EXTRACT_OP_POWER(pdo);
+		break;
+	case PDO_TYPE_APDO:
+		if (APDO_TYPE(pdo) != APDO_TYPE_PPS)
+			return false;
+		vmin = APDO_PPS_EXTRACT_MIN_VOLT(pdo);
+		vmax = APDO_PPS_EXTRACT_MAX_VOLT(pdo);
+		power = APDO_PPS_EXTRACT_CURR(pdo);
+		break;
+	default:
+		return false;
+	}
+
+	return vmin > 0 && vmax >= vmin && power > 0;
+}
+
+static bool dpm_is_unknown_apdo(uint32_t pdo)
+{
+	return PDO_TYPE(pdo) == PDO_TYPE_APDO &&
+	       APDO_TYPE(pdo) != APDO_TYPE_PPS &&
+	       (pdo & ~PDO_TYPE_MASK) != 0;
+}
+
+bool dpm_is_valid_source_cap(const uint32_t *pdos, int cnt)
+{
+	int index;
+
+	if (!pdos || cnt <= 0 || cnt > PDO_MAX_NR ||
+	    PDO_TYPE(pdos[0]) != PDO_TYPE_FIXED ||
+	    PDO_FIXED_EXTRACT_VOLT(pdos[0]) != TCPC_VBUS_SINK_5V)
+		return false;
+
+	for (index = 0; index < cnt; index++) {
+		/*
+		 * USB PD 3.1/3.2 sources may advertise non-PPS APDO subtypes
+		 * (e.g. EPR/SPR AVS). Ignore unsupported APDO subtypes instead
+		 * of rejecting the entire Source_Capabilities message.
+		 */
+		if (!dpm_is_valid_pdo(pdos[index]) &&
+		    !dpm_is_unknown_apdo(pdos[index]))
+			return false;
+	}
+
+	return true;
+}
+
+bool dpm_extract_pdo_info(uint32_t pdo, struct dpm_pdo_info_t *info)
 {
 	memset(info, 0, sizeof(struct dpm_pdo_info_t));
+	info->type = TCPM_POWER_CAP_VAL_TYPE_UNKNOWN;
+	if (!dpm_is_valid_pdo(pdo))
+		return false;
 
 	info->type = PDO_TYPE_VAL(pdo);
 
@@ -63,12 +129,12 @@ void dpm_extract_pdo_info(uint32_t pdo, struct dpm_pdo_info_t *info)
 		info->ma = info->uw / info->vmin;
 		break;
 
-#if CONFIG_USB_PD_REV30_PPS_SINK
 	case PDO_TYPE_APDO:
 		dpm_extract_apdo_info(pdo, info);
 		break;
-#endif	/* CONFIG_USB_PD_REV30_PPS_SINK */
 	}
+
+	return info->type != TCPM_POWER_CAP_VAL_TYPE_UNKNOWN;
 }
 
 static inline int dpm_calc_src_cap_power_uw(
@@ -266,14 +332,16 @@ bool dpm_find_match_req_info(struct pd_port *pd_port,
 	}
 
 	for (i = 0; i < cnt; i++) {
-		dpm_extract_pdo_info(src_pdos[i], &source);
+		if (!dpm_extract_pdo_info(src_pdos[i], &source))
+			continue;
 
 		if (select_pdo_fun(&select, sink, &source))
 			select.pos = i+1;
 	}
 
 	if (select.pos > 0) {
-		dpm_extract_pdo_info(src_pdos[select.pos-1], &source);
+		if (!dpm_extract_pdo_info(src_pdos[select.pos-1], &source))
+			return false;
 
 		req_info->pos = select.pos;
 		req_info->type = source.type;

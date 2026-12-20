@@ -19,6 +19,8 @@ static int const DEBUG = 1;
 
 static OPLUS_DOMAIN_INFO_ENTRY *oplus_active_domain_info = NULL;
 static OPLUS_DOMAIN_INFO_ENTRY *oplus_passive_domain_info = NULL;
+static bool oplus_active_domain_probed;
+static bool oplus_passive_domain_probed;
 
 /*
 * cut doamin memory length
@@ -405,7 +407,9 @@ static OPLUS_DOMAIN_INFO_ENTRY* parse_cfg_file(const char *path, unsigned int si
 
 struct OPLUS_DOMAIN_INFO_ENTRY* get_active_channel_cfg(void) {
     DBGLOG(RLM, INFO, "get_active_channel_cfg/in \n");
-    if(oplus_active_domain_info == NULL) {
+    if (oplus_active_domain_info == NULL && !oplus_active_domain_probed &&
+        wlanGetGlueInfo() != NULL) {
+        oplus_active_domain_probed = true;
         oplus_active_domain_info = parse_cfg_file(CFG_ACTIVE_CHANNEL_FILE, CFG_CHANNEL_ACTIVE_SIZE,
                 MEM_BASE_ACTIVE_DOMAIN, MEM_EXTEND_ACTIVE_DOMAIN);
     }
@@ -415,7 +419,9 @@ struct OPLUS_DOMAIN_INFO_ENTRY* get_active_channel_cfg(void) {
 
 struct OPLUS_DOMAIN_INFO_ENTRY* get_passive_channel_cfg(void) {
     DBGLOG(RLM, INFO, "get_passive_channel_cfg/in \n");
-    if(oplus_passive_domain_info == NULL) {
+    if (oplus_passive_domain_info == NULL && !oplus_passive_domain_probed &&
+        wlanGetGlueInfo() != NULL) {
+        oplus_passive_domain_probed = true;
         oplus_passive_domain_info = parse_cfg_file(CFG_PASSIVE_CHANNEL_FILE, CFG_CHANNEL_PASSIVE_SIZE,
                 MEM_BASE_PASSIVE_DOMAIN, MEM_EXTEND_PASSIVE_DOMAIN);
     }

@@ -100,6 +100,7 @@ struct minet_app {
 	struct list_head list;
 	u32 uid;
 	unsigned int count;
+	spinlock_t lock; /* guards flows/pending/count below */
 	DECLARE_HASHTABLE(flows, 6);
 	struct list_head pending;
 };
@@ -112,7 +113,7 @@ static DEFINE_MUTEX(minet_control_lock);
 static DEFINE_MUTEX(minet_report_lock);
 static DEFINE_SPINLOCK(minet_data_lock);
 static DEFINE_HASHTABLE(minet_apps, 6);
-static unsigned int minet_pending;
+static atomic_t minet_pending = ATOMIC_INIT(0);
 static bool minet_stopping;
 static bool minet_active;
 static struct genl_family minet_family __ro_after_init;
@@ -130,19 +131,22 @@ static struct minet_app *minet_find_app(u32 uid)
 static void minet_account(u32 uid, const struct minet_record *record,
 			  bool tx, unsigned int len)
 {
-	struct minet_flow *flow;
+	struct minet_flow *flow = NULL, *prealloc = NULL;
 	struct minet_app *app;
 	u32 key;
 
 	spin_lock_bh(&minet_data_lock);
 	app = minet_find_app(uid);
+	spin_unlock_bh(&minet_data_lock);
 	if (!app)
-		goto out;
+		return;
 
 	/* The OEM groups by remote endpoint and retains the first local one. */
 	key = jhash(&record->remote, sizeof(record->remote),
 		    (record->family << 24) | (record->protocol << 16) |
 		    record->remote_port);
+
+	spin_lock_bh(&app->lock);
 	hash_for_each_possible(app->flows, flow, node, key) {
 		if (flow->record.protocol == record->protocol &&
 		    flow->record.family == record->family &&
@@ -151,18 +155,33 @@ static void minet_account(u32 uid, const struct minet_record *record,
 			    sizeof(record->remote)))
 			goto account;
 	}
-
-	if (minet_pending >= MINET_MAX_PENDING)
+	flow = NULL;
+	if (atomic_read(&minet_pending) >= MINET_MAX_PENDING)
 		goto out;
-	flow = kmalloc(sizeof(*flow), GFP_ATOMIC);
-	if (!flow)
-		goto out;
+	spin_unlock_bh(&app->lock);
 
-	flow->record = *record;
+	prealloc = kmalloc(sizeof(*prealloc), GFP_ATOMIC);
+	if (!prealloc)
+		return;
+	prealloc->record = *record;
+
+	spin_lock_bh(&app->lock);
+	hash_for_each_possible(app->flows, flow, node, key) {
+		if (flow->record.protocol == record->protocol &&
+		    flow->record.family == record->family &&
+		    flow->record.remote_port == record->remote_port &&
+		    !memcmp(&flow->record.remote, &record->remote,
+			    sizeof(record->remote)))
+			goto account;
+	}
+	if (atomic_read(&minet_pending) >= MINET_MAX_PENDING)
+		goto out;
+	flow = prealloc;
+	prealloc = NULL;
 	hash_add(app->flows, &flow->node, key);
 	list_add_tail(&flow->list, &app->pending);
 	app->count++;
-	minet_pending++;
+	atomic_inc(&minet_pending);
 
 account:
 	if (tx) {
@@ -173,7 +192,8 @@ account:
 		flow->record.rx_bytes += len;
 	}
 out:
-	spin_unlock_bh(&minet_data_lock);
+	spin_unlock_bh(&app->lock);
+	kfree(prealloc);
 }
 
 static u32 minet_skb_uid(const struct sk_buff *skb, bool tx)
@@ -355,15 +375,15 @@ static void minet_report(struct work_struct *work)
 
 	mutex_lock(&minet_report_lock);
 	hash_for_each(minet_apps, bucket, app, node) {
-		spin_lock_bh(&minet_data_lock);
+		spin_lock_bh(&app->lock);
 		count = app->count;
 		if (count) {
 			list_splice_init(&app->pending, &flows);
 			hash_init(app->flows);
 			app->count = 0;
-			minet_pending -= count;
+			atomic_sub(count, &minet_pending);
 		}
-		spin_unlock_bh(&minet_data_lock);
+		spin_unlock_bh(&app->lock);
 
 		if (count) {
 			minet_notify(app, &flows, count);
@@ -435,6 +455,7 @@ static int minet_add(const struct minet_request *req)
 			goto out;
 		}
 		app->uid = req->uid[i];
+		spin_lock_init(&app->lock);
 		INIT_LIST_HEAD(&app->pending);
 		list_add_tail(&app->list, &staged);
 	}
@@ -494,10 +515,12 @@ detach:
 	list_for_each_entry(app, &removed, list) {
 		spin_lock_bh(&minet_data_lock);
 		hash_del(&app->node);
-		minet_pending -= app->count;
 		spin_unlock_bh(&minet_data_lock);
 	}
 	mutex_unlock(&minet_report_lock);
+	synchronize_net();
+	list_for_each_entry(app, &removed, list)
+		atomic_sub(app->count, &minet_pending);
 	minet_free_apps(&removed);
 }
 
@@ -517,7 +540,7 @@ static void minet_clear(void)
 		hash_del(&app->node);
 		list_add(&app->list, &removed);
 	}
-	minet_pending = 0;
+	atomic_set(&minet_pending, 0);
 	minet_free_apps(&removed);
 }
 

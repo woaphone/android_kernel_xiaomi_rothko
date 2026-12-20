@@ -10,7 +10,7 @@
 #include <ged_type.h>
 
 /* Upper bound for the variable-length gralloc_extra region table. */
-#define GE_ALLOC_MAX_REGIONS 23
+#define GE_ALLOC_MAX_REGIONS 64
 #define GE_MAX_REGION_SIZE 8192
 
 GED_ERROR ged_ge_init(void);

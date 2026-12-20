@@ -1773,6 +1773,7 @@ int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level,
 	}
 
 	if (!cmdq_handle) {
+		kfree(cb_data);
 		DDPPR_ERR("%s:%d NULL cmdq handle\n", __func__, __LINE__);
 		if (lock)
 			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
@@ -1857,6 +1858,8 @@ int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level,
 
 	if (cmdq_pkt_flush_threaded(cmdq_handle, bl_cmdq_cb, cb_data) < 0) {
 		DDPPR_ERR("failed to flush bl_cmdq_cb\n");
+		cmdq_pkt_destroy(cmdq_handle);
+		kfree(cb_data);
 		ret = -EINVAL;
 	}
 	if (lock)
@@ -2692,6 +2695,8 @@ int mtk_crtc_user_cmd_impl(struct drm_crtc *crtc, struct mtk_ddp_comp *comp,
 			ccorr_config = params;
 			if (ccorr_config->silky_bright_flag == 1 &&
 				ccorr_config->FinalBacklight != sb_backlight) {
+				if (sb_cmdq_handle)
+					cmdq_pkt_destroy(sb_cmdq_handle);
 				sb_cmdq_handle = cmdq_handle;
 				kfree(cb_data);
 			} else {
@@ -10905,6 +10910,51 @@ static void _mtk_crtc_1tnp_setting(struct mtk_drm_crtc *mtk_crtc)
 }
 #endif
 
+static DECLARE_WAIT_QUEUE_HEAD(mtk_crtc_mml_repaint_wq);
+static atomic_t mtk_crtc_mml_repaint_act = ATOMIC_INIT(0);
+static atomic_t mtk_crtc_mml_repaint_done = ATOMIC_INIT(0);
+static atomic_t mtk_crtc_mml_repaint_reset = ATOMIC_INIT(0);
+static struct task_struct *mtk_crtc_mml_repaint_task;
+
+static int _mtk_crtc_mml_repaint(void *data)
+{
+	struct mtk_drm_crtc *mtk_crtc = (struct mtk_drm_crtc *)data;
+	struct sched_param param = {.sched_priority = 94 };
+	int ret, cnt;
+
+	sched_setscheduler(current, SCHED_RR, &param);
+	atomic_set(&mtk_crtc_mml_repaint_act, 0);
+
+	while (!kthread_should_stop()) {
+		ret = wait_event_interruptible(mtk_crtc_mml_repaint_wq,
+			atomic_read(&mtk_crtc_mml_repaint_act) ||
+			kthread_should_stop());
+		if (ret < 0)
+			DDPPR_ERR("wait %s fail, ret=%d\n", __func__, ret);
+		if (kthread_should_stop())
+			break;
+
+		atomic_set(&mtk_crtc_mml_repaint_act, 0);
+		cnt = 0;
+		while (cnt < 7) {
+			if (atomic_read(&mtk_crtc_mml_repaint_reset) == 1) {
+				cnt = 0;
+				atomic_set(&mtk_crtc_mml_repaint_reset, 0);
+			}
+			if (atomic_read(&mtk_crtc_mml_repaint_done) == 1)
+				break;
+			usleep_range(5000, 5500);
+			cnt++;
+		}
+		if (!atomic_read(&mtk_crtc_mml_repaint_done)) {
+			CRTC_MMP_MARK(0, kick_trigger, 0, 15);
+			drm_trigger_repaint(DRM_REPAINT_FOR_ESD, mtk_crtc->base.dev);
+		}
+	}
+
+	return 0;
+}
+
 void mtk_crtc_check_trigger(struct mtk_drm_crtc *mtk_crtc, bool delay,
 		bool need_lock)
 {
@@ -10939,8 +10989,18 @@ void mtk_crtc_check_trigger(struct mtk_drm_crtc *mtk_crtc, bool delay,
 		goto err;
 	}
 
-	if (mtk_crtc->is_mml || mtk_crtc->is_mml_dl) {
-		DDPINFO("%s:%d, skip check trigger when MML IR\n", __func__, __LINE__);
+	if (mtk_crtc->is_mml || mtk_crtc->is_mml_dl || mtk_crtc->trig_off) {
+		struct mtk_drm_private *priv = crtc->dev->dev_private;
+
+		DDPINFO("%s:%d, skip check trigger when MML IR or trig_off\n",
+			__func__, __LINE__);
+		if (priv && priv->data &&
+		    priv->data->mmsys_id == MMSYS_MT6989 && index == 0) {
+			atomic_set(&mtk_crtc_mml_repaint_act, 1);
+			atomic_set(&mtk_crtc_mml_repaint_done, 0);
+			atomic_set(&mtk_crtc_mml_repaint_reset, 1);
+			wake_up_interruptible(&mtk_crtc_mml_repaint_wq);
+		}
 		CRTC_MMP_MARK(index, kick_trigger, 0, 4);
 		goto err;
 	}
@@ -14221,6 +14281,9 @@ static void mtk_drm_crtc_atomic_begin(struct drm_crtc *crtc,
 	CRTC_MMP_EVENT_START(index, atomic_begin,
 			(unsigned long)mtk_crtc->event,
 			(unsigned long)mtk_crtc_state->base.event);
+	if (priv && priv->data && priv->data->mmsys_id == MMSYS_MT6989 &&
+	    index == 0)
+		atomic_set(&mtk_crtc_mml_repaint_done, 1);
 	if (mtk_crtc->event && mtk_crtc_state->base.event)
 		DRM_ERROR("new event while there is still a pending event\n");
 
@@ -18526,6 +18589,18 @@ int mtk_drm_crtc_create(struct drm_device *drm_dev,
 					mtk_crtc, "ddp_cmdq_trig");
 
 		init_waitqueue_head(&mtk_crtc->last_little_TE_cmdq);
+
+		if (priv && priv->data && priv->data->mmsys_id == MMSYS_MT6989 &&
+		    drm_crtc_index(&mtk_crtc->base) == 0 &&
+		    !mtk_crtc_mml_repaint_task) {
+			mtk_crtc_mml_repaint_task =
+				kthread_create(_mtk_crtc_mml_repaint,
+					       mtk_crtc, "ddp_mml_repaint");
+			if (!IS_ERR(mtk_crtc_mml_repaint_task))
+				wake_up_process(mtk_crtc_mml_repaint_task);
+			else
+				mtk_crtc_mml_repaint_task = NULL;
+		}
 	}
 
 	init_waitqueue_head(&mtk_crtc->present_fence_wq);

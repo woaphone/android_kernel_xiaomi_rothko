@@ -93,7 +93,7 @@ static inline void mtu3_hs_softconn_set(struct mtu3 *mtu, bool enable)
 }
 
 /* only port0 of U2/U3 supports device mode */
-static int mtu3_device_enable(struct mtu3 *mtu)
+int mtu3_device_enable(struct mtu3 *mtu)
 {
 	void __iomem *ibase = mtu->ippc_base;
 	u32 check_clk = 0;
@@ -120,7 +120,7 @@ static int mtu3_device_enable(struct mtu3 *mtu)
 	return ssusb_check_clocks(mtu->ssusb, check_clk);
 }
 
-static void mtu3_device_disable(struct mtu3 *mtu)
+void mtu3_device_disable(struct mtu3 *mtu)
 {
 	void __iomem *ibase = mtu->ippc_base;
 
@@ -229,7 +229,7 @@ static void mtu3_intr_enable(struct mtu3 *mtu)
 	mtu3_writel(mbase, U3D_DEV_LINK_INTR_ENABLE, SSUSB_DEV_SPEED_CHG_INTR);
 }
 
-static void mtu3_set_speed(struct mtu3 *mtu, enum usb_device_speed speed)
+void mtu3_set_speed(struct mtu3 *mtu, enum usb_device_speed speed)
 {
 	void __iomem *mbase = mtu->mac_base;
 
@@ -277,9 +277,14 @@ static void mtu3_csr_init(struct mtu3 *mtu)
 		/* disable LGO_U1/U2 by default */
 		mtu3_clrbits(mbase, U3D_LINK_POWER_CONTROL,
 				SW_U1_REQUEST_ENABLE | SW_U2_REQUEST_ENABLE);
-		/* enable accept LGO_U1/U2 link command from host */
-		mtu3_setbits(mbase, U3D_LINK_POWER_CONTROL,
-				SW_U1_ACCEPT_ENABLE | SW_U2_ACCEPT_ENABLE);
+		if (mtu->u3_lpm) {
+			/* enable accept LGO_U1/U2 link command from host */
+			mtu3_setbits(mbase, U3D_LINK_POWER_CONTROL,
+					SW_U1_ACCEPT_ENABLE | SW_U2_ACCEPT_ENABLE);
+		} else {
+			mtu3_clrbits(mbase, U3D_LINK_POWER_CONTROL,
+					SW_U1_ACCEPT_ENABLE | SW_U2_ACCEPT_ENABLE);
+		}
 		/* device responses to u3_exit from host automatically */
 		mtu3_clrbits(mbase, U3D_LTSSM_CTRL, SOFT_U3_EXIT_EN);
 		/* automatically build U2 link when U3 detect fail */
@@ -350,6 +355,8 @@ void mtu3_dev_on_off(struct mtu3 *mtu, int is_on)
 		usb_speed_string(mtu->speed), is_on ? "+" : "-");
 }
 
+static void mtu3_regs_init(struct mtu3 *mtu);
+
 void mtu3_start(struct mtu3 *mtu)
 {
 	void __iomem *mbase = mtu->mac_base;
@@ -357,7 +364,7 @@ void mtu3_start(struct mtu3 *mtu)
 	mtu3_dev_power_on(mtu);
 	dev_dbg(mtu->dev, "%s devctl 0x%x\n", __func__,
 		mtu3_readl(mbase, U3D_DEVICE_CONTROL));
-	mtu3_csr_init(mtu);
+	mtu3_regs_init(mtu);
 	ssusb_set_force_vbus(mtu->ssusb, true);
 	mtu3_set_speed(mtu, mtu->speed);
 
@@ -665,6 +672,7 @@ static void mtu3_regs_init(struct mtu3 *mtu)
 	/* use new QMU format when HW version >= 0x1003 */
 	if (mtu->gen2cp)
 		mtu3_writel(mbase, U3D_QFCR, ~0x0);
+	ssusb_set_txdeemph(mtu->ssusb);
 }
 
 static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
@@ -820,7 +828,7 @@ static irqreturn_t mtu3_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void mtu3_check_params(struct mtu3 *mtu)
+void mtu3_check_params(struct mtu3 *mtu)
 {
 	/* device's u3 port (port0) is disabled */
 	if (mtu->u3_capable && (mtu->ssusb->u3p_dis_msk & BIT(0)))
@@ -956,6 +964,9 @@ int ssusb_gadget_init(struct ssusb_mtk *ssusb)
 	ssusb->u3d = mtu;
 	mtu->ssusb = ssusb;
 	mtu->max_speed = usb_get_maximum_speed(dev);
+	mtu->u3_lpm = !of_property_read_bool(dev->of_node, "usb3-lpm-disable");
+	if (mtu->max_speed >= USB_SPEED_SUPER_PLUS)
+		mtu->u3_lpm = 0;
 
 	dev_dbg(dev, "mac_base=0x%p, ippc_base=0x%p\n",
 		mtu->mac_base, mtu->ippc_base);

@@ -33,6 +33,15 @@
 #define ROTHKO_PPS_2_1_MAX_IBUS_MA	6200
 #define ROTHKO_PPS_2_1_MAX_IBAT_MA	12400
 
+#define ROTHKO_PPS_1_1_MAX_MV		5500
+#define ROTHKO_PPS_1_1_MAX_PDO_MV	5900
+#define ROTHKO_PPS_1_1_MAX_IBUS_MA	5500
+#define ROTHKO_PPS_1_1_MAX_IBAT_MA	5500
+
+#define ROTHKO_CP_DOWNSHIFT_4_TO_2_MA	8000
+#define ROTHKO_CP_DOWNSHIFT_2_TO_1_MA	4200
+#define ROTHKO_CP_DOWNSHIFT_COUNT	5
+
 #define ROTHKO_PPS_CV_NORMAL_MV		4535
 #define ROTHKO_PPS_CV_WARM_MV		4480
 #define ROTHKO_PPS_CV_MARGIN_MV		15
@@ -57,8 +66,11 @@
 #define ROTHKO_PPS_TUNE_INTERVAL_MS	300
 #define ROTHKO_CP_SWITCH_TIMEOUT_MS	500
 #define ROTHKO_CP_RETRY_DELAY_MS	2000
+#define ROTHKO_CP_LONG_RETRY_DELAY_MS	30000
 #define ROTHKO_CP_MAX_FAIL_COUNT	5
 #define ROTHKO_CP_OCP_STRIKE_LIMIT	3
+#define ROTHKO_CP_TRANSIENT_LIMIT	3
+#define ROTHKO_CP_UCP_CLEAR_MAX	3
 
 #define ROTHKO_STOCK_JEITA_BANDS	6
 #define ROTHKO_STOCK_STEP_BANDS		4
@@ -162,6 +174,7 @@ struct rothko_pd_cp {
 	ktime_t retry_after;
 	ktime_t run_started_at;
 	bool verify_waiting;
+	ktime_t check_5v_until;
 	bool verified_session;
 	bool taper_done;
 	bool temp_hold;
@@ -175,9 +188,12 @@ struct rothko_pd_cp {
 	u32 sample_master_ma;
 	u32 sample_slave_ma;
 	unsigned int start_tune_steps;
+	unsigned int downshift_count;
 	unsigned int taper_count;
 	unsigned int fail_count;
 	unsigned int ocp_strikes;
+	unsigned int transient_errors;
+	unsigned int ucp_clear_count;
 	int mode;
 	int ratio;
 	int request_mv;
@@ -496,6 +512,9 @@ static bool fixed_5v(struct rothko_pd_cp *cp)
 	       caps.attach_gen == cp->attach_gen && fixed && mv == 5000;
 }
 
+static bool try_recover_ucp_faults(struct rothko_pd_cp *cp,
+			     struct device *dev);
+
 static void stop_pps(struct mtk_charger *info, bool count_fail)
 {
 	struct rothko_pd_cp *cp = info->pd_cp;
@@ -510,14 +529,24 @@ static void stop_pps(struct mtk_charger *info, bool count_fail)
 			 cp->ratio ?: 4);
 	cp->running = false;
 	cp->enable_at = 0;
+	cp->downshift_count = 0;
 	cp->taper_count = 0;
 	cp->ocp_strikes = 0;
+	cp->transient_errors = 0;
 
 	if (stop_pumps(cp))
 		goto held;
 
 	detached = tcpm_inquire_typec_attach_state(cp->tcpc) == TYPEC_UNATTACHED &&
 		   !read_tcpc_vbus(cp, &mv) && mv <= 800;
+	/* Pumps stopped above: safe point to drop a latched recoverable
+	 * IBUS_UCP_FALL before the 5V fallback (detached sessions reset
+	 * the counter; prepare_pps also clears UCP on next attach).
+	 */
+	if (detached)
+		cp->ucp_clear_count = 0;
+	else
+		try_recover_ucp_faults(cp, dev);
 	if (!detached) {
 		if (!fixed_5v(cp) &&
 		    tcpm_dpm_pd_exit_pps(cp->tcpc, cp->attach_gen, 500) != TCP_DPM_RET_SUCCESS)
@@ -534,10 +563,19 @@ static void stop_pps(struct mtk_charger *info, bool count_fail)
 		cp->isolated = false;
 	}
 	if (!detached) {
-		int lo, hi, ret;
+		int lo, hi, ret, retry;
+		bool vbus_ok = false;
 
-		ret = charger_dev_get_adc(info->chg1_dev, ADC_CHANNEL_VBUS, &lo, &hi);
-		if (ret || lo < 4400000 || hi > 5600000 || !fixed_5v(cp))
+		/* Allow the isolation switch and MT6375 CHGVIN node a brief settle window. */
+		for (retry = 0; retry < 5; retry++) {
+			ret = charger_dev_get_adc(info->chg1_dev, ADC_CHANNEL_VBUS, &lo, &hi);
+			if (!ret && lo >= 4400000 && hi <= 5600000 && fixed_5v(cp)) {
+				vbus_ok = true;
+				break;
+			}
+			msleep(10);
+		}
+		if (!vbus_ok)
 			goto held;
 	}
 	/* ADC samples stay available until the charger-side voltage is verified. */
@@ -556,9 +594,13 @@ static void stop_pps(struct mtk_charger *info, bool count_fail)
 		cp->taper_done = false;
 		cp->retry_after = 0;
 	} else {
+		int delay_ms = ROTHKO_CP_RETRY_DELAY_MS;
+
 		if (count_fail)
 			cp->fail_count++;
-		cp->retry_after = ktime_add_ms(ktime_get_boottime(), ROTHKO_CP_RETRY_DELAY_MS);
+		if (cp->fail_count >= ROTHKO_CP_MAX_FAIL_COUNT)
+			delay_ms = ROTHKO_CP_LONG_RETRY_DELAY_MS;
+		cp->retry_after = ktime_add_ms(ktime_get_boottime(), delay_ms);
 	}
 	dev_info(dev, "SC858x: both pumps stopped, exit=%s fail_count=%u taper_done=%d\n",
 		 detached ? "detach" : "5 V", cp->fail_count, cp->taper_done);
@@ -583,71 +625,305 @@ static bool pump_ready(struct charger_device *pump, bool switching, u32 allowed_
 	return true;
 }
 
-static int select_pps_mode(struct mtk_charger *info, int bat_mv, int *init_mv)
+/*
+ * IBUS_UCP_FALL latches in fault_type until detach (prepare_pps clears
+ * it only with after_detach). A transient slave UCP while enabling the
+ * dual pumps at low VBAT would otherwise wedge PPS for the whole
+ * attach session. Recover only when the sole latched faults are the
+ * recoverable TSBAT/UCP bits, the pumps are stopped (the clear helper
+ * stops the chip itself), and cap attempts per attach session so a
+ * genuinely faulting pump cannot loop start/stop forever. Serious
+ * faults are never cleared here.
+ */
+static bool pump_fault_recoverable_ucp(struct charger_device *pump)
 {
-	struct rothko_pd_cp *cp = info->pd_cp;
+	u32 faults;
+
+	if (sc858x_cp_get_fault_type(pump, &faults) ||
+	    !(faults & BIT(SC858X_FAULT_IBUS_UCP_FALL_BIT)))
+		return false;
+	return !(faults & ~(BIT(SC858X_FAULT_IBUS_UCP_FALL_BIT) |
+			BIT(SC858X_FAULT_TSBAT_BIT)));
+}
+
+static bool try_recover_ucp_faults(struct rothko_pd_cp *cp,
+			     struct device *dev)
+{
+	struct charger_device *pumps[2] = { cp->master, cp->slave };
+	bool needed = false;
+	int ret = 0, i;
+
+	for (i = 0; i < ARRAY_SIZE(pumps); i++)
+		if (pumps[i] && pump_fault_recoverable_ucp(pumps[i]))
+			needed = true;
+	if (!needed)
+		return false;
+	if (cp->ucp_clear_count >= ROTHKO_CP_UCP_CLEAR_MAX) {
+		dev_warn_ratelimited(dev,
+			"SC858x: UCP fault recovery exhausted (%u attempts), not clearing",
+			cp->ucp_clear_count);
+		return false;
+	}
+	for (i = 0; i < ARRAY_SIZE(pumps); i++) {
+		if (!pumps[i] || !pump_fault_recoverable_ucp(pumps[i]))
+			continue;
+		ret = sc858x_cp_clear_fault_type(pumps[i]);
+		if (ret)
+			break;
+	}
+	if (ret) {
+		dev_warn_ratelimited(dev, "SC858x: UCP fault clear failed: %d", ret);
+		return false;
+	}
+	cp->ucp_clear_count++;
+	dev_info_ratelimited(dev,
+		"SC858x: cleared latched IBUS_UCP_FALL (attempt %u/%u)",
+		cp->ucp_clear_count, ROTHKO_CP_UCP_CLEAR_MAX);
+	return true;
+}
+
+struct rothko_pps_mode_cfg {
+	int mode;
+	int ratio;
+	int apdo_min_mv;
+	int apdo_max_mv;
+	int apdo_ma;
+	int init_mv;
+	u64 power;
+};
+
+static int vbus_wait_low_tol(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 300;
+	case 2:
+		return 450;
+	default:
+		return 800;
+	}
+}
+
+static int vbus_wait_high_tol(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 250;
+	case 2:
+		return 350;
+	default:
+		return 600;
+	}
+}
+
+static int vbus_start_low_tol(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 350;
+	case 2:
+		return 500;
+	default:
+		return 900;
+	}
+}
+
+static int vbus_start_high_tol(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 250;
+	case 2:
+		return 350;
+	default:
+		return 600;
+	}
+}
+
+static int vbus_headroom_floor_mv(int base_mv, int ratio)
+{
+	int min_margin = ratio == 1 ? 80 : (ratio == 2 ? 160 : 300);
+
+	return base_mv + max(base_mv * ROTHKO_CP_MIN_HEADROOM_PCT / 100, min_margin);
+}
+
+static int vbus_headroom_ceiling_mv(int base_mv, int ratio)
+{
+	int min_margin = ratio == 1 ? 550 : (ratio == 2 ? 900 : 0);
+
+	return base_mv + max(base_mv * ROTHKO_CP_MAX_HEADROOM_PCT / 100, min_margin);
+}
+
+static int vbus_run_ov_margin(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 300;
+	case 2:
+		return 450;
+	default:
+		return 700;
+	}
+}
+
+static int vbus_run_uv_drop(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 300;
+	case 2:
+		return 600;
+	default:
+		return 1200;
+	}
+}
+
+static int vbus_run_uv_max_drop(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 650;
+	case 2:
+		return 1200;
+	default:
+		return 2200;
+	}
+}
+
+static int vbus_run_bat_margin(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 120;
+	case 2:
+		return 200;
+	default:
+		return 300;
+	}
+}
+
+static int vbus_run_hard_bat_margin(int ratio)
+{
+	switch (ratio) {
+	case 1:
+		return 250;
+	case 2:
+		return 350;
+	default:
+		return 600;
+	}
+}
+
+static int find_pps_mode_cfg(struct rothko_pd_cp *cp, int mode, int bat_mv,
+			     struct rothko_pps_mode_cfg *out)
+{
 	struct tcpm_power_cap_val cap;
-	int best_mode = -1, best_ratio = 0;
-	int best_min_mv = 0, best_max_mv = 0, best_ma = 0, best_init_mv = 0;
-	u64 best_power = 0;
+	int ratio, min_pdo, max_vbus, max_ibus, headroom, start_mv;
+	int best_raw_max_mv = INT_MAX;
+	bool found = false;
 	u8 index = 0;
+
+	switch (mode) {
+	case SC858X_MODE_4_1:
+		ratio = 4;
+		min_pdo = 16000;
+		max_vbus = ROTHKO_PPS_4_1_MAX_MV;
+		max_ibus = ROTHKO_PPS_4_1_MAX_IBUS_MA;
+		headroom = 400;
+		break;
+	case SC858X_MODE_2_1:
+		ratio = 2;
+		min_pdo = 8000;
+		max_vbus = ROTHKO_PPS_2_1_MAX_MV;
+		max_ibus = ROTHKO_PPS_2_1_MAX_IBUS_MA;
+		headroom = 240;
+		break;
+	case SC858X_MODE_1_1:
+		ratio = 1;
+		min_pdo = 5000;
+		max_vbus = ROTHKO_PPS_1_1_MAX_MV;
+		max_ibus = ROTHKO_PPS_1_1_MAX_IBUS_MA;
+		headroom = 160;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	start_mv = roundup(bat_mv * ratio + headroom, ROTHKO_PPS_STEP_MV);
+	memset(out, 0, sizeof(*out));
 
 	while (!tcpm_inquire_pd_source_apdo(cp->tcpc, TCPM_POWER_CAP_APDO_TYPE_PPS,
 					   &index, &cap)) {
-		int try_modes[2] = { SC858X_MODE_4_1, SC858X_MODE_2_1 };
-		int k;
+		int usable_max, ma;
+		u64 power;
 
-		for (k = 0; k < 2; k++) {
-			int mode = try_modes[k];
-			int ratio = (mode == SC858X_MODE_4_1) ? 4 : 2;
-			int max_pdo = (mode == SC858X_MODE_4_1) ?
-				      ROTHKO_PPS_4_1_MAX_PDO_MV : ROTHKO_PPS_2_1_MAX_PDO_MV;
-			int max_vbus = (mode == SC858X_MODE_4_1) ?
-				       ROTHKO_PPS_4_1_MAX_MV : ROTHKO_PPS_2_1_MAX_MV;
-			int max_ibus = (mode == SC858X_MODE_4_1) ?
-				       ROTHKO_PPS_4_1_MAX_IBUS_MA : ROTHKO_PPS_2_1_MAX_IBUS_MA;
-			int headroom = (mode == SC858X_MODE_4_1) ? 400 : 240;
-			int start_mv = roundup(bat_mv * ratio + headroom, ROTHKO_PPS_STEP_MV);
-			int usable_max, ma;
-			u64 power;
-
-			if (cap.max_mv > max_pdo)
-				continue;
-			if (mode == SC858X_MODE_4_1 && cap.max_mv < 16000)
-				continue;
-			if (mode == SC858X_MODE_2_1 && cap.max_mv < 8000)
-				continue;
-			usable_max = min(cap.max_mv, max_vbus);
-			if (cap.min_mv > start_mv || usable_max < start_mv)
-				continue;
-			ma = min(cap.ma, max_ibus);
-			if (ma < 1000)
-				continue;
-			power = (u64)usable_max * ma;
-			if (mode == SC858X_MODE_4_1)
-				power += 1000000ULL;
-			if (power > best_power) {
-				best_power = power;
-				best_mode = mode;
-				best_ratio = ratio;
-				best_min_mv = cap.min_mv;
-				best_max_mv = usable_max;
-				best_ma = ma;
-				best_init_mv = start_mv;
-			}
+		if (cap.max_mv > ROTHKO_PPS_4_1_MAX_PDO_MV || cap.max_mv < min_pdo)
+			continue;
+		usable_max = min(cap.max_mv, max_vbus);
+		if (cap.min_mv > start_mv || usable_max < start_mv)
+			continue;
+		ma = min(cap.ma, max_ibus);
+		if (ma < 1000)
+			continue;
+		power = (u64)usable_max * ma;
+		if (!found || power > out->power ||
+		    (power == out->power && cap.max_mv < best_raw_max_mv)) {
+			found = true;
+			best_raw_max_mv = cap.max_mv;
+			out->mode = mode;
+			out->ratio = ratio;
+			out->apdo_min_mv = cap.min_mv;
+			out->apdo_max_mv = usable_max;
+			out->apdo_ma = ma;
+			out->init_mv = start_mv;
+			out->power = power;
 		}
 	}
 
-	if (best_mode < 0)
+	return found ? 0 : -EOPNOTSUPP;
+}
+
+static int select_pps_mode(struct mtk_charger *info, int bat_mv, int *init_mv)
+{
+	static const int try_modes[3] = {
+		SC858X_MODE_4_1,
+		SC858X_MODE_2_1,
+		SC858X_MODE_1_1,
+	};
+	struct rothko_pd_cp *cp = info->pd_cp;
+	struct rothko_pps_mode_cfg best = {};
+	u64 best_score = 0;
+	bool found = false;
+	int k;
+
+	for (k = 0; k < ARRAY_SIZE(try_modes); k++) {
+		struct rothko_pps_mode_cfg cfg;
+		u64 score;
+
+		if (find_pps_mode_cfg(cp, try_modes[k], bat_mv, &cfg))
+			continue;
+		score = cfg.power;
+		if (cfg.mode == SC858X_MODE_4_1)
+			score += 1000000ULL;
+		else if (cfg.mode == SC858X_MODE_2_1)
+			score += 500000ULL;
+		if (!found || score > best_score) {
+			found = true;
+			best_score = score;
+			best = cfg;
+		}
+	}
+
+	if (!found)
 		return -EOPNOTSUPP;
 
-	cp->mode = best_mode;
-	cp->ratio = best_ratio;
-	cp->apdo_min_mv = best_min_mv;
-	cp->apdo_max_mv = best_max_mv;
-	cp->apdo_ma = best_ma;
+	cp->mode = best.mode;
+	cp->ratio = best.ratio;
+	cp->apdo_min_mv = best.apdo_min_mv;
+	cp->apdo_max_mv = best.apdo_max_mv;
+	cp->apdo_ma = best.apdo_ma;
 	if (init_mv)
-		*init_mv = best_init_mv;
+		*init_mv = best.init_mv;
 	return 0;
 }
 
@@ -658,7 +934,7 @@ static bool has_any_pps_apdo(struct rothko_pd_cp *cp)
 
 	while (!tcpm_inquire_pd_source_apdo(cp->tcpc, TCPM_POWER_CAP_APDO_TYPE_PPS,
 					   &index, &cap)) {
-		if (cap.max_mv >= 8000 && cap.max_mv <= ROTHKO_PPS_4_1_MAX_PDO_MV &&
+		if (cap.max_mv >= 5000 && cap.max_mv <= ROTHKO_PPS_4_1_MAX_PDO_MV &&
 		    cap.ma >= 1000)
 			return true;
 	}
@@ -677,13 +953,24 @@ static int target_current(struct mtk_charger *info, const struct rothko_battery_
 	int smart = READ_ONCE(info->sc.sc_ibat);
 	int ratio = cp->ratio ?: 4;
 	bool fast = rothko_fastchg_mode_enabled();
-	int mode_max_ibus = fast ?
-		((cp->mode == SC858X_MODE_2_1) ? ROTHKO_PPS_2_1_MAX_IBUS_MA : ROTHKO_PPS_4_1_MAX_IBUS_MA) :
-		(int)cp->stock_max_ibus;
-	int mode_max_ibat = fast ?
-		((cp->mode == SC858X_MODE_2_1) ? ROTHKO_PPS_2_1_MAX_IBAT_MA : ROTHKO_PPS_4_1_MAX_IBAT_MA) :
-		((cp->mode == SC858X_MODE_2_1) ? 12000 : (int)cp->stock_max_fcc);
-	int ma = min(cp->apdo_ma, mode_max_ibus);
+	int mode_max_ibus, mode_max_ibat, ma;
+
+	switch (cp->mode) {
+	case SC858X_MODE_1_1:
+		mode_max_ibus = fast ? ROTHKO_PPS_1_1_MAX_IBUS_MA :
+				min_t(int, cp->stock_max_ibus, ROTHKO_PPS_1_1_MAX_IBUS_MA);
+		mode_max_ibat = ROTHKO_PPS_1_1_MAX_IBAT_MA;
+		break;
+	case SC858X_MODE_2_1:
+		mode_max_ibus = fast ? ROTHKO_PPS_2_1_MAX_IBUS_MA : (int)cp->stock_max_ibus;
+		mode_max_ibat = fast ? ROTHKO_PPS_2_1_MAX_IBAT_MA : 12000;
+		break;
+	default:
+		mode_max_ibus = fast ? ROTHKO_PPS_4_1_MAX_IBUS_MA : (int)cp->stock_max_ibus;
+		mode_max_ibat = fast ? ROTHKO_PPS_4_1_MAX_IBAT_MA : (int)cp->stock_max_fcc;
+		break;
+	}
+	ma = min(cp->apdo_ma, mode_max_ibus);
 
 	*ibat_ma = min(mode_max_ibat, bat->temp_ibat_ma);
 	if (fast && bat->soc > ROTHKO_PPS_TAPER_START_SOC) {
@@ -716,9 +1003,14 @@ static int request_pps(struct rothko_pd_cp *cp, int mv, int ma)
 {
 	struct tcpm_remote_power_cap caps;
 	bool fixed;
-	int active_mv;
+	int active_mv, ret;
 
-	if (tcpm_dpm_pd_request_pps(cp->tcpc, cp->attach_gen, mv, ma) != TCP_DPM_RET_SUCCESS ||
+	ret = tcpm_dpm_pd_request_pps(cp->tcpc, cp->attach_gen, mv, ma);
+	if (ret == TCP_DPM_RET_DENIED_NOT_READY ||
+	    ret == TCP_DPM_RET_DROP_PE_BUSY ||
+	    ret == TCP_DPM_RET_WAIT)
+		return -EAGAIN;
+	if (ret != TCP_DPM_RET_SUCCESS ||
 	    read_contract(cp, &caps, &active_mv, &fixed) || fixed ||
 	    caps.attach_gen != cp->attach_gen || active_mv != mv)
 		return -EIO;
@@ -731,7 +1023,8 @@ static int request_pps(struct rothko_pd_cp *cp, int mv, int ma)
 
 static bool charger_policies_allow(struct mtk_charger *info)
 {
-	return info->enable_hv_charging && info->select_adapter_idx == PD &&
+	return !sc858x_is_global_otg_active() &&
+	       info->enable_hv_charging && info->select_adapter_idx == PD &&
 	       (!info->enable_fast_charging_indicator || info->fast_charging_indicator & PE5_ID) &&
 	       !READ_ONCE(info->force_disable_pp[CHG1_SETTING]) &&
 	       READ_ONCE(info->enable_pp[CHG1_SETTING]) &&
@@ -754,22 +1047,20 @@ static int configure_pumps(struct rothko_pd_cp *cp, bool after_detach)
 	return ret;
 }
 
-static bool yield_other_algos_to_5v(struct mtk_charger *info, struct rothko_pd_cp *cp)
+static int yield_other_algos_to_5v(struct mtk_charger *info)
 {
 	bool stopped_any = false;
-	int i;
+	int i, ret;
 
 	for (i = 0; i < MAX_ALG_NO; i++) {
 		if (info->alg[i] && chg_alg_is_algo_running(info->alg[i]) > 0) {
-			chg_alg_stop_algo(info->alg[i]);
+			ret = chg_alg_stop_algo(info->alg[i]);
+			if (ret)
+				return -EBUSY;
 			stopped_any = true;
 		}
 	}
-	if (stopped_any) {
-		tcpm_dpm_pd_request(cp->tcpc, 5000, 3000, NULL);
-		return true;
-	}
-	return false;
+	return stopped_any;
 }
 
 static bool start_pps(struct mtk_charger *info, const struct rothko_battery_sample *bat)
@@ -779,7 +1070,7 @@ static bool start_pps(struct mtk_charger *info, const struct rothko_battery_samp
 	bool after_detach = cp->detached_exit;
 	struct tcpm_remote_power_cap caps;
 	struct rothko_battery_sample sample;
-	int mv, init_mv, ma, ibat, chgvin_min, chgvin_max;
+	int mv, init_mv, ma, ibat, chgvin_min, chgvin_max, ret;
 	bool fixed, buck;
 
 	if (read_contract(cp, &caps, &mv, &fixed))
@@ -787,36 +1078,74 @@ static bool start_pps(struct mtk_charger *info, const struct rothko_battery_samp
 
 	if (cp->attach_gen != caps.attach_gen) {
 		cp->attach_gen = caps.attach_gen;
+		cp->check_5v_until = 0;
 		cp->fail_count = 0;
 		cp->taper_done = false;
 		cp->retry_after = 0;
+		cp->ucp_clear_count = 0;
 	}
 
-	if (cp->taper_done || cp->fail_count >= ROTHKO_CP_MAX_FAIL_COUNT)
+	if (cp->taper_done)
 		return false;
 	if (cp->retry_after && ktime_before(ktime_get_boottime(), cp->retry_after))
 		return false;
+	if (cp->fail_count >= ROTHKO_CP_MAX_FAIL_COUNT)
+		cp->fail_count = 0;
 
 	if (select_pps_mode(info, bat->mv, &init_mv))
 		return false;
 
-	if (yield_other_algos_to_5v(info, cp))
-		return true;
-
-	if (!fixed || mv != 5000) {
-		tcpm_dpm_pd_request(cp->tcpc, 5000, 3000, NULL);
-		return true;
-	}
-
+	/*
+	 * Verify every PPS precondition before yielding to 5V. Yielding stops
+	 * mtk_pd and renegotiates a fixed 5V contract; doing that while the
+	 * pumps are not ready (fault, buck still on, VBUS not at 5V) drops a
+	 * 120W session to 500mA trickle for ~20s and churns PD renegotiation.
+	 */
 	ma = target_current(info, bat, &ibat);
 	if (after_detach)
 		allowed_faults |= BIT(SC858X_FAULT_IBUS_UCP_FALL_BIT);
 	if (ma < 900 || charger_dev_is_powerpath_enabled(info->chg1_dev, &buck) || !buck ||
-	    charger_dev_get_adc(info->chg1_dev, ADC_CHANNEL_VBUS, &chgvin_min, &chgvin_max) ||
-	    chgvin_min < 4400000 || chgvin_max > 5600000 ||
-	    !pump_ready(cp->master, false, allowed_faults) ||
-	    !pump_ready(cp->slave, false, allowed_faults) ||
 	    battery_sample(info, &sample))
+		return false;
+
+	if (!pump_ready(cp->master, false, allowed_faults) ||
+	    !pump_ready(cp->slave, false, allowed_faults)) {
+		/* Pumps are disabled here; a latched UCP-only fault is recoverable. */
+		try_recover_ucp_faults(cp, &info->pdev->dev);
+		if (!pump_ready(cp->master, false, allowed_faults) ||
+		    !pump_ready(cp->slave, false, allowed_faults))
+			return false;
+	}
+
+	if (cp->check_5v_until) {
+		if (!fixed || mv != 5000) {
+			if (ktime_before(ktime_get_boottime(), cp->check_5v_until))
+				return true;
+			cp->check_5v_until = 0;
+			dev_warn_ratelimited(&info->pdev->dev,
+				"SC858x: fixed 5 V contract not confirmed, got %d mV\n", mv);
+			return false;
+		}
+		cp->check_5v_until = 0;
+	}
+	ret = yield_other_algos_to_5v(info);
+	if (ret < 0)
+		return false;
+	if (ret || !fixed || mv != 5000) {
+		if (!fixed_5v(cp)) {
+			ret = tcpm_dpm_pd_request(cp->tcpc, 5000, 3000, NULL);
+			if (ret != TCP_DPM_RET_SUCCESS) {
+				dev_warn_ratelimited(&info->pdev->dev,
+					"SC858x: fixed 5 V request failed: %d\n", ret);
+				return false;
+			}
+		}
+		cp->check_5v_until = ktime_add_ms(ktime_get_boottime(), 1500);
+		return true;
+	}
+
+	if (charger_dev_get_adc(info->chg1_dev, ADC_CHANNEL_VBUS, &chgvin_min, &chgvin_max) ||
+	    chgvin_min < 4400000 || chgvin_max > 5600000)
 		return false;
 
 	if (tcpm_claim_board_pps(cp->tcpc, caps.attach_gen))
@@ -830,7 +1159,9 @@ static bool start_pps(struct mtk_charger *info, const struct rothko_battery_samp
 		 cp->apdo_ma, init_mv);
 	cp->detached_exit = false;
 	cp->start_tune_steps = 0;
+	cp->downshift_count = 0;
 	cp->ocp_strikes = 0;
+	cp->transient_errors = 0;
 	cp->sample_mv = 0;
 	cp->held = true;
 	if (mt6375_pps_hold(info->chg1_dev, true, false) || configure_pumps(cp, after_detach))
@@ -839,7 +1170,8 @@ static bool start_pps(struct mtk_charger *info, const struct rothko_battery_samp
 	if (set_isolation(cp, true) || !fixed_5v(cp) || !wait_vbus(cp, 4400, 5600) ||
 	    !pump_ready(cp->master, false, 0) || !pump_ready(cp->slave, false, 0) ||
 	    request_pps(cp, init_mv, cp->apdo_ma) ||
-	    !wait_vbus(cp, init_mv - 800, init_mv + 600))
+	    !wait_vbus(cp, init_mv - vbus_wait_low_tol(cp->ratio),
+		       init_mv + vbus_wait_high_tol(cp->ratio)))
 		goto fail;
 	cp->enable_at = ktime_add_ms(ktime_get_boottime(), ROTHKO_PPS_SETTLE_MS);
 	return true;
@@ -858,7 +1190,7 @@ static bool enable_pumps_after_settle(struct mtk_charger *info,
 	const int step_mv = cp->ratio * ROTHKO_PPS_STEP_MV;
 	ktime_t switch_deadline;
 	u32 tcpc_mv, master_mv, master_faults, slave_faults;
-	int mv, base_mv, floor_mv, ceiling_mv, next_mv, low_mv, high_mv;
+	int mv, base_mv, floor_mv, ceiling_mv, next_mv, low_mv, high_mv, req_ret;
 	bool fixed;
 
 	if (gpio_get_value_cansleep(cp->gpio) != 1 ||
@@ -877,9 +1209,10 @@ static bool enable_pumps_after_settle(struct mtk_charger *info,
 	low_mv = min(tcpc_mv, master_mv);
 	high_mv = max(tcpc_mv, master_mv);
 	base_mv = bat->mv * cp->ratio;
-	floor_mv = base_mv + base_mv * ROTHKO_CP_MIN_HEADROOM_PCT / 100;
-	ceiling_mv = base_mv + base_mv * ROTHKO_CP_MAX_HEADROOM_PCT / 100;
-	if (low_mv < mv - 900 || high_mv > mv + 600 ||
+	floor_mv = vbus_headroom_floor_mv(base_mv, cp->ratio);
+	ceiling_mv = vbus_headroom_ceiling_mv(base_mv, cp->ratio);
+	if (low_mv < mv - vbus_start_low_tol(cp->ratio) ||
+	    high_mv > mv + vbus_start_high_tol(cp->ratio) ||
 	    (low_mv <= floor_mv && high_mv >= ceiling_mv)) {
 		dev_warn(dev, "SC858x: inconsistent PPS VBUS (request %d, TCPC %u, master %u mV)\n",
 			 mv, tcpc_mv, master_mv);
@@ -895,7 +1228,14 @@ static bool enable_pumps_after_settle(struct mtk_charger *info,
 		}
 		dev_info(dev, "SC858x: PPS startup tune %d -> %d mV (TCPC %u, master %u, window %d-%d mV)\n",
 			 mv, next_mv, tcpc_mv, master_mv, floor_mv, ceiling_mv);
-		if (request_pps(cp, next_mv, cp->apdo_ma))
+		req_ret = request_pps(cp, next_mv, cp->apdo_ma);
+
+		if (req_ret == -EAGAIN) {
+			cp->start_tune_steps++;
+			cp->enable_at = ktime_add_ms(ktime_get_boottime(), 100);
+			return true;
+		}
+		if (req_ret)
 			return false;
 		cp->start_tune_steps++;
 		cp->enable_at = ktime_add_ms(ktime_get_boottime(), ROTHKO_PPS_SETTLE_MS);
@@ -971,15 +1311,24 @@ static int calc_step_ibus(int ibus_limit, int ibus_now)
 {
 	int diff = ibus_limit - ibus_now;
 
+	/*
+	 * diff is in mA; one step is ROTHKO_PPS_STEP_MV (20 mV).
+	 * Deadband: raise VBUS only when >80 mA under the limit, hold
+	 * within [-50, 80] mA, lower when >50 mA over. The old '> -30 -> +1'
+	 * raised VBUS even when already over the limit, which drove the
+	 * steady-state sawtooth at high VBUS.
+	 */
 	if (diff > 500)
 		return 5;
-	if (diff > 100)
+	if (diff > 200)
 		return 2;
-	if (diff > -30)
+	if (diff > 80)
 		return 1;
-	if (diff >= -80)
+	if (diff >= -50)
 		return 0;
-	return -2;
+	if (diff < -300)
+		return -2;
+	return -1;
 }
 
 static int calc_step_vbus(int vbus_limit, int vbus_now)
@@ -995,6 +1344,66 @@ static int calc_step_vbus(int vbus_limit, int vbus_now)
 	return -2;
 }
 
+static bool switch_pps_mode(struct mtk_charger *info,
+			    const struct rothko_battery_sample *bat,
+			    const struct rothko_pps_mode_cfg *cfg)
+{
+	struct rothko_pd_cp *cp = info->pd_cp;
+	struct device *dev = &info->pdev->dev;
+	int ret = -EIO, retry;
+
+	dev_info(dev, "SC858x: downshift PPS %d:1 -> %d:1 (bat=%d mV, init=%d mV, apdo=%d-%d mV/%d mA)\n",
+		 cp->ratio, cfg->ratio, bat->mv, cfg->init_mv,
+		 cfg->apdo_min_mv, cfg->apdo_max_mv, cfg->apdo_ma);
+
+	/* Keep cp->held and cp->isolated asserted across the gear transition. */
+	if (stop_pumps(cp)) {
+		dev_warn(dev, "SC858x: downshift failed to stop pumps\n");
+		return false;
+	}
+
+	for (retry = 0; retry < 3; retry++) {
+		ret = request_pps(cp, cfg->init_mv, cfg->apdo_ma);
+		if (ret != -EAGAIN)
+			break;
+		msleep(50);
+	}
+	if (ret) {
+		dev_warn(dev, "SC858x: downshift PPS request %d mV/%d mA failed (%d)\n",
+			 cfg->init_mv, cfg->apdo_ma, ret);
+		return false;
+	}
+
+	if (!wait_vbus(cp, cfg->init_mv - vbus_wait_low_tol(cfg->ratio),
+		       cfg->init_mv + vbus_wait_high_tol(cfg->ratio))) {
+		dev_warn(dev, "SC858x: downshift VBUS settle timeout for %d mV\n",
+			 cfg->init_mv);
+		return false;
+	}
+
+	cp->mode = cfg->mode;
+	cp->ratio = cfg->ratio;
+	cp->apdo_min_mv = cfg->apdo_min_mv;
+	cp->apdo_max_mv = cfg->apdo_max_mv;
+	cp->apdo_ma = cfg->apdo_ma;
+
+	ret = configure_pumps(cp, false);
+	if (ret) {
+		dev_warn(dev, "SC858x: downshift configure_pumps %d:1 failed (%d)\n",
+			 cfg->ratio, ret);
+		return false;
+	}
+
+	cp->running = false;
+	cp->enable_at = ktime_add_ms(ktime_get_boottime(), ROTHKO_PPS_SETTLE_MS);
+	cp->start_tune_steps = 0;
+	cp->downshift_count = 0;
+	cp->taper_count = 0;
+	cp->ocp_strikes = 0;
+	cp->transient_errors = 0;
+	return true;
+}
+
 static bool update_pps(struct mtk_charger *info, const struct rothko_battery_sample *bat)
 {
 	struct rothko_pd_cp *cp = info->pd_cp;
@@ -1002,32 +1411,92 @@ static bool update_pps(struct mtk_charger *info, const struct rothko_battery_sam
 	struct tcpm_remote_power_cap caps;
 	u32 master_ma, slave_ma, master_mv, tcpc_mv;
 	int mv, ma, ibat, measured, total_ma, ibus_limit, vbus_limit, max_mv;
-	int s_ibat, s_vbat, s_ibus, s_vbus, final_step;
+	int s_ibat, s_vbat, s_ibus, s_vbus, final_step, vbus_min, vbus_max, vbus_floor, req_ret;
 	int hw_ibus_cap, hw_ibat_cap;
 	bool fixed;
 
-	if (ktime_ms_delta(ktime_get_boottime(), cp->run_started_at) >= 2000)
+	if (ktime_ms_delta(ktime_get_boottime(), cp->run_started_at) >= 2000) {
 		cp->fail_count = 0;
+		cp->ucp_clear_count = 0;
+	}
 
 	ma = target_current(info, bat, &ibat);
-	if (ma < 600 || ibat < 1500 || gpio_get_value_cansleep(cp->gpio) != 1 ||
-	    read_contract(cp, &caps, &measured, &fixed) || fixed ||
-	    caps.attach_gen != cp->attach_gen || measured != cp->request_mv ||
-	    !read_vbus_pair(cp, &tcpc_mv, &master_mv) ||
-	    min(tcpc_mv, master_mv) < measured - 1200 ||
-	    max(tcpc_mv, master_mv) > measured + 700 ||
-	    !pump_ready(cp->master, true, 0) || !pump_ready(cp->slave, true, 0) ||
-	    sc858x_cp_get_ibus_ma(cp->master, &master_ma) ||
-	    sc858x_cp_get_ibus_ma(cp->slave, &slave_ma))
+	if (ma < 600 || ibat < 1500) {
+		dev_info(dev, "SC858x: exit PPS due to low target (ibus=%d mA ibat=%d mA)\n",
+			 ma, ibat);
 		return false;
+	}
+	if (gpio_get_value_cansleep(cp->gpio) != 1) {
+		dev_warn(dev, "SC858x: isolation GPIO dropped during PPS\n");
+		return false;
+	}
+	if (!pump_ready(cp->master, true, 0) || !pump_ready(cp->slave, true, 0)) {
+		dev_warn_ratelimited(dev, "SC858x: pump fault/not-ready during PPS\n");
+		return false;
+	}
+	if (read_contract(cp, &caps, &measured, &fixed) || fixed ||
+	    caps.attach_gen != cp->attach_gen || measured != cp->request_mv) {
+		dev_warn_ratelimited(dev, "SC858x: PD contract lost/changed during PPS (req=%d)\n",
+			 cp->request_mv);
+		return false;
+	}
+	if (!read_vbus_pair(cp, &tcpc_mv, &master_mv) ||
+	    sc858x_cp_get_ibus_ma(cp->master, &master_ma) ||
+	    sc858x_cp_get_ibus_ma(cp->slave, &slave_ma)) {
+		if (++cp->transient_errors < ROTHKO_CP_TRANSIENT_LIMIT) {
+			dev_warn_ratelimited(dev,
+					     "SC858x: transient ADC/VBUS read mismatch (%u/%u)\n",
+					     cp->transient_errors, ROTHKO_CP_TRANSIENT_LIMIT);
+			return true;
+		}
+		dev_warn(dev, "SC858x: persistent ADC/VBUS read failure during PPS\n");
+		return false;
+	}
+	vbus_min = min(tcpc_mv, master_mv);
+	vbus_max = max(tcpc_mv, master_mv);
+	if (vbus_max > measured + vbus_run_ov_margin(cp->ratio)) {
+		dev_warn(dev, "SC858x: PPS VBUS overvoltage (req=%d tcpc=%u master=%u mode=%d:1)\n",
+			 measured, tcpc_mv, master_mv, cp->ratio);
+		return false;
+	}
+	vbus_floor = min(measured - vbus_run_uv_drop(cp->ratio),
+			 max(3000, bat->mv * cp->ratio - vbus_run_bat_margin(cp->ratio)));
+	vbus_floor = max(vbus_floor, measured - vbus_run_uv_max_drop(cp->ratio));
+	if (vbus_min < vbus_floor) {
+		if (vbus_min < bat->mv * cp->ratio - vbus_run_hard_bat_margin(cp->ratio) ||
+		    ++cp->transient_errors >= ROTHKO_CP_TRANSIENT_LIMIT) {
+			dev_warn(dev,
+				 "SC858x: PPS VBUS undervoltage (req=%d tcpc=%u master=%u floor=%d bat=%d mode=%d:1)\n",
+				 measured, tcpc_mv, master_mv, vbus_floor, bat->mv, cp->ratio);
+			return false;
+		}
+		dev_warn_ratelimited(dev,
+				     "SC858x: transient low VBUS (req=%d tcpc=%u master=%u floor=%d, %u/%u)\n",
+				     measured, tcpc_mv, master_mv, vbus_floor,
+				     cp->transient_errors, ROTHKO_CP_TRANSIENT_LIMIT);
+		return true;
+	}
+	cp->transient_errors = 0;
 
 	cp->sample_mv = master_mv;
 	cp->sample_master_ma = master_ma;
 	cp->sample_slave_ma = slave_ma;
 	total_ma = master_ma + slave_ma;
 
-	hw_ibus_cap = 6600;
-	hw_ibat_cap = (cp->mode == SC858X_MODE_2_1) ? 13200 : 23500;
+	switch (cp->mode) {
+	case SC858X_MODE_1_1:
+		hw_ibus_cap = 6000;
+		hw_ibat_cap = 6000;
+		break;
+	case SC858X_MODE_2_1:
+		hw_ibus_cap = 6600;
+		hw_ibat_cap = 13200;
+		break;
+	default:
+		hw_ibus_cap = 6600;
+		hw_ibat_cap = 23500;
+		break;
+	}
 	if (total_ma > hw_ibus_cap || bat->ma > hw_ibat_cap) {
 		if (++cp->ocp_strikes >= ROTHKO_CP_OCP_STRIKE_LIMIT) {
 			dev_warn(dev, "SC858x: persistent HW overcurrent IBUS=%d IBAT=%d\n",
@@ -1050,6 +1519,28 @@ static bool update_pps(struct mtk_charger *info, const struct rothko_battery_sam
 		cp->taper_count = 0;
 	}
 
+	{
+		int next_mode = -1;
+
+		if (cp->mode == SC858X_MODE_4_1 && ibat <= ROTHKO_CP_DOWNSHIFT_4_TO_2_MA)
+			next_mode = SC858X_MODE_2_1;
+		else if (cp->mode == SC858X_MODE_2_1 && ibat <= ROTHKO_CP_DOWNSHIFT_2_TO_1_MA)
+			next_mode = SC858X_MODE_1_1;
+
+		if (next_mode >= 0) {
+			struct rothko_pps_mode_cfg next_cfg;
+
+			if (!find_pps_mode_cfg(cp, next_mode, bat->mv, &next_cfg)) {
+				if (++cp->downshift_count >= ROTHKO_CP_DOWNSHIFT_COUNT)
+					return switch_pps_mode(info, bat, &next_cfg);
+			} else {
+				cp->downshift_count = 0;
+			}
+		} else {
+			cp->downshift_count = 0;
+		}
+	}
+
 	vbus_limit = cp->apdo_max_mv;
 	ibus_limit = min(ma, cp->apdo_ma - 50);
 	if (ibus_limit < 500)
@@ -1065,8 +1556,8 @@ static bool update_pps(struct mtk_charger *info, const struct rothko_battery_sam
 		return true;
 
 	max_mv = min(cp->apdo_max_mv,
-		     rounddown(bat->mv * cp->ratio + bat->mv * cp->ratio *
-			       ROTHKO_CP_MAX_HEADROOM_PCT / 100, ROTHKO_PPS_STEP_MV));
+		     rounddown(vbus_headroom_ceiling_mv(bat->mv * cp->ratio, cp->ratio),
+			       ROTHKO_PPS_STEP_MV));
 	if (max_mv < cp->apdo_min_mv)
 		max_mv = cp->apdo_min_mv;
 
@@ -1076,8 +1567,24 @@ static bool update_pps(struct mtk_charger *info, const struct rothko_battery_sam
 
 	if (mv == cp->request_mv)
 		return true;
-	if (request_pps(cp, mv, cp->apdo_ma))
+	req_ret = request_pps(cp, mv, cp->apdo_ma);
+	if (req_ret == -EAGAIN) {
+		if (++cp->transient_errors < ROTHKO_CP_TRANSIENT_LIMIT) {
+			dev_info_ratelimited(dev,
+					     "SC858x: PD PE busy on PPS tune %d->%d mV (%u/%u), retrying\n",
+					     cp->request_mv, mv, cp->transient_errors,
+					     ROTHKO_CP_TRANSIENT_LIMIT);
+			return true;
+		}
+		dev_warn(dev, "SC858x: persistent PD PE busy on PPS tune %d->%d mV\n",
+			 cp->request_mv, mv);
 		return false;
+	}
+	if (req_ret) {
+		dev_warn(dev, "SC858x: PPS request %d mV / %d mA failed (%d)\n",
+			 mv, cp->apdo_ma, req_ret);
+		return false;
+	}
 	return true;
 }
 
@@ -1109,8 +1616,17 @@ static bool should_wait_pd_verify(struct mtk_charger *info)
 	elapsed_ms = ktime_ms_delta(now, cp->verify_first_seen);
 	if (pd_verify_in_progress(info)) {
 		cp->verify_waiting = elapsed_ms < ROTHKO_VERIFY_ACTIVE_MAX_MS;
-		if (cp->verify_waiting)
-			yield_other_algos_to_5v(info, cp);
+		if (cp->verify_waiting) {
+			int ret = yield_other_algos_to_5v(info);
+
+			if (ret > 0 && (!fixed || mv != 5000))
+				ret = tcpm_dpm_pd_request(cp->tcpc, 5000, 3000, NULL);
+			else if (ret > 0)
+				ret = 0;
+			if (ret)
+				dev_warn_ratelimited(&info->pdev->dev,
+					"SC858x: PD verify handoff failed: %d\n", ret);
+		}
 		return cp->verify_waiting;
 	}
 
@@ -1122,9 +1638,11 @@ static bool poll_pumps(struct mtk_charger *info, bool allow)
 {
 	struct rothko_pd_cp *cp = info->pd_cp;
 	struct rothko_battery_sample bat;
-	bool allowed;
+	bool policy_ok, allowed;
+	int bat_ret = -ENODEV;
 
-	allowed = allow && charger_policies_allow(info);
+	policy_ok = allow && charger_policies_allow(info);
+	allowed = policy_ok;
 	if (allowed) {
 		if (!cp->master)
 			cp->master = get_charger_by_name("cp_master");
@@ -1132,8 +1650,9 @@ static bool poll_pumps(struct mtk_charger *info, bool allow)
 			cp->slave = get_charger_by_name("cp_slave");
 		if (!cp->bms)
 			cp->bms = power_supply_get_by_name("bms");
-		allowed = cp->tcpc && cp->master && cp->slave && cp->bms &&
-			  !battery_sample(info, &bat);
+		if (cp->tcpc && cp->master && cp->slave && cp->bms)
+			bat_ret = battery_sample(info, &bat);
+		allowed = !bat_ret;
 	}
 	if (cp->held) {
 		cp->verify_waiting = false;
@@ -1148,11 +1667,23 @@ static bool poll_pumps(struct mtk_charger *info, bool allow)
 			}
 			return true;
 		}
+		if (!allowed && policy_ok && cp->running &&
+		    bat_ret != 0 && bat_ret != -ERANGE &&
+		    gpio_get_value_cansleep(cp->gpio) == 1 &&
+		    pump_ready(cp->master, true, 0) &&
+		    pump_ready(cp->slave, true, 0) &&
+		    ++cp->transient_errors < ROTHKO_CP_TRANSIENT_LIMIT) {
+			dev_warn_ratelimited(&info->pdev->dev,
+					     "SC858x: transient BMS read error (%d, %u/%u)\n",
+					     bat_ret, cp->transient_errors,
+					     ROTHKO_CP_TRANSIENT_LIMIT);
+			return true;
+		}
 		if (allowed && cp->enable_at && enable_pumps_after_settle(info, &bat))
 			return true;
 		if (allowed && cp->running && update_pps(info, &bat))
 			return true;
-		stop_pps(info, !cp->taper_done && allowed);
+		stop_pps(info, !cp->taper_done && (allowed || (policy_ok && bat_ret != -ERANGE)));
 		return cp->held;
 	}
 
@@ -1160,7 +1691,10 @@ static bool poll_pumps(struct mtk_charger *info, bool allow)
 		return true;
 
 	cp->verify_waiting = false;
-	return allowed && start_pps(info, &bat);
+	if (allowed && start_pps(info, &bat))
+		return true;
+	cp->check_5v_until = 0;
+	return false;
 }
 
 static int rothko_apdo_tier(const struct tcpm_remote_power_cap *caps)
@@ -1188,7 +1722,7 @@ bool rothko_pd_cp_poll(struct mtk_charger *info, bool allow)
 {
 	struct rothko_pd_cp *cp = info->pd_cp;
 	struct tcpm_remote_power_cap caps;
-	int mv, watts = 0, type = 0;
+	int mv, watts = 0, fixed_watts = 0, type = 0;
 	bool active, fixed, pps, was_running;
 
 	if (!cp)
@@ -1200,16 +1734,24 @@ bool rothko_pd_cp_poll(struct mtk_charger *info, bool allow)
 	if (was_running != cp->running && !IS_ERR_OR_NULL(info->psy1))
 		power_supply_changed(info->psy1);
 	if (cp->tcpc && !read_contract(cp, &caps, &mv, &fixed)) {
+		int i;
+
 		watts = rothko_apdo_tier(&caps);
+		for (i = 0; i < caps.nr; i++) {
+			if (caps.type[i] == TCPM_POWER_CAP_VAL_TYPE_FIXED)
+				fixed_watts = max(fixed_watts,
+						  caps.max_mv[i] * caps.ma[i] / 1000000);
+		}
 		if (allow && info->battery_temp >= 0 && info->battery_temp <= 52) {
 			pps = !fixed && caps.type[caps.selected_cap_idx - 1] == TCPM_POWER_CAP_VAL_TYPE_AUGMENT;
 			type = 1;
 			if (watts && (pps || has_any_pps_apdo(cp) ||
-				      adapter_dev_get_property(info->adapter_dev[PD], CAP_TYPE) == MTK_PD_APDO))
+				      (info->adapter_dev[PD] &&
+				       adapter_dev_get_property(info->adapter_dev[PD], CAP_TYPE) == MTK_PD_APDO)))
 				type = watts >= 50 ? 4 : 3;
 		}
 	}
-	mt6375_report_pd_tier(info, watts, type);
+	mt6375_report_pd_tier(info, watts, type, fixed_watts);
 	{
 		struct adapter_device *pd = info->adapter_dev[PD];
 		int cap_type = pd ? adapter_dev_get_property(pd, CAP_TYPE) : MTK_CAP_TYPE_UNKNOWN;
@@ -1241,7 +1783,8 @@ bool rothko_pd_cp_attached(struct mtk_charger *info)
 
 bool rothko_pd_cp_switching(struct mtk_charger *info)
 {
-	return info->pd_cp && info->pd_cp->held && !info->pd_cp->running;
+	return info->pd_cp && (info->pd_cp->check_5v_until ||
+			       (info->pd_cp->held && !info->pd_cp->running));
 }
 
 bool rothko_pd_cp_verifying(struct mtk_charger *info)
@@ -1499,6 +2042,12 @@ void rothko_pd_cp_init(struct mtk_charger *info)
 	ret = gpio_request(gpio, "mt6375-pps-isolation");
 	if (ret) {
 		dev_warn(dev, "SC858x: cannot own PPS isolation GPIO: %d\n", ret);
+		return;
+	}
+	ret = gpio_direction_output(gpio, 0);
+	if (ret) {
+		dev_warn(dev, "SC858x: cannot configure PPS isolation GPIO low: %d\n", ret);
+		gpio_free(gpio);
 		return;
 	}
 	g_rothko_chg_info = info;

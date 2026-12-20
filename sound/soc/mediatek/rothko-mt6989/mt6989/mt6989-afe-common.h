@@ -10,6 +10,7 @@
 #define _MT_6989_AFE_COMMON_H_
 #include <sound/soc.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <mt-plat/aee.h>
 #include "mt6989-reg.h"
@@ -606,6 +607,7 @@ struct mt6989_afe_private {
 	struct regmap *apmixed;
 	struct regmap *infracfg;
 	struct regmap *pmic_regmap;
+	struct mutex pmic_regmap_lock;
 	int irq_cnt[MT6989_MEMIF_NUM];
 	int stf_positive_gain_db;
 	int dram_resource_counter;
@@ -702,6 +704,7 @@ int mt6989_dai_hostless_register(struct mtk_base_afe *afe);
 int mt6989_add_misc_control(struct snd_soc_component *component);
 
 int mt6989_set_local_afe(struct mtk_base_afe *afe);
+struct regmap *mt6989_afe_get_pmic_regmap(struct mtk_base_afe *afe);
 
 unsigned int mt6989_general_rate_transform(struct device *dev,
 		unsigned int rate);

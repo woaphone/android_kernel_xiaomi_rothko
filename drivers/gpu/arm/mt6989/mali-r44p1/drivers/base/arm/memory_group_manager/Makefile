@@ -39,6 +39,6 @@ endif
 endif
 
 ifeq ($(CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE), y)
-ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/dma-buf/heaps -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/slbc
-ccflags-y += -DCONFIG_MALI_MTK_SLC_ALL_CACHE_MODE
+ccflags-y += -I$(srctree)/drivers/dma-buf/heaps/mt6989 -I$(srctree)/drivers/gpu/drm/mediatek/mt6989/vendor/drivers/misc/mediatek/slbc
+ccflags-y += -DCONFIG_MALI_MTK_SLC_ALL_CACHE_MODE=1
 endif

@@ -81,6 +81,14 @@ config PSTORE_RAM
 
 	  For more information, see Documentation/admin-guide/ramoops.rst.
 
+config ROTHKO_PSTORE_LEGACY_PMSG_LAYOUT
+	bool "Rothko legacy pmsg zone order"
+	depends on ARM64 && ARCH_MEDIATEK && PSTORE_RAM=y && PSTORE_PMSG
+	help
+	  Keep the 6.1-era ftrace/pmsg order for Rothko's known 896 KiB
+	  reserved area so logs written by the existing firmware backend
+	  remain readable. Other layouts retain the normal ramoops order.
+
 config ROTHKO_PSTORE_HIGHMEM
 	bool "Rothko 200 MiB early high-memory console"
 	depends on ARM64 && PSTORE_RAM=y && PSTORE_CONSOLE && PRINTK

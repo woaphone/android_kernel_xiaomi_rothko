@@ -15,6 +15,7 @@
 #include <linux/proc_fs.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
+#include <linux/rothko_metis.h>
 #include <uapi/linux/sched/types.h>
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
@@ -1203,6 +1204,16 @@ static int fbt_affinity_task(int affinity, int pid, int group, int llf_light,
 	if (!pid)
 		return -EINVAL;
 
+#ifdef ROTHKO_TASK_POLICY
+	/* Soft hints never replace the task's hard affinity. */
+	if (*prev_affinity == FPSGO_SOFTAFFINITY &&
+	    (affinity != FPSGO_SOFTAFFINITY || reset_taskmask)) {
+		ret = fbt_set_soft_affinity(pid, 0, 0);
+		if (ret)
+			return ret;
+		*prev_prefer = FPSGO_PREFER_NONE;
+	}
+#endif
 	/* policy changes, reset*/
 	if (!reset_taskmask) {
 		if (affinity != *prev_affinity && *prev_prefer != FPSGO_PREFER_NONE)
@@ -1262,7 +1273,12 @@ static int fbt_affinity_task(int affinity, int pid, int group, int llf_light,
 		ret = fbt_set_affinity(pid, prefer);
 		break;
 	case FPSGO_SOFTAFFINITY:
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER)
+#ifdef ROTHKO_TASK_POLICY
+		prefer = group == FPSGO_GROUP_HEAVY ?
+			 FPSGO_PREFER_NONE : FPSGO_PREFER_LITTLE;
+		ret = fbt_set_soft_affinity(pid, 1, prefer);
+		break;
+#elif IS_REACHABLE(CONFIG_MTK_SCHEDULER)
 		if (*prev_affinity != FPSGO_SOFTAFFINITY)
 			*ori_ls = fbt_check_ls(pid) == 1 ? 1 : 0;
 		if (group == FPSGO_GROUP_HEAVY)
@@ -1275,7 +1291,7 @@ static int fbt_affinity_task(int affinity, int pid, int group, int llf_light,
 		return -EOPNOTSUPP;
 #endif
 	case FPSGO_BAFFINITY_USERDEFINE:
-		if (!user_mask || group < 0 || group > mask_size)
+		if (!user_mask || group < 0 || group >= mask_size)
 			return -EINVAL;
 		if (spid_action == XGF_ADD_DEP_GROUPING_VIP)
 			cpu_mask = fbt_generate_user_cpu_mask(user_mask[FPSGO_GROUP_SECOND]);
@@ -1289,6 +1305,8 @@ static int fbt_affinity_task(int affinity, int pid, int group, int llf_light,
 	}
 
 DONE:
+	if (ret)
+		return ret;
 	*prev_affinity = policy;
 	*prev_prefer = prefer;
 	fpsgo_systrace_c_fbt_debug(pid, 0, prefer, "prefer_type");
@@ -1307,32 +1325,35 @@ static int fbt_set_task_sched_policy(int pid, int prio, int *ori_rtprio)
 	policy = policy | SCHED_RESET_ON_FORK;
 	rcu_read_lock();
 	tsk = find_task_by_vpid(pid);
-	if (tsk) {
-		get_task_struct(tsk);
-		if (ori_rtprio)
-			*ori_rtprio = rt_task(tsk) ? tsk->rt_priority : 0;
-		if (!prio && !rt_task(tsk)) {
-			put_task_struct(tsk);
-			goto unlock;
-		}
-		ret = sched_setscheduler(tsk, policy, &param);
-		put_task_struct(tsk);
-		fpsgo_systrace_c_fbt_debug(pid, 0, policy, "set_policy");
-		fpsgo_systrace_c_fbt_debug(pid, 0, prio, "rt_prio");
-		if (ret) {
-			fpsgo_systrace_c_fbt_debug(pid, 0, ret, "set_RTpolicy_fail");
-			fpsgo_systrace_c_fbt_debug(pid, 0, 0, "set_RTpolicy_fail");
-		}
+	if (!tsk) {
+		rcu_read_unlock();
+		return 0;
 	}
-unlock:
+	get_task_struct(tsk);
+	if (ori_rtprio)
+		*ori_rtprio = rt_task(tsk) ? tsk->rt_priority : 0;
+	if (!prio && !rt_task(tsk)) {
+		rcu_read_unlock();
+		put_task_struct(tsk);
+		return 0;
+	}
 	rcu_read_unlock();
+
+	ret = sched_setscheduler_nocheck(tsk, policy, &param);
+	put_task_struct(tsk);
+	fpsgo_systrace_c_fbt_debug(pid, 0, policy, "set_policy");
+	fpsgo_systrace_c_fbt_debug(pid, 0, prio, "rt_prio");
+	if (ret) {
+		fpsgo_systrace_c_fbt_debug(pid, 0, ret, "set_RTpolicy_fail");
+		fpsgo_systrace_c_fbt_debug(pid, 0, 0, "set_RTpolicy_fail");
+	}
 	return ret;
 }
 
 static void fbt_change_task_policy(int policy, int pid, int group, int spid_action,
 	int prio1, int prio2, int prio3, int *rt_oriprio, int *ori_vip, int vip_mask, int set_vvip)
 {
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER) && IS_ENABLED(CONFIG_MTK_SCHED_VIP_TASK)
+#if defined(ROTHKO_TASK_POLICY) || (IS_REACHABLE(CONFIG_MTK_SCHEDULER) && IS_ENABLED(CONFIG_MTK_SCHED_VIP_TASK))
 	int group_bit = group == FPSGO_GROUP_OTHERS ? 1 : group << 1;
 #endif
 
@@ -1372,7 +1393,18 @@ static void fbt_change_task_policy(int policy, int pid, int group, int spid_acti
 			*rt_oriprio = 0;
 	}
 
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER) && IS_ENABLED(CONFIG_MTK_SCHED_VIP_TASK)
+#ifdef ROTHKO_TASK_POLICY
+	if (policy == FPSGO_TASK_VIP && (group_bit & vip_mask)) {
+		u64 level = group == FPSGO_GROUP_HEAVY && set_vvip ?
+			    METIS_VVIP : METIS_VIP;
+
+		if (!metis_fbt_update(pid, level, METIS_VIP | METIS_VVIP))
+			*ori_vip = 1;
+	} else if (*ori_vip) {
+		metis_fbt_update(pid, 0, METIS_VIP | METIS_VVIP);
+		*ori_vip = 0;
+	}
+#elif IS_REACHABLE(CONFIG_MTK_SCHEDULER) && IS_ENABLED(CONFIG_MTK_SCHED_VIP_TASK)
 	/*
 	 * ori_vip = 0, FPSGO not setting VIP
 	 * ori_vip = 1, FPSGO setting VIP, vip is set originally
@@ -1407,7 +1439,18 @@ static void fbt_change_task_policy(int policy, int pid, int group, int spid_acti
 #endif
 }
 
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER)
+#ifdef ROTHKO_TASK_POLICY
+static void fbt_set_task_ls(int set, int ls_mask, int pid, int group, int *ori_ls)
+{
+	int group_bit = group == FPSGO_GROUP_OTHERS ? 1 : group << 1;
+	bool enable = set && (group_bit & ls_mask);
+
+	if (enable || *ori_ls) {
+		if (!metis_fbt_update(pid, enable ? METIS_LS : 0, METIS_LS))
+			*ori_ls = enable;
+	}
+}
+#elif IS_REACHABLE(CONFIG_MTK_SCHEDULER)
 static void fbt_set_task_ls(int set, int ls_mask, int pid, int group, int *ori_ls)
 {
 	int group_bit = group == FPSGO_GROUP_OTHERS ? 1 : group << 1;
@@ -1608,7 +1651,7 @@ static void fbt_reset_task_setting(struct fpsgo_loading *fl, int reset_boost)
 		fl->action, &fl->policy, &fl->prefer_type, &fl->ori_ls, NULL, 0);
 	fbt_change_task_policy(FPSGO_TASK_NORMAL, fl->pid, 0, fl->action, 0, 0, 0, &fl->ori_rtprio,
 		&fl->ori_vip, 0, 0);
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER)
+#if defined(ROTHKO_TASK_POLICY) || IS_REACHABLE(CONFIG_MTK_SCHEDULER)
 	fbt_set_task_ls(0, 0, fl->pid, 0, &fl->ori_ls);
 #endif
 }
@@ -2334,7 +2377,7 @@ void fbt_set_min_cap_locked(struct render_info *thr, int min_cap,
 	int RT_prio1_final;
 	int RT_prio2_final;
 	int RT_prio3_final;
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER)
+#if defined(ROTHKO_TASK_POLICY) || IS_REACHABLE(CONFIG_MTK_SCHEDULER)
 	int set_ls_final;
 	int ls_groupmask_final;
 #endif
@@ -2367,7 +2410,7 @@ void fbt_set_min_cap_locked(struct render_info *thr, int min_cap,
 	RT_prio1_final = thr->attr.rt_prio1_by_pid;
 	RT_prio2_final = thr->attr.rt_prio2_by_pid;
 	RT_prio3_final = thr->attr.rt_prio3_by_pid;
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER)
+#if defined(ROTHKO_TASK_POLICY) || IS_REACHABLE(CONFIG_MTK_SCHEDULER)
 	set_ls_final = thr->attr.set_ls_by_pid;
 	ls_groupmask_final = thr->attr.ls_groupmask_by_pid;
 #endif
@@ -2532,15 +2575,17 @@ void fbt_set_min_cap_locked(struct render_info *thr, int min_cap,
 		else
 			fbt_nice_task(fl->pid, 0, &fl->ori_nice);
 
-		fbt_affinity_task(boost_affinity_final, fl->pid, fl->heavyidx,
+		ret = fbt_affinity_task(boost_affinity_final, fl->pid, fl->heavyidx,
 			light_thread,llf_task_policy_final, fl->reset_taskmask, fl->action,
 			&fl->policy, &fl->prefer_type, &fl->ori_ls, user_cpumask, FPSGO_MAX_GROUP);
+		if (ret)
+			fpsgo_systrace_c_fbt(fl->pid, 0, ret, "affinity_error");
 
 		fbt_change_task_policy(boost_VIP_final, fl->pid, fl->heavyidx, fl->action,
 			RT_prio1_final, RT_prio2_final, RT_prio3_final, &fl->ori_rtprio, &fl->ori_vip,
 			vip_mask_final, set_vvip_final);
 
-#if IS_REACHABLE(CONFIG_MTK_SCHEDULER)
+#if defined(ROTHKO_TASK_POLICY) || IS_REACHABLE(CONFIG_MTK_SCHEDULER)
 		fbt_set_task_ls(set_ls_final, ls_groupmask_final, fl->pid,
 			fl->heavyidx, &fl->ori_ls);
 #endif

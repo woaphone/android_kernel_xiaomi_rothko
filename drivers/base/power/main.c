@@ -250,6 +250,7 @@ static void initcall_debug_report(struct device *dev, ktime_t calltime,
 		 (unsigned long long)ktime_us_delta(rettime, calltime));
 }
 
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 /* Set before noirq dispatch, cleared after all workers and IRQ handling. */
 static unsigned int noirq_attempt;
 
@@ -277,6 +278,19 @@ static __printf(3, 4) void noirq_mark(unsigned int attempt, int ret,
 	va_end(args);
 	rothko_pstore_suspend_stage(attempt, stage, ret);
 }
+#else
+static unsigned int noirq_attempt;
+
+static inline unsigned int rothko_noirq_attempt(pm_message_t state)
+{
+	return 0;
+}
+
+static inline __printf(3, 4) void noirq_mark(unsigned int attempt, int ret,
+					     const char *fmt, ...)
+{
+}
+#endif
 
 /**
  * dpm_wait_on - Wait for a PM operation to complete.
@@ -1015,11 +1029,15 @@ static void dpm_noirq_resume_devices(pm_message_t state, unsigned int attempt)
 		}
 	}
 	mutex_unlock(&dpm_list_mtx);
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	if (attempt)
 		rothko_pstore_suspend_stage(attempt, "NQ J+", 0);
+#endif
 	async_synchronize_full();
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	if (attempt)
 		rothko_pstore_suspend_stage(attempt, "NQ J-", READ_ONCE(async_error));
+#endif
 	dpm_show_time(starttime, state, 0, "noirq");
 	if (READ_ONCE(async_error))
 		dpm_save_failed_step(SUSPEND_RESUME_NOIRQ);
@@ -1038,22 +1056,30 @@ void dpm_resume_noirq(pm_message_t state)
 {
 	unsigned int attempt = rothko_noirq_attempt(state);
 
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	WRITE_ONCE(noirq_attempt, attempt);
 	if (attempt)
 		rothko_pstore_suspend_stage(attempt, "NQ walk+", 0);
+#endif
 	dpm_noirq_resume_devices(state, attempt);
 
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	if (attempt)
 		rothko_pstore_suspend_stage(attempt, "NQ I+", 0);
+#endif
 	resume_device_irqs();
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	if (attempt) {
 		rothko_pstore_suspend_stage(attempt, "NQ I-", 0);
 		rothko_pstore_suspend_stage(attempt, "NQ D+", 0);
 	}
+#endif
 	device_wakeup_disarm_wake_irqs();
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	if (attempt)
 		rothko_pstore_suspend_stage(attempt, "NQ D-", 0);
 	WRITE_ONCE(noirq_attempt, 0);
+#endif
 }
 
 static void async_resume_early(void *data, async_cookie_t cookie);
@@ -1114,23 +1140,7 @@ static void device_resume_early(struct device *dev, pm_message_t state, bool asy
 	}
 
 Run:
-	{
-		unsigned int s2idle_att = (callback && rothko_s2idle_force_sync_noirq()) ?
-					  rothko_s2idle_attempt() : 0;
-		char stage_buf[64];
-
-		if (s2idle_att) {
-			scnprintf(stage_buf, sizeof(stage_buf), "noirq+ %.48s",
-				  dev_name(dev));
-			rothko_pstore_suspend_stage(s2idle_att, stage_buf, 0);
-		}
-		error = dpm_run_callback(callback, dev, state, info);
-		if (s2idle_att) {
-			scnprintf(stage_buf, sizeof(stage_buf), "noirq- %.48s",
-				  dev_name(dev));
-			rothko_pstore_suspend_stage(s2idle_att, stage_buf, error);
-		}
-	}
+	error = dpm_run_callback(callback, dev, state, info);
 
 End:
 	dpm_watchdog_clear(&wd);
@@ -1383,15 +1393,21 @@ void dpm_resume(pm_message_t state)
 		}
 	}
 	mutex_unlock(&dpm_list_mtx);
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	rothko_s2idle_resume_stage("device resume async join");
+#endif
 	async_synchronize_full();
 	dpm_show_time(starttime, state, 0, NULL);
 	if (READ_ONCE(async_error))
 		dpm_save_failed_step(SUSPEND_RESUME);
 
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	rothko_s2idle_resume_stage("cpufreq resume");
+#endif
 	cpufreq_resume();
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	rothko_s2idle_resume_stage("devfreq resume");
+#endif
 	devfreq_resume();
 	trace_suspend_resume(TPS("dpm_resume"), state.event, false);
 }
@@ -1496,9 +1512,13 @@ void dpm_complete(pm_message_t state)
 void dpm_resume_end(pm_message_t state)
 {
 	dpm_resume(state);
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	rothko_s2idle_resume_stage("restore gfp mask");
+#endif
 	pm_restore_gfp_mask();
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	rothko_s2idle_resume_stage("device complete");
+#endif
 	dpm_complete(state);
 }
 EXPORT_SYMBOL_GPL(dpm_resume_end);
@@ -1674,7 +1694,27 @@ static void device_suspend_noirq(struct device *dev, pm_message_t state, bool as
 	}
 
 Run:
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	{
+		unsigned int s2idle_att = (callback && rothko_s2idle_force_sync_noirq()) ?
+					  rothko_s2idle_attempt() : 0;
+		char stage_buf[64];
+
+		if (s2idle_att) {
+			scnprintf(stage_buf, sizeof(stage_buf), "noirq+ %.48s",
+				  dev_name(dev));
+			rothko_pstore_suspend_stage(s2idle_att, stage_buf, 0);
+		}
+		error = dpm_run_callback(callback, dev, state, info);
+		if (s2idle_att) {
+			scnprintf(stage_buf, sizeof(stage_buf), "noirq- %.48s",
+				  dev_name(dev));
+			rothko_pstore_suspend_stage(s2idle_att, stage_buf, error);
+		}
+	}
+#else
 	error = dpm_run_callback(callback, dev, state, info);
+#endif
 	if (error) {
 		WRITE_ONCE(async_error, error);
 		log_suspend_abort_reason("Device %s failed to %s noirq: error %d",
@@ -1796,18 +1836,26 @@ static int dpm_noirq_suspend_devices(pm_message_t state)
  */
 int dpm_suspend_noirq(pm_message_t state)
 {
-	unsigned int s2idle_att = rothko_s2idle_force_sync_noirq() ?
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	unsigned int s2idle_att = state.event == PM_EVENT_SUSPEND ?
 				  rothko_s2idle_attempt() : 0;
+#endif
 	int ret;
 
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	if (s2idle_att)
 		rothko_pstore_suspend_stage(s2idle_att, "noirq arm wake irqs", 0);
+#endif
 	device_wakeup_arm_wake_irqs();
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	if (s2idle_att)
 		rothko_pstore_suspend_stage(s2idle_att, "noirq suspend irqs", 0);
+#endif
 	suspend_device_irqs();
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
 	if (s2idle_att)
 		rothko_pstore_suspend_stage(s2idle_att, "noirq devices start", 0);
+#endif
 
 	ret = dpm_noirq_suspend_devices(state);
 	if (ret)

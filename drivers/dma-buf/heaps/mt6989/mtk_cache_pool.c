@@ -89,8 +89,11 @@ static int fill_dma_heap_pool(void *data)
 			continue;
 
 		heap = dma_heap_find(request_data.heap_name);
-		if (!heap)
-			return -1;
+		if (!heap) {
+			pr_info_ratelimited("%s: heap %s not found\n",
+					    __func__, request_data.heap_name);
+			continue;
+		}
 
 		if (req_cache_size > PREFIll_MAX_SIZE) {
 			dmabuf_log_prefill(heap, 0, -2, req_cache_size >> 20);

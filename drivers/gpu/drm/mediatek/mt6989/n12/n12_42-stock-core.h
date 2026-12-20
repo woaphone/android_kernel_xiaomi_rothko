@@ -332,7 +332,7 @@ static int n12_36_initialize(struct n12_42 *ctx, int country_version)
 			break;
 		}
 	}
-	if (!ctx->build_id)
+	if (ctx->build_id)
 		n12_36_send(ctx, lhbm_lut_init);
 	if (!ctx->gir_status)
 		n12_36_send(ctx, gir_off_settings);

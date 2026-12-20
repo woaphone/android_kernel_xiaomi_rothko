@@ -367,6 +367,25 @@ static int bpf_mklink(struct dentry *dentry, umode_t mode, void *arg)
 			     &bpf_iter_fops : &bpffs_obj_fops);
 }
 
+static bool bpf_rothko_mmperf_data_map(const struct dentry *dentry)
+{
+	const char *name = dentry->d_name.name;
+	struct dentry *parent = dentry->d_parent;
+	bool allowed;
+
+	if (!IS_ENABLED(CONFIG_MTK_ROTHKO_SOCINFO) ||
+	    (strcmp(name, "map_MiuiMmPerf_MiuiMmPe.bss") &&
+	     strcmp(name, "map_MiuiMmPerf_MiuiMmPe.rodata") &&
+	     strcmp(name, "map_MiuiMmPerf_.rodata.str1.1")))
+		return false;
+
+	spin_lock(&parent->d_lock);
+	allowed = !strcmp(parent->d_name.name, "miui");
+	spin_unlock(&parent->d_lock);
+
+	return allowed;
+}
+
 static struct dentry *
 bpf_lookup(struct inode *dir, struct dentry *dentry, unsigned flags)
 {
@@ -374,7 +393,8 @@ bpf_lookup(struct inode *dir, struct dentry *dentry, unsigned flags)
 	 * extensions. That allows popoulate_bpffs() create special files.
 	 */
 	if ((dir->i_mode & S_IALLUGO) &&
-	    strchr(dentry->d_name.name, '.'))
+	    strchr(dentry->d_name.name, '.') &&
+	    !bpf_rothko_mmperf_data_map(dentry))
 		return ERR_PTR(-EPERM);
 
 	return simple_lookup(dir, dentry, flags);

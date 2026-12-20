@@ -380,6 +380,13 @@ int hf_manager_create(struct hf_device *device)
 
 	return 0;
 out_err:
+	while (--i >= 0) {
+		sensor_type = device->support_list[i].sensor_type;
+		if (sensor_type < SENSOR_TYPE_SENSOR_MAX)
+			clear_bit(sensor_type, sensor_list_bitmap);
+	}
+	if (manager->kworker)
+		kthread_destroy_worker(manager->kworker);
 	kfree(manager);
 	device->manager = NULL;
 	return err;
@@ -396,6 +403,13 @@ void hf_manager_destroy(struct hf_manager *manager)
 		return;
 
 	device = manager->hf_dev;
+	mutex_lock(&manager->core->device_lock);
+	device->ready = false;
+	device->manager = NULL;
+	mutex_unlock(&manager->core->device_lock);
+
+	mutex_lock(&manager->core->manager_lock);
+	list_del(&manager->list);
 	for (i = 0; i < device->support_size; ++i) {
 		sensor_type = device->support_list[i].sensor_type;
 		if (unlikely(sensor_type >= SENSOR_TYPE_SENSOR_MAX)) {
@@ -405,9 +419,9 @@ void hf_manager_destroy(struct hf_manager *manager)
 		}
 		clear_bit(sensor_type, sensor_list_bitmap);
 	}
-	mutex_lock(&manager->core->manager_lock);
-	list_del(&manager->list);
 	mutex_unlock(&manager->core->manager_lock);
+
+	atomic_set(&manager->io_enabled, 0);
 	if (device->device_poll == HF_DEVICE_IO_POLLING)
 		hrtimer_cancel(&manager->io_poll_timer);
 	if (device->device_bus == HF_DEVICE_IO_ASYNC) {
@@ -416,7 +430,8 @@ void hf_manager_destroy(struct hf_manager *manager)
 		if (device->device_worker == HF_DEVICE_COMMON_WORKER) {
 			/* common kworker only flush itself's work */
 			kthread_flush_work(&manager->io_kthread_work);
-		} else if (device->device_worker == HF_DEVICE_SINGLE_WORKER) {
+		} else if (device->device_worker == HF_DEVICE_SINGLE_WORKER &&
+			   manager->kworker) {
 			kthread_destroy_worker(manager->kworker);
 		}
 	}

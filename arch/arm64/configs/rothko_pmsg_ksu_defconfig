@@ -1,0 +1,2 @@
+# Keep only the authenticated KernelSU manager/root functionality.
+CONFIG_KSU_DISABLE_SELINUX_HIDE=y

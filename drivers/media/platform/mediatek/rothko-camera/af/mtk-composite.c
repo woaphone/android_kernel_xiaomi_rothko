@@ -14,7 +14,23 @@ struct mtk_composite_v4l2_device {
 	struct media_device media_dev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
+	struct v4l2_subdev nf_sd;
 };
+
+static int mtk_composite_bound(struct v4l2_async_notifier *notifier,
+			       struct v4l2_subdev *subdev,
+			       struct v4l2_async_connection *asc)
+{
+	struct mtk_composite_v4l2_device *af =
+		container_of(notifier, struct mtk_composite_v4l2_device, notifier);
+
+	if (!notifier->sd) {
+		notifier->sd = &af->nf_sd;
+		INIT_LIST_HEAD(&notifier->sd->entity.links);
+		notifier->sd->entity.graph_obj.mdev = af->v4l2_dev.mdev;
+	}
+	return 0;
+}
 
 static int mtk_composite_complete(struct v4l2_async_notifier *notifier)
 {
@@ -22,6 +38,7 @@ static int mtk_composite_complete(struct v4l2_async_notifier *notifier)
 }
 
 static const struct v4l2_async_notifier_operations mtk_composite_async_ops = {
+	.bound = mtk_composite_bound,
 	.complete = mtk_composite_complete,
 };
 

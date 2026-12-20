@@ -1274,23 +1274,33 @@ static int drv3_resume_noirq(struct device *dev)
 {
 	unsigned int L2RISAR0;
 
-	/* UL set mask */
+	/* Set HW CG dis */
+	DPMA_WRITE_PD_MISC(NRL2_DPMAIF_AP_MISC_CG_EN, 0x7F);
+
+	/* UL clear/set mask */
+	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_L2TIMCR0, AP_UL_L2INTR_En_Msk);
 	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_L2TIMSR0, ~(AP_UL_L2INTR_En_Msk));
 	/* use msk to clear dummy interrupt */
 	DPMA_WRITE_PD_MISC(DPMAIF_PD_AP_UL_L2TISAR0, ~(AP_UL_L2INTR_En_Msk));
 
 	if (!dpmaif_ctl->support_2rxq) {
-		/* DL set mask */
+		/* DL clear/set mask */
+		DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_APDL_L2TIMCR0, AP_DL_L2INTR_En_Msk);
 		DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_APDL_L2TIMSR0, ~(AP_DL_L2INTR_En_Msk));
 		/* use msk to clear dummy interrupt */
 		DPMA_WRITE_PD_MISC(DPMAIF_PD_AP_DL_L2TISAR0, ~(AP_DL_L2INTR_En_Msk));
 	} else {
 		/* if has error bit, set mask */
+		DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_APDL_L2TIMCR0, AP_DL_L2INTR_LRO_En_Msk);
 		DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_APDL_L2TIMSR0, ~(AP_DL_L2INTR_LRO_En_Msk));
 		/* use msk to clear dummy interrupt */
 		L2RISAR0 = mapping_rx_reg_from_mask_to_sts(AP_DL_L2INTR_LRO_En_Msk);
 		DPMA_WRITE_PD_MISC(DPMAIF_PD_AP_DL_L2TISAR0, ~L2RISAR0);
 	}
+
+	/* clear AP IP busy and unmask */
+	DPMA_WRITE_PD_MISC(NRL2_DPMAIF_AP_MISC_AP_IP_BUSY, 0xFFFFFFFF);
+	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_DL_UL_IP_BUSY_MASK, 0);
 
 	CCCI_NORMAL_LOG(0, TAG, "[%s] support LRO: %u; mask: dl=0x%x ul=0x%x\n",
 		__func__, dpmaif_ctl->support_2rxq,

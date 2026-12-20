@@ -804,21 +804,38 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 	if (!comp)
 		return -EINVAL;
 	mtk_ddp_comp_io_cmd(comp, NULL, GET_PANEL_NAME, &panel_name);
-	while (1) {
+	while (!kthread_should_stop()) {
+		ret = wait_event_interruptible(
+			esd_ctx->enable_wq,
+			(READ_ONCE(esd_ctx->chk_en) &&
+			 atomic_read(&esd_ctx->check_wakeup)) ||
+			kthread_should_stop());
+		if (kthread_should_stop())
+			break;
+		if (ret < 0)
+			continue;
+
 		if (!strcmp(panel_name, "ac158_p_b_a0012_cmd_panel")
 #ifdef OPLUS_FEATURE_DISPLAY
 			|| panel_is_dunhuang() || panel_is_greenland() || panel_is_chrome()
 #endif
 		) {
-			msleep(ESD_CHECK_PERIOD_5);
+			msleep_interruptible(ESD_CHECK_PERIOD_5);
 		} else {
-			msleep(ESD_CHECK_PERIOD);
+			msleep_interruptible(ESD_CHECK_PERIOD);
 		}
-		if (esd_ctx->chk_en == 0)
+		if (kthread_should_stop())
+			break;
+		if (READ_ONCE(esd_ctx->chk_en) == 0 ||
+		    !atomic_read(&esd_ctx->check_wakeup))
 			continue;
 
 		esd_ctx->chk_retry = 0;
 		do {
+			if (kthread_should_stop() ||
+			    READ_ONCE(esd_ctx->chk_en) == 0 ||
+			    !atomic_read(&esd_ctx->check_wakeup))
+				break;
 			init_esd_timer(esd_ctx);
 			atomic_set(&esd_ctx->target_time, 0);
 
@@ -826,16 +843,23 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 		if (panel_is_dunhuang() || panel_is_greenland() || panel_is_chrome())
 			ret = wait_event_interruptible_timeout(
 				esd_ctx->check_task_wq,
-				atomic_read(&esd_ctx->check_wakeup) &&
+				kthread_should_stop() ||
+				!atomic_read(&esd_ctx->check_wakeup) ||
 				(atomic_read(&esd_ctx->target_time) ||
 					esd_ctx->chk_mode == READ_EINT), msecs_to_jiffies(TIMEOUT_MS));
 		else
 #endif
 			ret = wait_event_interruptible(
 				esd_ctx->check_task_wq,
-				atomic_read(&esd_ctx->check_wakeup) &&
+				kthread_should_stop() ||
+				!atomic_read(&esd_ctx->check_wakeup) ||
 				(atomic_read(&esd_ctx->target_time) ||
 					esd_ctx->chk_mode == READ_EINT));
+			if (kthread_should_stop() ||
+			    !atomic_read(&esd_ctx->check_wakeup)) {
+				timer_delete_sync(&esd_ctx->esd_timer);
+				break;
+			}
 			if (ret < 0) {
 				DDPINFO("[ESD]check thread waked up accidently\n");
 				timer_delete_sync(&esd_ctx->esd_timer);
@@ -930,7 +954,7 @@ void mtk_disp_esd_check_switch(struct drm_crtc *crtc, bool enable)
 	if (esd_ctx) {
 		mtk_crtc->esd_ctx = esd_ctx;
 	} else {
-		DDPPR_ERR("%s:%d invalid ESD context, crtc id:%d\n",
+		DDPINFO("%s:%d ESD context not enabled, crtc id:%d\n",
 				__func__, __LINE__, index);
 		return;
 	}
@@ -942,7 +966,8 @@ void mtk_disp_esd_check_switch(struct drm_crtc *crtc, bool enable)
 
 	atomic_set(&esd_ctx->check_wakeup, enable);
 	if (enable)
-		wake_up_interruptible(&esd_ctx->check_task_wq);
+		wake_up_interruptible(&esd_ctx->enable_wq);
+	wake_up_interruptible(&esd_ctx->check_task_wq);
 
 #ifdef OPLUS_FEATURE_DISPLAY
 	esd_ctx->esd_check_cnt = 0;
@@ -963,6 +988,8 @@ static void mtk_disp_esd_chk_deinit(struct drm_crtc *crtc)
 	mtk_disp_esd_check_switch(crtc, false);
 
 	/* Stop ESD kthread */
+	wake_up_interruptible(&esd_ctx->enable_wq);
+	wake_up_interruptible(&esd_ctx->check_task_wq);
 	kthread_stop(esd_ctx->disp_esd_chk_task);
 
 	kfree(esd_ctx);
@@ -1015,6 +1042,7 @@ static void mtk_disp_esd_chk_init(struct drm_crtc *crtc)
 		mtk_drm_esd_check_worker_kthread, esd_ctx, "disp_echk");
 
 	init_waitqueue_head(&esd_ctx->check_task_wq);
+	init_waitqueue_head(&esd_ctx->enable_wq);
 	init_waitqueue_head(&esd_ctx->ext_te_wq);
 	atomic_set(&esd_ctx->check_wakeup, 0);
 	atomic_set(&esd_ctx->ext_te_event, 0);

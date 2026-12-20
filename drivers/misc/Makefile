@@ -93,3 +93,6 @@ obj-$(CONFIG_MTK_ROTHKO_IRTX_PWM) += mediatek/rothko-irtx/
 obj-$(CONFIG_MTK_C2PS)		+= mediatek/c2ps/
 obj-$(CONFIG_MTK_MDPM)		+= mediatek/mdpm/
 obj-$(CONFIG_MTK_ROTHKO_DLPT)	+= mediatek/dlpt/
+obj-$(CONFIG_MTK_DRAM_LOG_STORE) += mediatek/log_store/
+obj-$(CONFIG_MTK_APUSYS_SUPPORT) += mediatek/rothko-apusys/
+obj-$(CONFIG_ROTHKO_XIAOMI_NODES) += xiaomi_nodes/

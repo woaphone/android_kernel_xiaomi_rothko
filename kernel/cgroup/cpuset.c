@@ -32,6 +32,7 @@
 #include <linux/export.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/rothko_metis.h>
 #include <linux/sched/deadline.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
@@ -4001,6 +4002,10 @@ static void cpuset_fork(struct task_struct *task)
 		if (cs == &top_cpuset)
 			return;
 		trace_android_rvh_cpuset_fork(task, &inherit_cpus);
+#ifdef ROTHKO_TASK_POLICY
+		if (!inherit_cpus)
+			inherit_cpus = metis_fork_mask(task);
+#endif
 		if (!inherit_cpus)
 			set_cpus_allowed_ptr(task, current->cpus_ptr);
 		task->mems_allowed = current->mems_allowed;

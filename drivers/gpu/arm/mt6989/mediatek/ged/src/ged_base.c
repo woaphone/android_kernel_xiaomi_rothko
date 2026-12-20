@@ -18,7 +18,7 @@ unsigned long ged_copy_to_user(void __user *pvTo, const void *pvFrom,
 	unsigned long ulBytes)
 {
 	if (access_ok(pvTo, ulBytes))
-		return __copy_to_user(pvTo, pvFrom, ulBytes);
+		return copy_to_user(pvTo, pvFrom, ulBytes);
 	return ulBytes;
 }
 
@@ -26,7 +26,7 @@ unsigned long ged_copy_from_user(void *pvTo, const void __user *pvFrom,
 	unsigned long ulBytes)
 {
 	if (access_ok(pvFrom, ulBytes))
-		return __copy_from_user(pvTo, pvFrom, ulBytes);
+		return copy_from_user(pvTo, pvFrom, ulBytes);
 	return ulBytes;
 }
 

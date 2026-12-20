@@ -75,7 +75,7 @@ int mtk_qinspect_get_cqs_value(struct kbase_context *kctx, u64 addr, u32 *val)
 	return 0;
 }
 
-int mtk_qinspect_get_cqs_value64(struct kbase_context *kctx, u64 addr, u64 *val64)
+static int mtk_qinspect_get_cqs_value64(struct kbase_context *kctx, u64 addr, u64 *val64)
 {
 	struct kbase_vmap_struct *mapping;
 	u64 *const cpu_ptr = (u64 *)kbase_phy_alloc_mapping_get(kctx, addr, &mapping);

@@ -525,6 +525,8 @@ static unsigned int fmeter_v1(struct dramc_dev_t *dramc_dev_ptr)
 		fmeter_dev_ptr->pll_id.offset) &
 		fmeter_dev_ptr->pll_id.mask) >>
 		fmeter_dev_ptr->pll_id.shift;
+	if (pll_id_val >= ARRAY_SIZE(fmeter_dev_ptr->sdmpcw))
+		return 0;
 
 	offset = fmeter_dev_ptr->pll_md[pll_id_val].offset +
 		fmeter_dev_ptr->shu_of * shu_lv_val;
@@ -622,6 +624,8 @@ static unsigned int fmeter_v2(struct dramc_dev_t *dramc_dev_ptr)
 		fmeter_dev_ptr->pll_id.offset) &
 		fmeter_dev_ptr->pll_id.mask) >>
 		fmeter_dev_ptr->pll_id.shift;
+	if (pll_id_val >= ARRAY_SIZE(fmeter_dev_ptr->sdmpcw))
+		return 0;
 
 	offset = fmeter_dev_ptr->sdmpcw[pll_id_val].offset +
 		fmeter_dev_ptr->shu_of * shu_lv_val;
@@ -697,6 +701,8 @@ static unsigned int fmeter_v3(struct dramc_dev_t *dramc_dev_ptr)
 		fmeter_dev_ptr->pll_id.offset) &
 		fmeter_dev_ptr->pll_id.mask) >>
 		fmeter_dev_ptr->pll_id.shift;
+	if (pll_id_val >= ARRAY_SIZE(fmeter_dev_ptr->sdmpcw))
+		return 0;
 
 	offset = fmeter_dev_ptr->sdmpcw[pll_id_val].offset +
 		fmeter_dev_ptr->shu_of * shu_lv_val;

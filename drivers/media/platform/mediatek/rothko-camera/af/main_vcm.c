@@ -165,7 +165,7 @@ static void register_setting(struct i2c_client *client, char table[][3], int tab
 		} else if (table[i][0] == 0x3) {
 
 			LOG_INF("delay time: %dms\n", table[i][1]);
-			mdelay(table[i][1]);
+			msleep(min_t(unsigned int, table[i][1], 100U));
 
 		// read command w/o check result value
 		} else if (table[i][0] == 0x4) {
@@ -388,7 +388,7 @@ static int main_vcm_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct main_vcm_device *main_vcm = to_main_vcm_vcm(ctrl);
 
 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE) {
-		LOG_INF("pos(%d)\n", ctrl->val);
+		pr_debug(DRIVER_NAME " [%s] pos(%d)\n", __func__, ctrl->val);
 		ret = main_vcm_set_position(main_vcm, ctrl->val);
 		if (ret < 0) {
 			LOG_INF("%s I2C failure: %d\n",
@@ -450,10 +450,13 @@ static long main_vcm_ops_core_ioctl(struct v4l2_subdev *sd, unsigned int cmd, vo
 	if (copy_from_user(&config, (void __user *)info->p_vcm_info, sizeof(config)))
 		return -EFAULT;
 	if (!config.I2CSendNum || config.I2CSendNum > I2CSEND_MAXSIZE ||
-	    !config.move_steps || config.move_steps > 1023 ||
-	    config.origin_focus_pos > 1023 || config.slave_addr < 0x10 ||
-	    config.slave_addr > 0xef)
+	    config.move_steps > 65535 || config.origin_focus_pos > 65535 ||
+	    config.slave_addr < 0x10 || config.slave_addr > 0xef) {
+		LOG_INF("reject lens config: send=%u steps=%u origin=%u addr=0x%x\n",
+			config.I2CSendNum, config.move_steps,
+			config.origin_focus_pos, config.slave_addr);
 		return -EINVAL;
+	}
 
 	for (i = 0; i < config.I2CSendNum; i++) {
 		const struct stVCM_I2CFormat *fmt = &config.I2Cfmt[i];
@@ -464,6 +467,11 @@ static long main_vcm_ops_core_ioctl(struct v4l2_subdev *sd, unsigned int cmd, vo
 			if (fmt->BitR[j] >= 16 || fmt->BitL[j] >= 16)
 				return -EINVAL;
 	}
+
+	if (config.ctrl_delay_us > 100000U)
+		config.ctrl_delay_us = 100000U;
+	if (config.move_delay_us > 100000U)
+		config.move_delay_us = 100000U;
 
 	mutex_lock(main_vcm->ctrls.lock);
 	main_vcm->config = config;

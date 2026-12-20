@@ -1155,10 +1155,9 @@ static void mtk_jpeg_mt6989_encode(struct work_struct *work)
 	struct mtk_jpeg_mt6989 *enc = container_of(work, struct mtk_jpeg_mt6989, job);
 	struct mtk_jpeg_dev *jpeg = enc->jpeg;
 	struct mtk_jpeg_ctx *ctx = v4l2_m2m_get_curr_priv(jpeg->m2m_dev);
-	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	struct vb2_v4l2_buffer *src, *dst;
 	struct mtk_jpeg_enc_dst_buf *dst_buf;
-	struct vb2_buffer *src_vb = &src->vb2_buf, *dst_vb = &dst->vb2_buf;
+	struct vb2_buffer *src_vb, *dst_vb;
 	void __iomem *base = jpeg->reg_base;
 	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
 	size_t capacity;
@@ -1170,6 +1169,14 @@ static void mtk_jpeg_mt6989_encode(struct work_struct *work)
 	bool sram;
 #endif
 
+	if (!ctx)
+		return;
+	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	if (!src || !dst)
+		return;
+	src_vb = &src->vb2_buf;
+	dst_vb = &dst->vb2_buf;
 	dst_buf = container_of(dst, struct mtk_jpeg_enc_dst_buf, m2m.vb);
 	offset = dst_buf->offset;
 	capacity = vb2_plane_size(dst_vb, 0);
@@ -1338,8 +1345,10 @@ static void mtk_jpeg_dec_device_run(void *priv)
 		goto dec_end;
 
 	mtk_jpeg_set_dec_src(ctx, &src_buf->vb2_buf, &bs);
-	if (mtk_jpeg_set_dec_dst(ctx, &jpeg_src_buf->dec_param, &dst_buf->vb2_buf, &fb))
+	if (mtk_jpeg_set_dec_dst(ctx, &jpeg_src_buf->dec_param, &dst_buf->vb2_buf, &fb)) {
+		pm_runtime_put(jpeg->dev);
 		goto dec_end;
+	}
 
 	schedule_delayed_work(&jpeg->job_timeout_work,
 			      msecs_to_jiffies(MTK_JPEG_HW_TIMEOUT_MSEC));
@@ -1563,17 +1572,29 @@ static void mtk_jpeg_job_timeout_work(struct work_struct *work)
 						 job_timeout_work.work);
 	struct mtk_jpeg_ctx *ctx;
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
+	unsigned long flags;
 
+	spin_lock_irqsave(&jpeg->hw_lock, flags);
 	ctx = v4l2_m2m_get_curr_priv(jpeg->m2m_dev);
+	if (!ctx) {
+		spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+		return;
+	}
 	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+
+	if (!src_buf && !dst_buf)
+		return;
 
 	jpeg->variant->hw_reset(jpeg->reg_base);
 
 	pm_runtime_put(jpeg->dev);
 
-	v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
-	v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
+	if (src_buf)
+		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+	if (dst_buf)
+		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 }
 
@@ -1924,6 +1945,7 @@ static void mtk_jpeg_remove(struct platform_device *pdev)
 		flush_work(&jpeg->mt6989->job);
 		mutex_unlock(&jpeg->lock);
 	}
+	cancel_delayed_work_sync(&jpeg->job_timeout_work);
 	pm_runtime_disable(&pdev->dev);
 	if (!jpeg->v4l2_dev.release)
 		v4l2_m2m_release(jpeg->m2m_dev);
@@ -2083,25 +2105,35 @@ static irqreturn_t mtk_jpeg_enc_done(struct mtk_jpeg_dev *jpeg)
 	struct mtk_jpeg_ctx *ctx;
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
 	enum vb2_buffer_state buf_state = VB2_BUF_STATE_ERROR;
+	unsigned long flags;
 	u32 result_size;
 
+	spin_lock_irqsave(&jpeg->hw_lock, flags);
 	ctx = v4l2_m2m_get_curr_priv(jpeg->m2m_dev);
 	if (!ctx) {
+		spin_unlock_irqrestore(&jpeg->hw_lock, flags);
 		v4l2_err(&jpeg->v4l2_dev, "Context is NULL\n");
 		return IRQ_HANDLED;
 	}
 
 	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+
+	if (!src_buf && !dst_buf)
+		return IRQ_HANDLED;
 
 	result_size = mtk_jpeg_enc_get_file_size(jpeg->reg_base,
 						 jpeg->variant->support_34bit);
-	vb2_set_plane_payload(&dst_buf->vb2_buf, 0, result_size);
+	if (dst_buf)
+		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, result_size);
 
 	buf_state = VB2_BUF_STATE_DONE;
 
-	v4l2_m2m_buf_done(src_buf, buf_state);
-	v4l2_m2m_buf_done(dst_buf, buf_state);
+	if (src_buf)
+		v4l2_m2m_buf_done(src_buf, buf_state);
+	if (dst_buf)
+		v4l2_m2m_buf_done(dst_buf, buf_state);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 	pm_runtime_put(jpeg->dev);
 	return IRQ_HANDLED;
@@ -2355,6 +2387,7 @@ static irqreturn_t mtk_jpeg_dec_irq(int irq, void *priv)
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
 	struct mtk_jpeg_src_buf *jpeg_src_buf;
 	enum vb2_buffer_state buf_state = VB2_BUF_STATE_ERROR;
+	unsigned long flags;
 	u32	dec_irq_ret;
 	u32 dec_ret;
 	int i;
@@ -2363,24 +2396,30 @@ static irqreturn_t mtk_jpeg_dec_irq(int irq, void *priv)
 
 	dec_ret = mtk_jpeg_dec_get_int_status(jpeg->reg_base);
 	dec_irq_ret = mtk_jpeg_dec_enum_result(dec_ret);
+	spin_lock_irqsave(&jpeg->hw_lock, flags);
 	ctx = v4l2_m2m_get_curr_priv(jpeg->m2m_dev);
 	if (!ctx) {
+		spin_unlock_irqrestore(&jpeg->hw_lock, flags);
 		v4l2_err(&jpeg->v4l2_dev, "Context is NULL\n");
 		return IRQ_HANDLED;
 	}
 
 	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	jpeg_src_buf = mtk_jpeg_vb2_to_srcbuf(&src_buf->vb2_buf);
+	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+
+	if (!src_buf && !dst_buf)
+		return IRQ_HANDLED;
 
 	if (dec_irq_ret >= MTK_JPEG_DEC_RESULT_UNDERFLOW)
 		mtk_jpeg_dec_reset(jpeg->reg_base);
 
-	if (dec_irq_ret != MTK_JPEG_DEC_RESULT_EOF_DONE) {
+	if (dec_irq_ret != MTK_JPEG_DEC_RESULT_EOF_DONE || !src_buf || !dst_buf) {
 		dev_err(jpeg->dev, "decode failed\n");
 		goto dec_end;
 	}
 
+	jpeg_src_buf = mtk_jpeg_vb2_to_srcbuf(&src_buf->vb2_buf);
 	for (i = 0; i < dst_buf->vb2_buf.num_planes; i++)
 		vb2_set_plane_payload(&dst_buf->vb2_buf, i,
 				      jpeg_src_buf->dec_param.comp_size[i]);
@@ -2388,8 +2427,10 @@ static irqreturn_t mtk_jpeg_dec_irq(int irq, void *priv)
 	buf_state = VB2_BUF_STATE_DONE;
 
 dec_end:
-	v4l2_m2m_buf_done(src_buf, buf_state);
-	v4l2_m2m_buf_done(dst_buf, buf_state);
+	if (src_buf)
+		v4l2_m2m_buf_done(src_buf, buf_state);
+	if (dst_buf)
+		v4l2_m2m_buf_done(dst_buf, buf_state);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 	pm_runtime_put(jpeg->dev);
 	return IRQ_HANDLED;

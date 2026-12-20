@@ -62,7 +62,7 @@ enum aol_flp_report_state {
 struct aol_flp_report_ctx {
 	u32 state;
 	u32 loc_size;
-	void __iomem *addr;
+	u8 *addr;
 	u32 read_sz;
 };
 
@@ -146,22 +146,35 @@ void aol_flp_msg_notify(unsigned int msg_id, unsigned int *buf, unsigned int siz
 		pr_notice("[%s] no client is attached", __func__);
 		return;
 	}
-	mutex_unlock(&ctx->lock);
 
 	/* schedule worker to transfer to HAL*/
 	if (msg_id == FLP_SCP2HAL_LOCATION) {
+		if (size < sizeof(u32)) {
+			mutex_unlock(&ctx->lock);
+			return;
+		}
 
 		memcpy(&sz, buf, sizeof(u32));
+		down(&rd_mtx);
 		g_flp_report_ctx.loc_size = sz;
+		up(&rd_mtx);
 
 		pr_info("[%s] REPORT_LOCATION start sz=[%d]", __func__, sz);
 		schedule_work(&g_report_loc_work);
+		mutex_unlock(&ctx->lock);
 		return;
 	}
 
 	data_buf = aol_buffer_alloc(&g_flp_buf_pool);
 	if (data_buf == NULL) {
+		mutex_unlock(&ctx->lock);
 		pr_notice("[%s] cannot allocate buffer", __func__);
+		return;
+	}
+	if (size > MAX_BUF_LEN - 2 * sizeof(u32)) {
+		pr_notice("[%s] msg size %u exceeds buffer\n", __func__, size);
+		aol_buffer_free(&g_flp_buf_pool, data_buf);
+		mutex_unlock(&ctx->lock);
 		return;
 	}
 
@@ -176,6 +189,7 @@ void aol_flp_msg_notify(unsigned int msg_id, unsigned int *buf, unsigned int siz
 	data_buf->msg_id = msg_id;
 
 	aol_buffer_active_push(&g_flp_buf_pool, data_buf);
+	mutex_unlock(&ctx->lock);
 
 	wake_up_interruptible(&g_flp_wq);
 }
@@ -240,28 +254,42 @@ static void aol_flp_report_location_handler(struct work_struct *work)
 	struct conn_flp_location *loc;
 	int i;
 
+	down(&rd_mtx);
+	loc_size = g_flp_report_ctx.loc_size;
+	up(&rd_mtx);
+
 	if (g_flp_testing) {
-		batching_buffer = vmalloc(g_flp_report_ctx.loc_size);
+		if (loc_size == 0) {
+			aol_flp_report_location_ack();
+			return;
+		}
+		batching_buffer = vmalloc(loc_size);
 
 		if (batching_buffer == NULL) {
 			//pr_notice("[%s] can't allocate buffer", __func__);
 			aol_flp_report_location_ack();
 			return;
 		}
-		loc_size = g_flp_report_ctx.loc_size / sizeof(struct conn_flp_location);
+		count = loc_size / sizeof(struct conn_flp_location);
 
-		pr_info("[%s] location size=[%d]", __func__, loc_size);
+		pr_info("[%s] location count=[%u]", __func__, count);
 		loc = (struct conn_flp_location *)batching_buffer;
 
-		for (i = 0; i < loc_size; i++) {
+		for (i = 0; i < count; i++) {
 			loc[i].size = sizeof(struct conn_flp_location);
 			loc[i].flags = FLP_LOCATION_HAS_LAT_LONG | FLP_LOCATION_HAS_ALTITUDE;
 			loc[i].timestamp = i;
 			loc[i].sources_used = 0x1;
 		}
 
+		down(&rd_mtx);
+		if (g_flp_report_ctx.addr)
+			vfree(g_flp_report_ctx.addr);
 		g_flp_report_ctx.addr = batching_buffer;
-		g_flp_report_ctx.state = FLP_REPORT_SCHED;
+		g_flp_report_ctx.loc_size = loc_size;
+		g_flp_report_ctx.read_sz = 0;
+		WRITE_ONCE(g_flp_report_ctx.state, FLP_REPORT_SCHED);
+		up(&rd_mtx);
 
 	} else {
 		batching_phy_addr = connsys_scp_shm_get_batching_addr();
@@ -275,42 +303,47 @@ static void aol_flp_report_location_handler(struct work_struct *work)
 			return;
 		}
 
-		if (g_flp_report_ctx.loc_size == 0 ||
-			g_flp_report_ctx.loc_size > batching_size ||
-			(g_flp_report_ctx.loc_size % sizeof(struct conn_flp_location)) != 0) {
+		if (loc_size == 0 ||
+			loc_size > batching_size ||
+			(loc_size % sizeof(struct conn_flp_location)) != 0) {
 			pr_notice("[%s] report loc invalid, size=[%u][%u]", __func__,
-						g_flp_report_ctx.loc_size, batching_size);
+						loc_size, batching_size);
 			aol_flp_report_location_ack();
 			return;
 		}
 
-		if (g_flp_report_ctx.loc_size > 0) {
-			count = (g_flp_report_ctx.loc_size / sizeof(struct conn_flp_location));
-			pr_info("[%s] batching addr/size [%llx][%u] locsz=[%d] count=[%d]",
-						__func__, batching_phy_addr, batching_size,
-						g_flp_report_ctx.loc_size, count);
+		count = (loc_size / sizeof(struct conn_flp_location));
+		pr_info("[%s] batching addr/size [%llx][%u] locsz=[%u] count=[%u]",
+					__func__, batching_phy_addr, batching_size,
+					loc_size, count);
 
-			batching_buffer = vmalloc(g_flp_report_ctx.loc_size);
-			if (batching_buffer == NULL) {
-				aol_flp_report_location_ack();
-				return;
-			}
-
-			addr = ioremap(batching_phy_addr, batching_size);
-
-			if (!addr) {
-				pr_notice("[%s] remap buffer fail", __func__);
-				vfree(batching_buffer);
-				/* send location ack */
-				aol_flp_report_location_ack();
-				return;
-			}
-			memcpy_fromio(batching_buffer, addr, g_flp_report_ctx.loc_size);
-
-			iounmap(addr);
+		batching_buffer = vmalloc(loc_size);
+		if (batching_buffer == NULL) {
+			aol_flp_report_location_ack();
+			return;
 		}
+
+		addr = ioremap(batching_phy_addr, batching_size);
+
+		if (!addr) {
+			pr_notice("[%s] remap buffer fail", __func__);
+			vfree(batching_buffer);
+			/* send location ack */
+			aol_flp_report_location_ack();
+			return;
+		}
+		memcpy_fromio(batching_buffer, addr, loc_size);
+
+		iounmap(addr);
+
+		down(&rd_mtx);
+		if (g_flp_report_ctx.addr)
+			vfree(g_flp_report_ctx.addr);
 		g_flp_report_ctx.addr = batching_buffer;
-		g_flp_report_ctx.state = FLP_REPORT_SCHED;
+		g_flp_report_ctx.loc_size = loc_size;
+		g_flp_report_ctx.read_sz = 0;
+		WRITE_ONCE(g_flp_report_ctx.state, FLP_REPORT_SCHED);
+		up(&rd_mtx);
 	}
 
 	pr_info("[%s] REPORT_LOC scheduled", __func__);
@@ -320,11 +353,13 @@ static void aol_flp_report_location_handler(struct work_struct *work)
 
 static void aol_flp_report_location_done_handler(struct work_struct *work)
 {
+	down(&rd_mtx);
 	if (g_flp_report_ctx.addr) {
 		pr_info("[%s] REPORT_LOC done free buffer", __func__);
 		vfree(g_flp_report_ctx.addr);
 		g_flp_report_ctx.addr = 0;
 	}
+	up(&rd_mtx);
 
 	aol_flp_report_location_ack();
 }
@@ -349,7 +384,7 @@ int aol_flp_bind_to_conap(void)
 	}
 
 
-	if (is_scp_ready() == 0)
+	if (is_scp_ready() == 1)
 		pr_info("[%s] scp ready", __func__);
 	else
 		pr_info("[%s] scp not ready", __func__);
@@ -379,9 +414,9 @@ static int mtk_aol_flp_open(struct inode *inode, struct file *file)
 	aol_flp_bind_to_conap();
 
 	if (ctx->status == AOL_FLP_INACTIVE) {
+		g_flp_dev_opened = false;
 		mutex_unlock(&ctx->lock);
 		pr_notice("[%s] status inactive", __func__);
-		g_flp_dev_opened = false;
 		return -ENODEV;
 	}
 
@@ -391,6 +426,10 @@ static int mtk_aol_flp_open(struct inode *inode, struct file *file)
 
 	cur_status = conap_scp_is_drv_ready(DRV_TYPE_FLP);
 	if (cur_status == 0) {
+		mutex_lock(&ctx->lock);
+		aol_buf_pool_deinit(&g_flp_buf_pool);
+		g_flp_dev_opened = false;
+		mutex_unlock(&ctx->lock);
 		pr_notice("[%s] conap_scp is not ready", __func__);
 		return -ENODEV;
 	}
@@ -417,13 +456,20 @@ static ssize_t mtk_aol_flp_read(struct file *file, char __user *buf, size_t coun
 	if (g_flp_report_ctx.state != FLP_REPORT_NONE) {
 
 		if (g_flp_report_ctx.addr == NULL) {
-			g_flp_report_ctx.state = FLP_REPORT_NONE;
+			WRITE_ONCE(g_flp_report_ctx.state, FLP_REPORT_NONE);
+			g_flp_report_ctx.read_sz = 0;
+			g_flp_report_ctx.loc_size = 0;
 			pr_notice("[%s] report location but addr is null", __func__);
 			up(&rd_mtx);
+			aol_flp_report_location_ack();
 			return -EFAULT;
 		}
 
 		if (g_flp_report_ctx.state == FLP_REPORT_SCHED) {
+			if (count < sizeof(u32) * 3) {
+				up(&rd_mtx);
+				return -EINVAL;
+			}
 			bufidx = 0;
 			memcpy(&tmpbuf[bufidx], &msg_id, sizeof(u32));
 			bufidx += sizeof(u32);
@@ -432,24 +478,40 @@ static ssize_t mtk_aol_flp_read(struct file *file, char __user *buf, size_t coun
 			memcpy(&tmpbuf[bufidx], &g_flp_report_ctx.loc_size, sizeof(u32));
 
 			if (copy_to_user(buf, &(tmpbuf[0]), sizeof(u32)*3)) {
-				g_flp_report_ctx.state = FLP_REPORT_NONE;
-				pr_notice("[%s] addr is null", __func__);
+				vfree(g_flp_report_ctx.addr);
+				g_flp_report_ctx.addr = NULL;
+				g_flp_report_ctx.read_sz = 0;
+				g_flp_report_ctx.loc_size = 0;
+				WRITE_ONCE(g_flp_report_ctx.state, FLP_REPORT_NONE);
+				pr_notice("[%s] copy_to_user header error", __func__);
 				up(&rd_mtx);
+				aol_flp_report_location_ack();
 				return -EFAULT;
 			}
-			g_flp_report_ctx.state = FLP_REPORT_WORK;
+			WRITE_ONCE(g_flp_report_ctx.state, FLP_REPORT_WORK);
 			up(&rd_mtx);
 			return sizeof(u32)*3;
 		}
 
 
-		if (g_flp_report_ctx.read_sz + count > g_flp_report_ctx.loc_size)
-			write_sz = g_flp_report_ctx.loc_size - g_flp_report_ctx.read_sz;
+		write_sz = count;
+		if (g_flp_report_ctx.read_sz >= g_flp_report_ctx.loc_size)
+			write_sz = 0;
+		else if (write_sz >
+			 g_flp_report_ctx.loc_size - g_flp_report_ctx.read_sz)
+			write_sz = g_flp_report_ctx.loc_size -
+				g_flp_report_ctx.read_sz;
 
 		if (copy_to_user(buf, &(g_flp_report_ctx.addr[g_flp_report_ctx.read_sz]),
 							write_sz)) {
+			vfree(g_flp_report_ctx.addr);
+			g_flp_report_ctx.addr = NULL;
+			g_flp_report_ctx.read_sz = 0;
+			g_flp_report_ctx.loc_size = 0;
+			WRITE_ONCE(g_flp_report_ctx.state, FLP_REPORT_NONE);
 			pr_info("[%s] failed,because copy_to_user error", __func__);
 			up(&rd_mtx);
+			aol_flp_report_location_ack();
 			return -EFAULT;
 		}
 
@@ -461,7 +523,7 @@ static ssize_t mtk_aol_flp_read(struct file *file, char __user *buf, size_t coun
 		if (g_flp_report_ctx.read_sz == g_flp_report_ctx.loc_size) {
 			g_flp_report_ctx.read_sz = 0;
 			g_flp_report_ctx.loc_size = 0;
-			g_flp_report_ctx.state = FLP_REPORT_NONE;
+			WRITE_ONCE(g_flp_report_ctx.state, FLP_REPORT_NONE);
 
 			schedule_work(&g_report_loc_done_work);
 		}
@@ -471,11 +533,17 @@ static ssize_t mtk_aol_flp_read(struct file *file, char __user *buf, size_t coun
 		return retval;
 	}
 
-	data_buf = aol_buffer_active_pop(&g_flp_buf_pool);
-	if (data_buf == NULL) {
-		up(&rd_mtx);
-		pr_notice("[%s] data buf is null", __func__);
-		return 0;
+	{
+		int pop_err = 0;
+
+		data_buf = aol_buffer_active_pop_checked(&g_flp_buf_pool,
+							 count, &pop_err);
+		if (data_buf == NULL) {
+			up(&rd_mtx);
+			if (!pop_err)
+				pr_notice("[%s] data buf is null", __func__);
+			return pop_err;
+		}
 	}
 
 	pr_info("[%s] msg_id=[%d] size=[%d]", __func__, data_buf->msg_id, data_buf->size);
@@ -502,17 +570,17 @@ static ssize_t mtk_aol_flp_write(struct file *filp, const char __user *buf,
 	int copy_size = 0, idx = 0;
 
 	down(&wr_mtx);
-	if (count > 0) {
-		copy_size = (count < MAX_BUF_LEN) ? count : MAX_BUF_LEN;
-		if (copy_from_user(&g_tmp_buf[0], &buf[0], copy_size)) {
-			retval = -EFAULT;
-			pr_info("[%s] copy_from_user failed retval=%d", __func__, retval);
-			goto out;
-		}
-	} else {
-		retval = -EFAULT;
+	if (count < 2 * sizeof(u32) || count > MAX_BUF_LEN) {
+		retval = -EINVAL;
 		pr_info("[%s] packet length:%zd is not allowed, retval = %d",
-					__func__, count, retval);
+			__func__, count, retval);
+		goto out;
+	}
+	copy_size = count;
+	if (copy_from_user(&g_tmp_buf[0], &buf[0], copy_size)) {
+		retval = -EFAULT;
+		pr_info("[%s] copy_from_user failed retval=%d", __func__, retval);
+		goto out;
 	}
 
 	memcpy(&msg_id, &g_tmp_buf[0], sizeof(u32));
@@ -521,7 +589,7 @@ static ssize_t mtk_aol_flp_write(struct file *filp, const char __user *buf,
 	idx += sizeof(u32);
 
 	written = conap_scp_send_message(DRV_TYPE_FLP, msg_id,
-						&g_tmp_buf[idx], count-(2*sizeof(u32)));
+						&g_tmp_buf[idx], copy_size - (2 * sizeof(u32)));
 
 	if (written == 0) {
 		retval = copy_size;
@@ -546,6 +614,7 @@ out:
 static int mtk_aol_flp_close(struct inode *inode, struct file *file)
 {
 	struct aol_flp_ctx *ctx = &g_flp_ctx;
+	bool loc_pending, done_pending, need_ack = false;
 
 	pr_info("[%s] +++++", __func__);
 
@@ -554,6 +623,28 @@ static int mtk_aol_flp_close(struct inode *inode, struct file *file)
 	aol_buf_pool_deinit(&g_flp_buf_pool);
 	g_flp_dev_opened = false;
 	mutex_unlock(&ctx->lock);
+
+	loc_pending = cancel_work_sync(&g_report_loc_work);
+	done_pending = cancel_work_sync(&g_report_loc_done_work);
+
+	down(&rd_mtx);
+	if (g_flp_report_ctx.addr ||
+	    g_flp_report_ctx.state != FLP_REPORT_NONE ||
+	    loc_pending || done_pending) {
+		if (g_flp_report_ctx.addr) {
+			vfree(g_flp_report_ctx.addr);
+			g_flp_report_ctx.addr = NULL;
+		}
+		g_flp_report_ctx.read_sz = 0;
+		g_flp_report_ctx.loc_size = 0;
+		WRITE_ONCE(g_flp_report_ctx.state, FLP_REPORT_NONE);
+		need_ack = true;
+	}
+	up(&rd_mtx);
+
+	if (need_ack)
+		aol_flp_report_location_ack();
+
 	pr_info("[%s] aol_flp close major %d minor %d (pid %d)", __func__,
 				imajor(inode), iminor(inode), current->pid);
 	return 0;
@@ -564,7 +655,7 @@ static unsigned int mtk_aol_flp_poll(struct file *file, poll_table *wait)
 	unsigned int mask = 0;
 
 	if (!aol_buffer_active_is_empty(&g_flp_buf_pool) ||
-		g_flp_report_ctx.state != FLP_REPORT_NONE) {
+		READ_ONCE(g_flp_report_ctx.state) != FLP_REPORT_NONE) {
 		mask = (POLLIN | POLLRDNORM);
 		//pr_info("[%s] already have data", __func__);
 		return mask;
@@ -573,7 +664,7 @@ static unsigned int mtk_aol_flp_poll(struct file *file, poll_table *wait)
 	poll_wait(file, &g_flp_wq, wait);
 
 	if (!aol_buffer_active_is_empty(&g_flp_buf_pool) ||
-		g_flp_report_ctx.state != FLP_REPORT_NONE)
+		READ_ONCE(g_flp_report_ctx.state) != FLP_REPORT_NONE)
 		mask = (POLLIN | POLLRDNORM);
 
 	return mask;
@@ -658,6 +749,8 @@ int aol_flp_init(void)
 
 err_out:
 	if (g_aol_flp_devobj != NULL) {
+		if (!IS_ERR_OR_NULL(g_aol_flp_devobj->cls))
+			class_destroy(g_aol_flp_devobj->cls);
 		if (err == 0)
 			cdev_del(&g_aol_flp_devobj->chdev);
 		if (ret == 0)

@@ -1639,8 +1639,8 @@ int mi_disp_panel_ddic_send_cmd(const struct mi_ddic_cmd *table,
 		group = i / MAX_TX_CMD_NUM;
 		slot = i % MAX_TX_CMD_NUM;
 		msg = &batch->msgs[group];
-		/* Stock virtual channel and HS/LP message flags. */
-		msg->channel = 1;
+		/* Panel DDIC uses virtual channel 0; match HS/LP message flags. */
+		msg->channel = 0;
 		msg->flags = use_lpm ? MIPI_DSI_MSG_USE_LPM : MIPI_DSI_MSG_REQ_ACK;
 		batch->tx[i][0] = table[i].command;
 		memcpy(&batch->tx[i][1], table[i].para_list, table[i].count);
@@ -1677,7 +1677,8 @@ int mi_dsi_panel_chk_tricking_status(void)
 	u8 *rx;
 	int ret;
 
-	ret = mi_disp_panel_ddic_send_cmd(&page1_cmd, 1, 0);
+	ret = mi_disp_panel_ddic_send_cmd(&page1_cmd, 1,
+					  MI_DDIC_BLOCKING | MI_DDIC_USE_LPM);
 	if (ret)
 		return ret;
 
@@ -2966,18 +2967,22 @@ void mtk_drm_del_cb_data(struct cmdq_cb_data data, unsigned int crtc_id)
 		return;
 	}
 
-	spin_lock_irqsave(&cb_data_clock_lock, flags);
-	list_for_each_entry(tmp_cb_data, &cb_data_list[crtc_id], link) {
-		if (!memcmp(&tmp_cb_data->data, &data,
-				sizeof(struct cmdq_cb_data))) {
-			DDPINFO("%s id %d data0x%08lx\n", __func__, crtc_id,
-					(unsigned long)data.data);
-			list_del_init(&tmp_cb_data->link);
-			break;
+	{
+		struct cb_data_store *target = NULL;
+
+		spin_lock_irqsave(&cb_data_clock_lock, flags);
+		list_for_each_entry(tmp_cb_data, &cb_data_list[crtc_id], link) {
+			if (tmp_cb_data->data.data == data.data) {
+				DDPINFO("%s id %d data0x%08lx\n", __func__, crtc_id,
+						(unsigned long)data.data);
+				list_del_init(&tmp_cb_data->link);
+				target = tmp_cb_data;
+				break;
+			}
 		}
+		spin_unlock_irqrestore(&cb_data_clock_lock, flags);
+		kfree(target);
 	}
-	kfree(tmp_cb_data);
-	spin_unlock_irqrestore(&cb_data_clock_lock, flags);
 	DDPINFO("%s -\n", __func__);
 }
 
@@ -4893,7 +4898,10 @@ static void process_dbg_opt(const char *opt)
 		mtk_crtc = to_mtk_crtc(crtc);
 		esd_ctx = mtk_crtc->esd_ctx;
 		if (esd_ctx != NULL) {
-			esd_ctx->chk_en = esd_check_en;
+			WRITE_ONCE(esd_ctx->chk_en, esd_check_en);
+			if (esd_check_en)
+				wake_up_interruptible(&esd_ctx->enable_wq);
+			wake_up_interruptible(&esd_ctx->check_task_wq);
 			DDPINFO("set esd_check_en to %d\n", esd_check_en);
 		} else {
 			DDPINFO("esd_ctx is null!\n");

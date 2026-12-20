@@ -36,9 +36,6 @@
 #include <linux/mfd/mt6685-audclk.h>
 #endif
 
-#ifndef OPLUS_ARCH_EXTENDS
-#define OPLUS_ARCH_EXTENDS
-#endif
 
 #define MTKAIFV4_SUPPORT
 //#define VIVO_CUS

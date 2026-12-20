@@ -29,6 +29,14 @@
 
 #include <linux/mm.h>
 #include <linux/soc/mediatek/mtk-pcie.h>
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+#include <linux/irq.h>
+#include <linux/kernel_stat.h>
+#include <linux/iopoll.h>
+#if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
+#include "connv3.h"
+#endif
+#endif
 #ifndef CONFIG_X86
 #include <asm/memory.h>
 #endif
@@ -457,6 +465,119 @@ static u_int8_t halDriverOwnCheckCR4(struct ADAPTER *prAdapter)
 	return fgStatus;
 }
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+#if CFG_MTK_WIFI_CONNV3_SUPPORT && CFG_MTK_WIFI_DRV_OWN_INT_MODE && CFG_SUPPORT_RX_WORK
+static bool rothko_retry_driver_own(struct ADAPTER *ad)
+{
+	struct GLUE_INFO *glue = ad->prGlueInfo;
+	struct GL_HIF_INFO *hif = &glue->rHifInfo;
+	u32 lpctl;
+	u16 vendor;
+	bool read_ok, ok = false;
+	int ret;
+
+	if (!in_task() || irqs_disabled() || READ_ONCE(hif->fgPciSuspending) ||
+	    READ_ONCE(fgIsBusAccessFailed) || kalIsResetting() ||
+	    kalIsCardRemoved(glue) || !ad->fgIsFwDownloaded ||
+	    ad->eDrvOwnSrc == DRV_OWN_SRC_POWER_DUMP ||
+	    ad->eDrvOwnSrc == DRV_OWN_SRC_WF_REG_START_WRAPPER)
+		return false;
+	if (connv3_hif_dbg_start(CONNV3_DRV_TYPE_WIFI, CONNV3_DRV_TYPE_BT))
+		return false;
+
+	if (!kalDevRegReadViaBT(glue, CONNAC3X_BN0_LPCTL_ADDR, &lpctl))
+		goto out;
+	if (lpctl == PCIE_LPCR_AP_HOST_OWNER_STATE_SYNC) {
+		if (!kalDevRegWriteViaBT(glue, CONNAC3X_BN0_LPCTL_ADDR,
+					 PCIE_LPCR_HOST_CLR_OWN))
+			goto out;
+		ret = read_poll_timeout(kalDevRegReadViaBT, read_ok,
+					!read_ok || lpctl != PCIE_LPCR_AP_HOST_OWNER_STATE_SYNC,
+					1000, 20000, true, glue,
+					CONNAC3X_BN0_LPCTL_ADDR, &lpctl);
+		if (ret || !read_ok)
+			goto out;
+	}
+	/* Check the data path only after the sideband confirms host ownership. */
+	ok = !lpctl && !mtk_pcie_wait_link_ready(0) &&
+	     !pci_read_config_word(hif->pdev, PCI_VENDOR_ID, &vendor) &&
+	     vendor == hif->pdev->vendor;
+out:
+	ret = connv3_hif_dbg_end(CONNV3_DRV_TYPE_WIFI, CONNV3_DRV_TYPE_BT);
+	return ok && !ret && !READ_ONCE(fgIsBusAccessFailed) &&
+	       !READ_ONCE(hif->fgPciSuspending) && !kalIsResetting();
+}
+#endif
+
+static void rothkoDrvOwnSnapshot(struct ADAPTER *prAdapter)
+{
+	struct GLUE_INFO *glue = prAdapter->prGlueInfo;
+	struct GL_HIF_INFO *hif = &glue->rHifInfo;
+	struct pcie_msi_info *msi = &prAdapter->chip_info->bus_info->pcie_msi_info;
+	struct irq_data *data;
+	unsigned int irq = 0, level = 0, i;
+	bool pending = false;
+	int pending_ret;
+
+	/* Capture host state before BT wake-up or any reset/debug-scan writes. */
+	for (i = 0; i < msi->u4MsiNum; i++) {
+		if (msi->prMsiLayout[i].type == AP_DRV_OWN) {
+			irq = msi->prMsiLayout[i].irq_num;
+			break;
+		}
+	}
+	DBGLOG(HAL, INFO,
+		"OWN-SNAP host: irq=%u irq_count=%u fw_own=%u own_int=%u pending=%u refs=%u suspend=%u config_saved=%u bus_failed=%u rc_abi=0x%x\n",
+		irq, irq ? kstat_irqs_usr(irq) : 0, prAdapter->fgIsFwOwn,
+		test_bit(GLUE_FLAG_DRV_OWN_INT_BIT, &glue->ulFlag),
+		hif->fgPciOwnPending, prAdapter->u4PwrCtrlBlockCnt,
+		READ_ONCE(hif->fgPciSuspending), hif->pdev->state_saved,
+		fgIsBusAccessFailed, mtk_pcie_dump_link_info(0));
+	if (irq) {
+		for (data = irq_get_irq_data(irq); data && level < 4;
+		     data = data->parent_data, level++) {
+			struct irq_chip *chip = irq_data_get_irq_chip(data);
+
+			DBGLOG(HAL, INFO,
+				"OWN-SNAP irq: level=%u hwirq=%lu chip=%s masked=%u disabled=%u wake=%u\n",
+				level, data->hwirq, chip ? chip->name : "none",
+				irqd_irq_masked(data), irqd_irq_disabled(data),
+				irqd_is_wakeup_set(data));
+		}
+		pending_ret = irq_get_irqchip_state(irq,
+			IRQCHIP_STATE_PENDING, &pending);
+		DBGLOG(HAL, INFO, "OWN-SNAP irq_pending: ret=%d value=%u\n",
+			pending_ret, pending);
+	}
+#if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
+	if (!in_interrupt() &&
+	    prAdapter->eDrvOwnSrc != DRV_OWN_SRC_POWER_DUMP &&
+	    prAdapter->eDrvOwnSrc != DRV_OWN_SRC_WF_REG_START_WRAPPER) {
+		uint32_t lpctl = 0xffffffff, start = kalGetTimeTick();
+		int ret, end_ret;
+		u_int8_t read_ok;
+
+		ret = connv3_hif_dbg_start(CONNV3_DRV_TYPE_WIFI,
+			CONNV3_DRV_TYPE_BT);
+		if (ret) {
+			DBGLOG(HAL, ERROR, "OWN-SNAP BT start failed: %d\n", ret);
+			return;
+		}
+		/* No PCIe fallback, no scan dump and no ownership-register write. */
+		read_ok = kalDevRegReadViaBT(glue, CONNAC3X_BN0_LPCTL_ADDR,
+			&lpctl);
+		end_ret = connv3_hif_dbg_end(CONNV3_DRV_TYPE_WIFI,
+			CONNV3_DRV_TYPE_BT);
+		DBGLOG(HAL, INFO,
+			"OWN-SNAP BT: reg=0x%x read_ok=%u value=0x%x end_ret=%d elapsed_ms=%u irq_count_after=%u\n",
+			CONNAC3X_BN0_LPCTL_ADDR, read_ok, lpctl,
+			end_ret, kalGetTimeTick() - start,
+			irq ? kstat_irqs_usr(irq) : 0);
+	}
+#endif
+}
+#endif
+
 static void halDriverOwnTimeout(struct ADAPTER *prAdapter,
 				uint32_t u4CurrTick, u_int8_t fgTimeout)
 {
@@ -466,6 +587,9 @@ static void halDriverOwnTimeout(struct ADAPTER *prAdapter,
 	if (prAdapter->u4CasanLoadType == 1)
 		u4DrvOwnTimeoutMs = LP_OWN_BACK_FAILED_LOG_SKIP_CASAN_MS;
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	rothkoDrvOwnSnapshot(prAdapter);
+#endif
 	/* Decrease Block to Enter Low Power Semaphore count */
 	GLUE_DEC_REF_CNT(prAdapter->u4PwrCtrlBlockCnt);
 
@@ -533,6 +657,9 @@ u_int8_t halSetDriverOwn(struct ADAPTER *prAdapter,
 	u_int8_t fgTimeout = FALSE;
 	u_int8_t fgResult;
 	u_int8_t fgIsDriverOwnTimeout = FALSE;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	bool fgOwnRefReleased = false;
+#endif
 	uint32_t i = 0, u4CurrTick = 0, u4chkTick = 0;
 	uint32_t u4DrvOwnElapsed = 0, u4Send = 0;
 
@@ -549,14 +676,16 @@ u_int8_t halSetDriverOwn(struct ADAPTER *prAdapter,
 
 	GLUE_INC_REF_CNT(prAdapter->u4PwrCtrlBlockCnt);
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	if (READ_ONCE(prHifInfo->fgPciSuspending)) {
+		fgStatus = FALSE;
+		goto end;
+	}
+#endif
 	prAdapter->eDrvOwnSrc = eDrvOwnSrc >= DRV_OWN_SRC_NUM ?
 				DRV_OWN_SRC_UNKNOWN :
 				eDrvOwnSrc;
 
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-	if (fgIsBusAccessFailed || kalIsCardRemoved(prAdapter->prGlueInfo))
-		goto bus_unavailable;
-#endif
 	if (prAdapter->fgIsFwOwn == FALSE)
 		goto end;
 
@@ -565,22 +694,27 @@ u_int8_t halSetDriverOwn(struct ADAPTER *prAdapter,
 	/* PCIE/AXI need to do clear own, then could start polling status */
 	KAL_REC_TIME_START();
 	HAL_LP_OWN_CLR(prAdapter, &fgResult);
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-	if (!fgResult || fgIsBusAccessFailed)
-		goto bus_unavailable;
-#endif
 	KAL_REC_TIME_END();
 	u4Send = KAL_GET_TIME_INTERVAL();
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	if (!fgResult) {
+		fgStatus = FALSE;
+		if (READ_ONCE(fgIsBusAccessFailed) &&
+		    !READ_ONCE(prHifInfo->fgPciSuspending) &&
+		    !kalIsResetting() && !mtk_get_aer_triggered()) {
+			halDriverOwnTimeout(prAdapter, kalGetTimeTick(), TRUE);
+			fgOwnRefReleased = true;
+		}
+		goto end;
+	}
+	prHifInfo->fgPciOwnPending = true;
+#endif
 	fgResult = FALSE;
 
 	KAL_REC_TIME_START();
 	u4CurrTick = kalGetTimeTick();
 
 	while (1) {
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-		if (fgIsBusAccessFailed || kalIsCardRemoved(prAdapter->prGlueInfo))
-			goto bus_unavailable;
-#endif
 		/* Delay for LP engine to complete its operation. */
 #if CFG_SUPPORT_RX_WORK
 		kalUsleep_range(LP_OWN_BACK_LOOP_DELAY_MIN_US,
@@ -612,18 +746,22 @@ u_int8_t halSetDriverOwn(struct ADAPTER *prAdapter,
 
 #if IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE)
 		if (test_bit(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
-			&prAdapter->prGlueInfo->fgIsInSuspend)) {
+			&prAdapter->prGlueInfo->fgIsInSuspend)
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		    && !READ_ONCE(prHifInfo->fgPciSuspending)
+#endif
+		   ) {
 			DBGLOG(INIT, LOUD, "Bypass timeout in suspend\n");
 			u4CurrTick = kalGetTimeTick();
 		} else if (test_and_clear_bit(SUSPEND_FLAG_FOR_WAKEUP_REASON,
 			&prAdapter->prGlueInfo->fgIsInSuspend)) {
 			/* Do driver own again when resume */
 			HAL_LP_OWN_CLR(prAdapter, &fgResult);
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-			if (!fgResult || fgIsBusAccessFailed)
-				goto bus_unavailable;
-#endif
 			fgResult = FALSE;
+			/* A resumed request gets its own timeout budget. */
+			u4CurrTick = kalGetTimeTick();
+			u4chkTick = u4CurrTick;
+			fgTimeout = FALSE;
 		} else
 #endif /* IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE) */
 		{
@@ -657,6 +795,9 @@ done:
 					prBusInfo->fw_own_clear_addr,
 					prBusInfo->fw_own_clear_bit);
 			prAdapter->fgIsFwOwn = FALSE;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+			prHifInfo->fgPciOwnPending = false;
+#endif
 			prAdapter->u4OwnFailedCount = 0;
 			prAdapter->u4OwnFailedLogCount = 0;
 			break;
@@ -667,27 +808,16 @@ done:
 			prChipInfo->prDebugOps->show_debug_sop_info(prAdapter,
 			  SLAVENORESP);
 #endif
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-			goto bus_unavailable;
-#else
 			fgStatus = FALSE;
 			break;
-#endif
 		} else if ((i > LP_OWN_BACK_FAILED_RETRY_CNT) &&
 			   (kalIsCardRemoved(prAdapter->prGlueInfo) ||
 			    fgIsBusAccessFailed || fgTimeout)) {
 #if IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE)
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-			if (fgIsBusAccessFailed || kalIsCardRemoved(prAdapter->prGlueInfo))
-				goto bus_unavailable;
-			/* The ownership timeout does not prove that endpoint MMIO works. */
-			if (mtk_pcie_wait_link_ready(0)) {
-				fgIsBusAccessFailed = TRUE;
-				goto bus_unavailable;
-			}
-#endif
 			/* GIC pending recover */
-			if (prBusInfo->checkDriverOwnMsiStatus &&
+			if (!READ_ONCE(fgIsBusAccessFailed) &&
+			    !kalIsCardRemoved(prAdapter->prGlueInfo) &&
+			    prBusInfo->checkDriverOwnMsiStatus &&
 				prBusInfo->checkDriverOwnMsiStatus
 					(prAdapter->prGlueInfo)) {
 				DBGLOG(INIT, INFO,
@@ -695,11 +825,7 @@ done:
 				fgResult = TRUE;
 				goto done;
 			}
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-			/* Without a driver-own ACK, a live RC does not validate the BAR. */
-			fgIsBusAccessFailed = TRUE;
-			goto bus_unavailable;
-#else
+#if !IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
 			else {
 				/* host pending recover */
 				uint32_t WFDrvOwnStat = 0xFFFFFFFF;
@@ -713,7 +839,13 @@ done:
 					goto done;
 				}
 			}
-#endif /* CONFIG_MTK_ROTHKO_WLAN && _HIF_PCIE */
+#elif defined(_HIF_PCIE) && CFG_MTK_WIFI_CONNV3_SUPPORT && CFG_SUPPORT_RX_WORK
+			if (fgTimeout && rothko_retry_driver_own(prAdapter)) {
+				fgResult = TRUE;
+				goto done;
+			}
+#endif /* !CONFIG_MTK_ROTHKO_WLAN */
+			/* Failed own does not establish safe endpoint MMIO access. */
 #endif /* IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE) */
 			fgStatus = FALSE;
 			fgIsDriverOwnTimeout = TRUE;
@@ -724,19 +856,23 @@ done:
 	}
 
 	if (fgIsDriverOwnTimeout) {
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		/* Unresolved ownership aborts suspend; recovery runs after PM unwinds. */
+		if (READ_ONCE(prHifInfo->fgPciSuspending))
+			goto end;
+#endif
 #if !CFG_SUPPORT_RX_WORK
 		if (HAL_IS_TX_DIRECT(prAdapter) || HAL_IS_RX_DIRECT(prAdapter))
 			goto end;
 		else
 #endif /* !CFG_SUPPORT_RX_WORK */
+		{
 			halDriverOwnTimeout(prAdapter, u4CurrTick, fgTimeout);
-	}
-
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-	/* halDriverOwnTimeout() already releases the power-control reference. */
-	if (fgIsDriverOwnTimeout)
-		goto end;
+			fgOwnRefReleased = true;
 #endif
+		}
+	}
 
 #if !CFG_CONTROL_ASPM_BY_FW
 #if CFG_SUPPORT_PCIE_ASPM
@@ -752,11 +888,6 @@ done:
 	 */
 	if (prAdapter->fgIsFwDownloaded && prChipInfo->is_support_cr4)
 		fgStatus &= halDriverOwnCheckCR4(prAdapter);
-
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-	if (!fgStatus)
-		goto bus_unavailable;
-#endif
 
 #if !CFG_MTK_WIFI_WFDMA_TX_RING_BK_RS
 	if (fgStatus) {
@@ -786,25 +917,34 @@ done:
 		DBGLOG(INIT, INFO, DUMP_DRV_OWN_FAIL,
 			u4DrvOwnElapsed, u4Send);
 
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-	goto end;
-
-bus_unavailable:
-	GLUE_DEC_REF_CNT(prAdapter->u4PwrCtrlBlockCnt);
-	fgStatus = FALSE;
-#endif
 end:
 	KAL_HIF_OWN_UNLOCK(prAdapter);
 
 #if !CFG_SUPPORT_RX_WORK
 	if (fgIsDriverOwnTimeout) {
 		if (HAL_IS_TX_DIRECT(prAdapter) ||
-				HAL_IS_RX_DIRECT(prAdapter))
+				HAL_IS_RX_DIRECT(prAdapter)) {
 			halDriverOwnTimeout(prAdapter,
 					u4CurrTick, fgTimeout);
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+			fgOwnRefReleased = true;
+#endif
+		}
 	}
 #endif /* !CFG_SUPPORT_RX_WORK */
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	/* Timeout already releases its ref; early/other failures must release once. */
+	if (!fgStatus && !fgOwnRefReleased) {
+		KAL_HIF_OWN_LOCK(prAdapter);
+		GLUE_DEC_REF_CNT(prAdapter->u4PwrCtrlBlockCnt);
+		fgOwnRefReleased = true;
+		KAL_HIF_OWN_UNLOCK(prAdapter);
+	}
+	if (!fgStatus && fgIsDriverOwnTimeout)
+		DBGLOG(HAL, INFO, "OWN-SNAP return: ref_released=%u refs=%u\n",
+			fgOwnRefReleased, prAdapter->u4PwrCtrlBlockCnt);
+#endif
 	return fgStatus;
 }
 
@@ -4787,19 +4927,28 @@ void halRxWork(struct GLUE_INFO *prGlueInfo)
 				prGlueInfo->u4RxTaskScheduleCnt));
 		DBGLOG_LIMITED(INIT, INFO,
 		       "Not ready yet, ignore pending interrupt\n");
-		return;
+		goto release_wakelock;
 	}
 
 	if (prGlueInfo->ulFlag & GLUE_FLAG_HALT
 		|| kalIsResetting()
+		|| READ_ONCE(fgIsBusAccessFailed)
 		) {
 		/* Should stop now... skip pending interrupt */
 		DBGLOG_LIMITED(INIT, INFO,
 		       "ignore pending interrupt\n");
-		return;
+		goto release_wakelock;
 	}
 
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	if (!nicpmSetDriverOwn(prAdapter)) {
+		/* halSetDriverOwn released the failed request's reference. */
+		/* Do not consume pending RX work without driver ownership. */
+		goto release_wakelock;
+	}
+#else
 	ACQUIRE_POWER_CONTROL_FROM_PM(prAdapter);
+#endif
 
 	fgEnInt = KAL_TEST_AND_CLEAR_BIT(
 			GLUE_FLAG_RX_DIRECT_INT_BIT,
@@ -4813,6 +4962,15 @@ void halRxWork(struct GLUE_INFO *prGlueInfo)
 	 * wfdma th > 0 (high tput)
 	 */
 	while (!halIsWfdmaRxRingsEmpty(prGlueInfo)) {
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+		if (READ_ONCE(fgIsBusAccessFailed))
+			break;
+		if (READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending)) {
+			WRITE_ONCE(prGlueInfo->rHifInfo.fgRxPendingOnResume,
+				   true);
+			break;
+		}
+#endif
 		if (prAdapter->ulNoMoreRfb ||
 		    prBusInfo->u4WfdmaTh == 0)
 			break;
@@ -4833,6 +4991,9 @@ void halRxWork(struct GLUE_INFO *prGlueInfo)
 	}
 
 	RECLAIM_POWER_CONTROL_TO_PM(prAdapter, FALSE);
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+release_wakelock:
+#endif
 #if CFG_ENABLE_WAKE_LOCK && CFG_SUPPORT_RX_WORK
 	if (KAL_WAKE_LOCK_ACTIVE(prAdapter,
 				 prGlueInfo->rRxWorkerLock))

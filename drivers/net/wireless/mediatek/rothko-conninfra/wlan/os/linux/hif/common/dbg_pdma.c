@@ -317,6 +317,7 @@ static void halDumpHifDebugLog(struct ADAPTER *prAdapter)
 	/* Avoid register checking */
 	prHifInfo->fgIsDumpLog = true;
 
+	/* Every exit path must drop this flag again (out_dump:). */
 	prDbgOps = prAdapter->chip_info->prDebugOps;
 
 	if (prAdapter->u4HifDbgFlag & (DEG_HIF_ALL | DEG_HIF_HOST_CSR)) {
@@ -324,7 +325,7 @@ static void halDumpHifDebugLog(struct ADAPTER *prAdapter)
 			bool fgIsClkEn = prDbgOps->showCsrInfo(prAdapter);
 
 			if (!fgIsClkEn)
-				return;
+				goto out_dump;
 		}
 	}
 
@@ -338,7 +339,7 @@ static void halDumpHifDebugLog(struct ADAPTER *prAdapter)
 		if (ret != 0) {
 			DBGLOG(HAL, ERROR,
 				"return due to checkbushang fail %d\n", ret);
-			return;
+			goto out_dump;
 		}
 	}
 #endif
@@ -355,13 +356,13 @@ static void halDumpHifDebugLog(struct ADAPTER *prAdapter)
 				&driver_owen_result);
 		else {
 			DBGLOG(HAL, ERROR, "retrun due to null API\n");
-			return;
+			goto out_dump;
 		}
 
 		if (driver_owen_result == 0) {
 			DBGLOG(HAL, ERROR, "return, not driver-own[%d]\n",
 				driver_owen_result);
-			return;
+			goto out_dump;
 		}
 	}
 
@@ -390,6 +391,7 @@ static void halDumpHifDebugLog(struct ADAPTER *prAdapter)
 			prDbgOps->dumpMacInfo(prAdapter);
 	}
 
+out_dump:
 	prHifInfo->fgIsDumpLog = false;
 	prAdapter->u4HifDbgFlag = 0;
 }

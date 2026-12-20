@@ -25,7 +25,7 @@ struct binder_transaction *rkx_find_outdated_transaction(struct binder_transacti
 {
 	struct binder_buffer *incoming = txn->buffer;
 	struct binder_work *work;
-	u8 strategy = RKX_FREE_ASYNC_BY_CODE;
+	u8 strategy = RKX_FREE_ASYNC_SKIP;
 
 	if (!smp_load_acquire(&rkx_binder_queue_ready) || incoming->offsets_size ||
 	    list_empty(pending) || !rkx_is_frozen(proc->tsk))
@@ -33,10 +33,11 @@ struct binder_transaction *rkx_find_outdated_transaction(struct binder_transacti
 	if (rkx_free_async_has_entries() && incoming->data_size > RKX_PARCEL_OFFSET) {
 		u8 parcel[RKX_INTERFACETOKEN_BUFF_SIZE];
 		char token[RKX_INTERFACETOKEN_BUFF_SIZE] = {};
-		size_t length = min(sizeof(parcel), incoming->data_size);
+		size_t length = round_down(min(sizeof(parcel), incoming->data_size), 4);
 		size_t offset;
 
-		if (!binder_alloc_copy_from_buffer(&proc->alloc, parcel, incoming, 0, length)) {
+		if (length > RKX_PARCEL_OFFSET &&
+		    !binder_alloc_copy_from_buffer(&proc->alloc, parcel, incoming, 0, length)) {
 			for (offset = RKX_PARCEL_OFFSET; offset + 1 < length; offset += 2) {
 				if (!parcel[offset] || parcel[offset + 1])
 					break;

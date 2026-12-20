@@ -19,6 +19,13 @@ config MTK_GZ_VIRTIO_IPC
 	tristate "MediaTek GenieZone Trusty VirtIO IPC"
 	depends on MTK_GZ_VIRTIO
 
+config MTK_GZ_LOG
+	tristate "MediaTek GenieZone Trusty log driver"
+	depends on MTK_ENABLE_GENIEZONE && PROC_FS
+	help
+	  Expose GenieZone hypervisor/Trusty shared memory logs via
+	  /proc/gz_log and /proc/gz_log_full.
+
 config MTK_GZ_TZ_SYSTEM
 	tristate "MediaTek GenieZone Trusty session services"
 	depends on MTK_GZ_VIRTIO_IPC && MTK_GZ_IRQ

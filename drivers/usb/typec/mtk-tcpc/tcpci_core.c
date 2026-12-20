@@ -426,7 +426,8 @@ struct tcpc_device *tcpc_device_register(struct device *parent,
 
 	ret = device_register(&tcpc->dev);
 	if (ret) {
-		kfree(tcpc);
+		destroy_workqueue(tcpc->evt_wq);
+		put_device(&tcpc->dev);
 		return ERR_PTR(ret);
 	}
 	device_init_wakeup(&tcpc->dev, true);
@@ -653,11 +654,13 @@ static int __register_tcp_dev_notifier(struct tcpc_device *tcpc,
 	}
 	retval = __add_wrapper_to_managed_res_list(
 				tcpc, nb_wrapper, nb, idx);
-	if (retval < 0)
-		dev_notice(&tcpc->dev,
-			   "Failed to add resource to manager(%d)\n", retval);
+	if (retval < 0) {
+		srcu_notifier_chain_unregister(tcpc->evt_nh + idx,
+					       &nb_wrapper->stub_nb);
+		devm_kfree(&tcpc->dev, nb_wrapper);
+	}
 
-	return 0;
+	return retval;
 }
 
 static bool __is_mulit_bits_set(uint32_t flags)
@@ -680,8 +683,11 @@ int register_tcp_dev_notifier(struct tcpc_device *tcpc,
 			if (flags & (1 << i)) {
 				ret = __register_tcp_dev_notifier(
 							tcpc, nb, i);
-				if (ret < 0)
+				if (ret < 0) {
+					unregister_tcp_dev_notifier(tcpc, nb,
+							flags & (BIT(i) - 1));
 					return ret;
+				}
 			}
 		}
 	} else { /* single bit */
@@ -702,10 +708,11 @@ static void *__remove_wrapper_from_managed_res_list(
 	struct tcpc_device *tcpc, void *key, int prv_id)
 {
 	void *retval = NULL;
-	struct tcpc_managed_res *mres = tcpc->mr_head;
+	struct tcpc_managed_res *mres;
 	struct tcpc_managed_res *prev = NULL;
 
 	mutex_lock(&tcpc->mr_lock);
+	mres = tcpc->mr_head;
 	while (mres) {
 		if (mres->key == key && mres->prv_id == prv_id) {
 			retval = mres->res;
@@ -744,7 +751,7 @@ static int __unregister_tcp_dev_notifier(struct tcpc_device *tcpc,
 int unregister_tcp_dev_notifier(struct tcpc_device *tcpc,
 				struct notifier_block *nb, uint8_t flags)
 {
-	int i = 0, ret = 0;
+	int i, ret, first_error = 0;
 
 	for (i = 0; i < TCP_NOTIFY_IDX_NR; i++) {
 		if (flags & (1 << i)) {
@@ -752,11 +759,11 @@ int unregister_tcp_dev_notifier(struct tcpc_device *tcpc,
 			if (ret == -ENOENT)
 				ret = srcu_notifier_chain_unregister(
 					tcpc->evt_nh + i, nb);
-			if (ret < 0)
-				return ret;
+			if (ret < 0 && !first_error)
+				first_error = ret;
 		}
 	}
-	return ret;
+	return first_error;
 }
 EXPORT_SYMBOL(unregister_tcp_dev_notifier);
 

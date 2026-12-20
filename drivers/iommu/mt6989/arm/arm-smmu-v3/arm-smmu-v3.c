@@ -2390,28 +2390,29 @@ static int arm_smmu_domain_finalise(struct iommu_domain *domain,
 
 static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 {
-	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
-	struct arm_smmu_domain *smmu_domain;
+	struct arm_smmu_master *master;
 	struct iommu_domain *domain;
-	int ret;
 
+	if (!dev)
+		return ERR_PTR(-ENODEV);
+	master = dev_iommu_priv_get(dev);
+	if (!master)
+		return ERR_PTR(-ENODEV);
+
+	/*
+	 * Defer arm_smmu_rpm_get() and arm_smmu_domain_finalise() until
+	 * arm_smmu_attach_dev() so domain allocation does not require an
+	 * already powered-on SMMU instance. Populate pgsize_bitmap up front
+	 * so Linux 6.18 iommu_create_device_direct_mappings() sees valid
+	 * page sizes before attach_dev().
+	 */
 	domain = arm_smmu_domain_alloc_common(IOMMU_DOMAIN_UNMANAGED);
 	if (!domain)
 		return ERR_PTR(-ENOMEM);
-	smmu_domain = to_smmu_domain(domain);
 	domain->type = IOMMU_DOMAIN_UNMANAGED;
-	smmu_domain->smmu = master->smmu;
-	ret = arm_smmu_rpm_get(master->smmu);
-	if (ret)
-		goto err_free;
-	ret = arm_smmu_domain_finalise(domain, master);
-	arm_smmu_rpm_put(master->smmu);
-	if (ret)
-		goto err_free;
+	if (master->smmu)
+		domain->pgsize_bitmap = master->smmu->pgsize_bitmap;
 	return domain;
-err_free:
-	kfree(smmu_domain);
-	return ERR_PTR(ret);
 }
 
 static struct iommu_domain *arm_smmu_domain_alloc_identity(struct device *dev)

@@ -585,35 +585,8 @@ out:
 
 int optee_cancel_req(struct tee_context *ctx, u32 cancel_id, u32 session)
 {
-	struct optee *optee = tee_get_drvdata(ctx->teedev);
-	struct optee_context_data *ctxdata = ctx->data;
-	struct optee_shm_arg_entry *entry;
-	struct optee_msg_arg *msg_arg;
-	struct optee_session *sess;
-	bool system_thread;
-	struct tee_shm *shm;
-	u_int offs;
-
-	/* Check that the session is valid */
-	mutex_lock(&ctxdata->mutex);
-	sess = find_session(ctxdata, session);
-	if (sess)
-		system_thread = sess->use_sys_thread;
-	mutex_unlock(&ctxdata->mutex);
-	if (!sess)
-		return -EINVAL;
-
-	msg_arg = optee_get_msg_arg(ctx, 0, &entry, &shm, &offs);
-	if (IS_ERR(msg_arg))
-		return PTR_ERR(msg_arg);
-
-	msg_arg->cmd = OPTEE_MSG_CMD_CANCEL;
-	msg_arg->session = session;
-	msg_arg->cancel_id = cancel_id;
-	optee->ops->do_call_with_arg(ctx, shm, offs, system_thread);
-
-	optee_free_msg_arg(ctx, entry, offs);
-	return 0;
+	/* Align with stock mitee.ko: do not acquire global call lock for cancel. */
+	return -EACCES;
 }
 
 static bool is_normal_memory(pgprot_t p)

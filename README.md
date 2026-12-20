@@ -1,43 +1,183 @@
-# Redmi K70 Ultra（rothko / MT6989）ACK 6.18.66 单内核适配
+# How do I submit patches to Android Common Kernels
 
-本分支提供 **Redmi K70 Ultra（`rothko` / MT6989 / 天玑 9300+）** 的 **Android Common Kernel（ACK）`android17-6.18-lts`（6.18.66）** 单内核适配源码，基于上游 [Android Common Kernel](https://android.googlesource.com/kernel/common/+/841e14e620234600bd125d0a860a7a8039446620) 提交 `841e14e620234600bd125d0a860a7a8039446620` 整理而来。
+1. BEST: Make all of your changes to upstream Linux. If appropriate, backport to the stable releases.
+   These patches will be merged automatically in the corresponding common kernels. If the patch is already
+   in upstream Linux, post a backport of the patch that conforms to the patch requirements below.
+   - Do not send patches upstream that contain only symbol exports. To be considered for upstream Linux,
+additions of `EXPORT_SYMBOL_GPL()` require an in-tree modular driver that uses the symbol -- so include
+the new driver or changes to an existing driver in the same patchset as the export.
+   - When sending patches upstream, the commit message must contain a clear case for why the patch
+is needed and beneficial to the community. Enabling out-of-tree drivers or functionality is not
+a persuasive case.
 
-- **当前实机发布版本**：`6.18.66-android17-6-g841e14e62023-ab17127459-woaphone-4k`
-- **ELF Build ID**：`7355fc868db1498e4a52ddfe15b0b113ea8d23ba`（短号 `7355fc86`）
-- **实机验证环境**：官方 HyperOS 4.0 / Android 17（`OS4.0.2.0.XNNCNXM`，SDK 37）与 HyperOS 3 / Android 16，SELinux `Enforcing` 正常开机运行。
+2. LESS GOOD: Develop your patches out-of-tree (from an upstream Linux point-of-view). Unless these are
+   fixing an Android-specific bug, these are very unlikely to be accepted unless they have been
+   coordinated with kernel-team@android.com. If you want to proceed, post a patch that conforms to the
+   patch requirements below.
 
-## 当前成果与已修复功能
+# Common Kernel patch requirements
 
-单包 AnyKernel3 内置全套平台驱动，无需修改 `vendor_boot` / `vendor_dlkm`，主要子系统及修复项如下：
+- All patches must conform to the Linux kernel coding standards and pass `scripts/checkpatch.pl`
+- Patches shall not break gki_defconfig or allmodconfig builds for arm, arm64, x86, x86_64 architectures
+(see  https://source.android.com/setup/build/building-kernels)
+- If the patch is not merged from an upstream branch, the subject must be tagged with the type of patch:
+`UPSTREAM:`, `BACKPORT:`, `FROMGIT:`, `FROMLIST:`, or `ANDROID:`.
+- All patches must have a `Change-Id:` tag (see https://gerrit-review.googlesource.com/Documentation/user-changeid.html)
+- If an Android bug has been assigned, there must be a `Bug:` tag.
+- All patches must have a `Signed-off-by:` tag by the author and the submitter
 
-- **Android 17（HyperOS 4.0）单内核直启与 SELinux 兼容**
-  - `kernel/module/main.c`：针对原厂 `vendor_boot` 携带的 6.1 模块（`vermagic` 为 `6.1.*-android14-*`）返回 `-EEXIST`，适配 Android 17 第一阶段 `/init` 强校验而不触发 `Failed to load kernel modules` panic。
-  - `security/selinux/ss/services.c`（`CONFIG_SECURITY_SELINUX_ROTHKO_COMPAT`）：在加载策略时适配 Android 14（v34.0）vendor 策略与 Android 17 平台策略差异——关闭 `POLICYDB_CAP_NETLINK_XPERM` 以对齐原厂 6.1 行为、放行 `/proc/bootprof` / `sysfs_memory` / `vendor_sysfs_displayfeature` / `sysfs_cpu_map` / `sysfs_batteryinfo` / `/proc/ged` 内核节点访问，并对 `netutils_wrapper` 继承 modem fd 与 `cameraserver` `fowner` 添加 `dontaudit`，实机 AVC 总量减半、关键项全部清零。
-  - 版本号对齐标准 Android 17 GKI 格式：`6.18.66-android17-6-g841e14e62023-ab17127459-woaphone-4k`。
-- **显示、GPU 与多媒体**
-  - **NoGZ EL2 VHE 与原厂 GZ EL1 双兼容 GPU SMMU**（`arm-smmu-v3.c`）：仅在 EL2 直驱（`is_kernel_in_hyp_mode()`）时禁用 GPU SMMU DMA 一致性队列，EL1 模式遵循固件 DT 一致性配置，避免双模式启动挂死。
-  - **显示与外接 DP**：修复 `mtk_debug.c` DDIC CMDQ 异步 flush 邮箱 token 误判导致的问题；支持原厂 DPTX PHY 调参属性（`mtk_dp.c`）；修复 MML SYS 寄存器共享映射（`mtk-mml-sys.c`）；N12 165Hz 替换 144Hz 档位生效。
-  - **相机与音频**：修复前置 OV20B 供电轨按 DT 电压使能（`adaptor-hw.c` / `rothkoov20bfrontmipiraw_Sensor.c`）；修复 MT6681 听筒通路 `RCV Mux` 名称与路由（`Voice Playback` -> `DACL`），匹配原厂 `audio_device.xml` 恢复听筒出声；AW882xx 功放与主声卡正常。
-- **电源管理、休眠与充电**
-  - **s2idle 深度休眠稳定**：修复唤醒后 Wi-Fi/BT 整芯复位（`pcie-mediatek-gen3.c` / `phy-mtk-pcie.c` / `mtk-scpsys-mt6989.c` 增加 `ACTIVE_WAKEUP` 与 MSI 保存恢复）、USB 休眠不断连（`mtu3` + `peri-usb0`）、UARTHUB 休眠波特率恢复（`8250_mtk.c`）、SPM 未就绪 WFI 兜底及 `/proc/mtk_lpm/spm/rc_diag`。
-  - **120W 澎湃秒充与 USB**：SC858x 电荷泵 + MiPD 120W 快充、MT6375 充电与 USB 角色切换保持正常。
-- **连接性、触控、安全与生态特性**
-  - **Wi-Fi / 蓝牙 / 5G 蜂窝**：MT6639 Wi-Fi（`wlan0`）、蓝牙及 CCCI Modem（`ccmni`）正常工作。
-  - **触控与指纹**：FT3683 / Goodix 触控修复 `palm_sensor` 写路径空指针；小米指纹（`/dev/xiaomi-fp`）正常。
-  - **TEE / TUI / 调度与工具链**：MiTEE FF-A（`/dev/tee0`）与 TUI 后端正常；内置 KernelSU、ReKernel-X（v1.6-c-builtin）、`oplus_hans` Generic Netlink、`sugov_ext` 调频器及 `interconnect` debugfs 修复。
+Additional requirements are listed below based on patch type
 
-## 已知说明
+## Requirements for backports from mainline Linux: `UPSTREAM:`, `BACKPORT:`
 
-- HyperOS 4.0（Android 17）的 `/system_ext/bin/iorapd` 依赖原厂 6.1 闭源模块 `lb.ko`（`depends=metis`）创建的 `/dev/iorap_dev`。当前 6.18 内核未移植 `lb`/`metis`，开启 `persist.sys.stability.PrereadEnable=true` 时 `iorapd` 会在后台重试打开该节点，不影响系统功能。
+- If the patch is a cherry-pick from Linux mainline with no changes at all
+    - tag the patch subject with `UPSTREAM:`.
+    - add upstream commit information with a `(cherry picked from commit ...)` line
+    - if applicable, prefer to cherry-pick the commit from the corresponding LTS branch.
+    - append new signature tags (e.g. `Bug:`, `Change-Id:`, etc.) at the end to keep the
+      chronological order.
+    - Example:
+        - if the upstream commit message is
+```
+        important patch from upstream
 
-## 构建
+        This is the detailed description of the important patch
 
-在配套的 Android ACK / Kleaf 工作区，把本分支检出为 `common/`。工作区还需要匹配的 `build/kernel`、`external`、`prebuilts` 和 `tools/bazel`（构建验证环境为 Bazel 8.7.0、Clang `r596125`、Kleaf `cdaf8a663270411b6864193b32c30f0166756677`）。
+        Signed-off-by: Fred Jones <fred.jones@foo.org>
+```
+>- then Joe Smith would upload the patch for the common kernel as
+```
+        UPSTREAM: important patch from upstream
 
-按配置准备 `common/firmware/rothko/` 下的本地设备固件输入（由 `arch/arm64/configs/rothko_165_rekernel_defconfig` 中的 `CONFIG_EXTRA_FIRMWARE` 指定），在工作区根目录执行：
+        This is the detailed description of the important patch
 
-```bash
-tools/bazel run --config=fast --jobs=8 --lto=none   --repository_disable_download   --incompatible_autoload_build_config_constants=if_unset   --override_module=gbl="$PWD/build/kernel/kleaf/bzlmod/dev_fake_modules/gbl"   --defconfig_fragment=//common:rothko_nogz_vhe_n12_165_rekernel_defconfigs   //common:rothko_dist -- --destdir="$PWD/out/rothko/dist-6.18.66"
+        Signed-off-by: Fred Jones <fred.jones@foo.org>
+
+        Bug: 135791357
+        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
+        (cherry picked from commit c31e73121f4c1ec41143423ac6ce3ce6dafdcec1)
+        Signed-off-by: Joe Smith <joe.smith@foo.org>
 ```
 
-公开树移除了本地设备固件输入、8 个 `Android.mk` 与未引用的 Mali 头文件，保留原始 ACK 贡献说明于 [README-ACK.md](README-ACK.md)。单内核交付、LKM 模块化实验与 7.3 分属不同构建，使用各自匹配的源码与产物。
+- If the patch requires any changes from the upstream version, tag the patch with `BACKPORT:`
+instead of `UPSTREAM:`.
+    - use the same tags as `UPSTREAM:`
+    - add comments about the changes under the `(cherry picked from commit ...)` line
+    - Example:
+```
+        BACKPORT: important patch from upstream
+
+        This is the detailed description of the important patch
+
+        Signed-off-by: Fred Jones <fred.jones@foo.org>
+
+        Bug: 135791357
+        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
+        (cherry picked from commit c31e73121f4c1ec41143423ac6ce3ce6dafdcec1)
+        [joe: Resolved minor conflict in drivers/foo/bar.c ]
+        Signed-off-by: Joe Smith <joe.smith@foo.org>
+```
+
+## Requirements for other backports: `FROMGIT:`, `FROMLIST:`,
+
+- If the patch has been merged into an upstream maintainer tree, but has not yet
+been merged into Linux mainline
+    - tag the patch subject with `FROMGIT:`
+    - add info on where the patch came from as `(cherry picked from commit <sha1> <repo> <branch>)`.
+This must be a branch on a tree which is normally merged into Linus's tree and is not rebased. For
+example, don't use `linux-next` which is rebased and never directly merged into Linus's tree, but
+you *can* use SHAs from `net` *or* `net-next`, which are merged into Linus's tree at various points
+in the release.
+    - if changes were required, use `BACKPORT: FROMGIT:`
+    - Example:
+        - if the commit message in the maintainer tree is
+```
+        important patch from upstream
+
+        This is the detailed description of the important patch
+
+        Signed-off-by: Fred Jones <fred.jones@foo.org>
+```
+>- then Joe Smith would upload the patch for the common kernel as
+```
+        FROMGIT: important patch from upstream
+
+        This is the detailed description of the important patch
+
+        Signed-off-by: Fred Jones <fred.jones@foo.org>
+
+        Bug: 135791357
+        (cherry picked from commit 878a2fd9de10b03d11d2f622250285c7e63deace
+         https://git.kernel.org/pub/scm/linux/kernel/git/foo/bar.git test-branch)
+        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
+        Signed-off-by: Joe Smith <joe.smith@foo.org>
+```
+
+
+- If the patch has been submitted to LKML, but not accepted into any maintainer tree
+    - tag the patch subject with `FROMLIST:`
+    - add a `Link:` tag with a link to the submittal on lore.kernel.org
+    - add a `Bug:` tag with the Android bug (required for patches not accepted into
+a maintainer tree)
+    - if changes were required, use `BACKPORT: FROMLIST:`
+    - Example:
+```
+        FROMLIST: important patch from upstream
+
+        This is the detailed description of the important patch
+
+        Signed-off-by: Fred Jones <fred.jones@foo.org>
+
+        Bug: 135791357
+        Link: https://lore.kernel.org/lkml/20190619171517.GA17557@someone.com/
+        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
+        Signed-off-by: Joe Smith <joe.smith@foo.org>
+```
+
+- If a patch has been submitted to the community, but rejected, do NOT use the
+  `FROMLIST:` tag to try to hide this fact.  Use the `ANDROID:` tag as
+  described below as this must be considered as an Android-specific submission,
+  not an upstream submission as the community will not accept these changes
+  as-is.
+
+## Requirements for Android-specific patches: `ANDROID:`
+
+- If the patch is fixing a bug to Android-specific code
+    - tag the patch subject with `ANDROID:`
+    - add a `Fixes:` tag that cites the patch with the bug
+    - Example:
+```
+        ANDROID: fix android-specific bug in foobar.c
+
+        This is the detailed description of the important fix
+
+        Fixes: 1234abcd2468 ("foobar: add cool feature")
+        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
+        Signed-off-by: Joe Smith <joe.smith@foo.org>
+```
+
+- If the patch is a new feature
+    - tag the patch subject with `ANDROID:`
+    - add a `Bug:` tag with the Android bug (required for android-specific features)
+
+## Requirements for revert patches:
+
+- Add a reason for the revert
+- Do not delete or modify the revert information that is generated when using
+`git revert`
+- If modifications have been made after creating the revert, include a list of
+these in the commit message
+- Example:
+```
+        Revert "ANDROID: fix android-specific bug in foobar.c"
+
+        This reverts commit a57a7913f53e34c8a8d905444b126b3316146e69.
+
+        Reason for revert: Breaks a lot of internal tests
+
+        Additional modifications: Resolved merge conflicts
+
+        Bug: 135791357
+        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
+        Signed-off-by: Joe Smith <joe.smith@foo.org>
+```

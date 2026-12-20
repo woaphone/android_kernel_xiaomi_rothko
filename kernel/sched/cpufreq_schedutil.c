@@ -5,13 +5,46 @@
  * Copyright (C) 2016, Intel Corporation
  * Author: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
  */
-#include <linux/of.h>
+#include <linux/math64.h>
+#include <linux/cpu.h>
 #include <uapi/linux/sched/types.h>
 #include <trace/hooks/sched.h>
-#include "mt6989_opp_capacity.h"
 #include "sched.h"
 
-#define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 8)
+#define IOWAIT_BOOST_MIN		(SCHED_CAPACITY_SCALE / 8)
+#define SUGOV_EXT_IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 16)
+#define SUGOV_EXT_IOWAIT_BOOST_MAX	(SCHED_CAPACITY_SCALE / 4)
+#define SUGOV_EXT_AM_WINDOW_NS		(4 * NSEC_PER_MSEC)
+#define SUGOV_EXT_AM_TARGET_RATIO	819U
+#define SUGOV_EXT_AM_FLOOR		SCHED_CAPACITY_SCALE
+#define SUGOV_EXT_IDLE_DROP_MIN_US	1000U
+#define SUGOV_EXT_AM_CEILING		1280U
+#define SUGOV_EXT_AM_HISTORY		2U
+#define SUGOV_EXT_AM_RAMP_UP_WINDOWS	2U
+#define SUGOV_EXT_AM_IDLE_THRESH	64U
+#define SUGOV_EXT_DEFAULT_UP_RATE_US	2000U
+#define SUGOV_EXT_BLOCKED		BIT(1)
+#define SUGOV_EXT_NR_GEARS		3U
+
+#ifdef CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT
+static unsigned int sugov_ext_target_margin[SUGOV_EXT_NR_GEARS] = {
+	SUGOV_EXT_AM_CEILING, SUGOV_EXT_AM_CEILING, SUGOV_EXT_AM_CEILING
+};
+static unsigned int sugov_ext_target_margin_low[SUGOV_EXT_NR_GEARS] = {
+	SUGOV_EXT_AM_CEILING, SUGOV_EXT_AM_CEILING, SUGOV_EXT_AM_CEILING
+};
+static unsigned long sugov_ext_turn_point_freq[SUGOV_EXT_NR_GEARS];
+
+static inline unsigned int sugov_ext_gear_id(unsigned int cpu)
+{
+	if (cpu < 4)
+		return 0;
+	if (cpu < 7)
+		return 1;
+	return 2;
+}
+
+#endif
 
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
@@ -32,7 +65,11 @@ struct sugov_policy {
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
 	bool			extended;
-	struct mt6989_opp_capacity_domain opp_capacity;
+	unsigned int		am_margin;
+	unsigned int		am_his[SUGOV_EXT_AM_HISTORY];
+	unsigned int		am_his_idx;
+	unsigned int		am_ramp_up;
+	u64			am_last_update_ns;
 
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct			irq_work irq_work;
@@ -57,6 +94,8 @@ struct sugov_cpu {
 
 	unsigned long		util;
 	unsigned long		bw_min;
+	u64			am_last_wall_us;
+	u64			am_last_idle_us;
 
 	/* The field below is for single-CPU policies only: */
 #ifdef CONFIG_NO_HZ_COMMON
@@ -66,6 +105,51 @@ struct sugov_cpu {
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
 static struct cpufreq_governor sugov_ext_gov;
+
+#ifdef CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT
+/* Blocked-load maintenance runs under the target rq lock, even for remote updates. */
+void cpufreq_update_blocked_util(struct rq *rq)
+{
+	int cpu = cpu_of(rq);
+	struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
+	struct update_util_data *hook;
+	unsigned int flags = 0;
+
+	hook = rcu_dereference_sched(per_cpu(cpufreq_update_util_data, cpu));
+	if (!hook)
+		return;
+	if (hook == &sg_cpu->update_util && sg_cpu->sg_policy->extended)
+		flags = SUGOV_EXT_BLOCKED;
+	hook->func(hook, rq_clock(rq), flags);
+}
+
+void sugov_ext_idle_transition(struct rq *rq, bool entering)
+{
+	int cpu = cpu_of(rq);
+	struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
+	struct update_util_data *hook;
+
+	hook = rcu_dereference_sched(per_cpu(cpufreq_update_util_data, cpu));
+	if (hook == &sg_cpu->update_util && sg_cpu->sg_policy->extended) {
+		struct sugov_policy *sg_policy = sg_cpu->sg_policy;
+		u64 now = rq_clock(rq);
+
+		if (entering) {
+			unsigned int min_idle_us;
+			s64 delta_ns;
+
+			/* Debounce idle drop for all clusters including single-CPU policy (CPU7). */
+			min_idle_us = max_t(unsigned int,
+					    READ_ONCE(sg_policy->tunables->down_rate_limit_us),
+					    SUGOV_EXT_IDLE_DROP_MIN_US);
+			delta_ns = now - sg_policy->last_freq_update_time;
+			if (delta_ns < (s64)min_idle_us * NSEC_PER_USEC)
+				return;
+		}
+		hook->func(hook, now, entering ? SUGOV_EXT_BLOCKED : 0);
+	}
+}
+#endif
 
 /************************ Governor internals ***********************/
 
@@ -163,6 +247,10 @@ static bool sugov_ext_rate_limited(struct sugov_policy *sg_policy, u64 time,
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 				   unsigned int next_freq)
 {
+	if (sg_policy->extended && !sg_policy->need_freq_update &&
+	    sugov_ext_rate_limited(sg_policy, time, next_freq))
+		return false;
+
 	if (sg_policy->need_freq_update) {
 		sg_policy->need_freq_update = false;
 		/*
@@ -177,9 +265,6 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
 			return false;
 	} else if (sg_policy->next_freq == next_freq) {
-		return false;
-	} else if (sg_policy->extended &&
-		   sugov_ext_rate_limited(sg_policy, time, next_freq)) {
 		return false;
 	}
 
@@ -223,25 +308,6 @@ unsigned long get_capacity_ref_freq(struct cpufreq_policy *policy)
 	return policy->cur + (policy->cur >> 2);
 }
 
-static unsigned int sugov_ext_map_freq(struct sugov_policy *sg_policy,
-				       unsigned long util, unsigned long max,
-				       unsigned int ref_freq)
-{
-	const struct mt6989_opp_capacity_domain *domain = &sg_policy->opp_capacity;
-	unsigned long capacity;
-	unsigned int index;
-
-	if (!domain->nr_opps)
-		return map_util_freq(util, ref_freq, max);
-
-	capacity = DIV_ROUND_UP(util * domain->opps[0].capacity, max);
-	for (index = domain->nr_opps - 1; index > 0; index--)
-		if (domain->opps[index].capacity >= capacity)
-			break;
-
-	return domain->opps[index].frequency;
-}
-
 /**
  * get_next_freq - Compute a new frequency for a given cpufreq policy.
  * @sg_policy: schedutil policy object to compute the new frequency for.
@@ -265,7 +331,8 @@ static unsigned int sugov_ext_map_freq(struct sugov_policy *sg_policy,
  * cpufreq driver limitations.
  */
 static unsigned int get_next_freq(struct sugov_policy *sg_policy,
-				  unsigned long util, unsigned long max)
+				  unsigned long util, unsigned long max,
+				  unsigned long floor, unsigned int flags)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int freq;
@@ -275,8 +342,15 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	trace_android_vh_map_util_freq(util, freq, max, &next_freq, policy,
 			&sg_policy->need_freq_update);
 	if (sg_policy->extended) {
-		if (!next_freq)
-			next_freq = sugov_ext_map_freq(sg_policy, util, max, freq);
+		if (!next_freq) {
+			freq = policy->cpuinfo.max_freq;
+			next_freq = map_util_freq(util, freq, max);
+			/* Decaying blocked load does not enqueue new work. */
+			if ((flags & SUGOV_EXT_BLOCKED) && sg_policy->next_freq &&
+			    next_freq > sg_policy->next_freq && !scx_enabled())
+				next_freq = max_t(unsigned long, sg_policy->next_freq,
+						  map_util_freq(floor, freq, max));
+		}
 
 		return cpufreq_driver_resolve_freq_relation(policy, next_freq,
 							    CPUFREQ_RELATION_L);
@@ -311,15 +385,179 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 	return max(min, max);
 }
 
-static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
+static void sugov_ext_update_adaptive_margin(struct sugov_policy *sg_policy,
+					     u64 time)
 {
-	unsigned long min, max, util = scx_cpuperf_target(sg_cpu->cpu);
+	struct cpufreq_policy *policy = sg_policy->policy;
+	unsigned int max_active = 0, margin, next_margin, j;
+	u64 busiest_idle_us = 0;
+	bool seeded = sg_policy->am_last_update_ns != 0;
+	bool sampled = false;
 
-	if (!scx_switched_all())
-		util += cpu_util_cfs_boost(sg_cpu->cpu);
+	if (seeded && (s64)(time - sg_policy->am_last_update_ns) <
+	    SUGOV_EXT_AM_WINDOW_NS)
+		return;
+
+	sg_policy->am_last_update_ns = time;
+
+	for_each_cpu(j, policy->cpus) {
+		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
+		u64 wall_us, idle_us, delta_wall, delta_idle;
+		unsigned int active;
+
+		/* Count I/O sleep as idle here; I/O wakeups have their own boost. */
+		idle_us = get_cpu_idle_time(j, &wall_us, 0);
+		if (!seeded || !j_sg_cpu->am_last_wall_us ||
+		    wall_us <= j_sg_cpu->am_last_wall_us ||
+		    idle_us < j_sg_cpu->am_last_idle_us) {
+			j_sg_cpu->am_last_wall_us = wall_us;
+			j_sg_cpu->am_last_idle_us = idle_us;
+			continue;
+		}
+
+		delta_wall = wall_us - j_sg_cpu->am_last_wall_us;
+		delta_idle = idle_us - j_sg_cpu->am_last_idle_us;
+		j_sg_cpu->am_last_wall_us = wall_us;
+		j_sg_cpu->am_last_idle_us = idle_us;
+		sampled = true;
+
+		if (delta_idle >= delta_wall) {
+			active = 0;
+		} else {
+			u64 busy = delta_wall - delta_idle;
+
+			active = min_t(u64, SCHED_CAPACITY_SCALE,
+				       div64_u64(busy * SCHED_CAPACITY_SCALE,
+						 delta_wall));
+		}
+		if (active > max_active) {
+			max_active = active;
+			busiest_idle_us = min(delta_idle, delta_wall);
+		}
+	}
+
+	if (!sampled)
+		return;
+
+	/* Stay at 1.0x while idle, and arm ramp-up for the wakeup burst. */
+	if (max_active <= SUGOV_EXT_AM_IDLE_THRESH) {
+		sg_policy->am_ramp_up = SUGOV_EXT_AM_RAMP_UP_WINDOWS;
+		sg_policy->am_his[0] = SUGOV_EXT_AM_FLOOR;
+		sg_policy->am_his[1] = SUGOV_EXT_AM_FLOOR;
+		sg_policy->am_margin = SUGOV_EXT_AM_FLOOR;
+		return;
+	}
+
+	/*
+	 * Match stock MT6989 6.1 nonlinear_opp_cap.c (update_active_ratio_gear /
+	 * update_adaptive_margin): after idle > 4ms, ramp margin to util_scale
+	 * (1280 = 1.25x) for 2 windows instead of deadlocking at 1.0x.
+	 */
+	if (busiest_idle_us > (SUGOV_EXT_AM_WINDOW_NS / NSEC_PER_USEC))
+		sg_policy->am_ramp_up = SUGOV_EXT_AM_RAMP_UP_WINDOWS;
+
+	if (sg_policy->am_ramp_up) {
+		sg_policy->am_ramp_up--;
+		sg_policy->am_his[0] = SUGOV_EXT_AM_CEILING;
+		sg_policy->am_his[1] = SUGOV_EXT_AM_CEILING;
+		sg_policy->am_margin = SUGOV_EXT_AM_CEILING;
+		return;
+	}
+
+	{
+		unsigned int ratio = (max_active << SCHED_CAPACITY_SHIFT) /
+				     SUGOV_EXT_AM_TARGET_RATIO;
+
+		next_margin = (sg_policy->am_margin * ratio) >>
+			      SCHED_CAPACITY_SHIFT;
+		next_margin = clamp(next_margin, SUGOV_EXT_AM_FLOOR,
+				    SUGOV_EXT_AM_CEILING);
+	}
+
+	sg_policy->am_his_idx = (sg_policy->am_his_idx + 1) %
+				SUGOV_EXT_AM_HISTORY;
+	sg_policy->am_his[sg_policy->am_his_idx] = next_margin;
+
+	margin = sg_policy->am_his[0];
+	for (j = 1; j < SUGOV_EXT_AM_HISTORY; j++)
+		if (sg_policy->am_his[j] > margin)
+			margin = sg_policy->am_his[j];
+
+	sg_policy->am_margin = margin;
+}
+
+#ifdef CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT
+static inline unsigned long sugov_ext_apply_margin(struct sugov_policy *sg_policy,
+						   unsigned long util)
+{
+	struct cpufreq_policy *policy = sg_policy->policy;
+	unsigned int gear = sugov_ext_gear_id(policy->cpu);
+	unsigned long tp_freq = READ_ONCE(sugov_ext_turn_point_freq[gear]);
+	unsigned int m_high = READ_ONCE(sugov_ext_target_margin[gear]);
+
+	/*
+	 * Match stock MT6989 6.1 nonlinear_opp_cap.c: scale util by 1.25x
+	 * (1280 >> 10) before comparing against turn_point_util, then apply
+	 * the zone margin to the original util and clamp at turn_point_util.
+	 */
+	if (tp_freq && policy->cpuinfo.max_freq) {
+		unsigned long max_cap = arch_scale_cpu_capacity(policy->cpu);
+		unsigned long tp_util = div_u64((u64)tp_freq * max_cap,
+						policy->cpuinfo.max_freq);
+		unsigned long scaled_util = (util * 1280) >> SCHED_CAPACITY_SHIFT;
+		unsigned int m_low = READ_ONCE(sugov_ext_target_margin_low[gear]);
+
+		if (scaled_util > tp_util)
+			return max(tp_util, (util * m_high) >> SCHED_CAPACITY_SHIFT);
+		if (scaled_util < tp_util)
+			return min(tp_util, (util * m_low) >> SCHED_CAPACITY_SHIFT);
+		return tp_util;
+	}
+
+	m_high = min_t(unsigned int, sg_policy->am_margin, m_high);
+	return (util * m_high) >> SCHED_CAPACITY_SHIFT;
+}
+#endif
+
+static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost,
+			   unsigned int flags)
+{
+	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
+	unsigned long min, max, util = scx_cpuperf_target(sg_cpu->cpu);
+	struct rq *rq = cpu_rq(sg_cpu->cpu);
+	bool blocked = flags & SUGOV_EXT_BLOCKED;
+	bool idle = sg_policy->extended &&
+		    idle_rq(rq) && !util && !(flags & SCHED_CPUFREQ_IOWAIT);
+
+	if (!scx_switched_all()) {
+		if (!sg_policy->extended)
+			util += cpu_util_cfs_boost(sg_cpu->cpu);
+		else if (!idle && (!blocked || READ_ONCE(rq->cfs.h_nr_runnable)))
+			util += cpu_util_cfs(sg_cpu->cpu);
+	}
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
-	util = max(util, boost);
 	sg_cpu->bw_min = min;
+	if (sg_policy->extended) {
+#ifdef CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT
+		unsigned long actual = sugov_ext_apply_margin(sg_policy, util);
+#else
+		unsigned long actual = (util * sg_policy->am_margin) >>
+				       SCHED_CAPACITY_SHIFT;
+#endif
+
+		/* An empty rq still owes IRQ and reserved DL capacity. */
+		if (idle) {
+			sg_cpu->util = min;
+			return;
+		}
+		actual = max(actual, boost);
+		if (actual < max)
+			max = actual;
+		sg_cpu->util = max(min, max);
+		return;
+	}
+
+	util = max(util, boost);
 	sg_cpu->util = sugov_effective_cpu_perf(sg_cpu->cpu, util, min, max);
 }
 
@@ -334,6 +572,18 @@ static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
  * we enable the boost starting from IOWAIT_BOOST_MIN, which improves energy
  * efficiency by ignoring sporadic wakeups from IO.
  */
+static inline unsigned int sugov_iowait_min(struct sugov_cpu *sg_cpu)
+{
+	return sg_cpu->sg_policy->extended ?
+	       SUGOV_EXT_IOWAIT_BOOST_MIN : IOWAIT_BOOST_MIN;
+}
+
+static inline unsigned int sugov_iowait_max(struct sugov_cpu *sg_cpu)
+{
+	return sg_cpu->sg_policy->extended ?
+	       SUGOV_EXT_IOWAIT_BOOST_MAX : SCHED_CAPACITY_SCALE;
+}
+
 static bool sugov_iowait_reset(struct sugov_cpu *sg_cpu, u64 time,
 			       bool set_iowait_boost)
 {
@@ -343,7 +593,7 @@ static bool sugov_iowait_reset(struct sugov_cpu *sg_cpu, u64 time,
 	if (delta_ns <= TICK_NSEC)
 		return false;
 
-	sg_cpu->iowait_boost = set_iowait_boost ? IOWAIT_BOOST_MIN : 0;
+	sg_cpu->iowait_boost = set_iowait_boost ? sugov_iowait_min(sg_cpu) : 0;
 	sg_cpu->iowait_boost_pending = set_iowait_boost;
 
 	return true;
@@ -385,12 +635,13 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 	/* Double the boost at each request */
 	if (sg_cpu->iowait_boost) {
 		sg_cpu->iowait_boost =
-			min_t(unsigned int, sg_cpu->iowait_boost << 1, SCHED_CAPACITY_SCALE);
+			min_t(unsigned int, sg_cpu->iowait_boost << 1,
+			      sugov_iowait_max(sg_cpu));
 		return;
 	}
 
 	/* First wakeup after IO: start with minimum boost */
-	sg_cpu->iowait_boost = IOWAIT_BOOST_MIN;
+	sg_cpu->iowait_boost = sugov_iowait_min(sg_cpu);
 }
 
 /**
@@ -427,7 +678,7 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 		 * No boost pending; reduce the boost value.
 		 */
 		sg_cpu->iowait_boost >>= 1;
-		if (sg_cpu->iowait_boost < IOWAIT_BOOST_MIN) {
+		if (sg_cpu->iowait_boost < sugov_iowait_min(sg_cpu)) {
 			sg_cpu->iowait_boost = 0;
 			return 0;
 		}
@@ -498,8 +749,11 @@ static inline bool sugov_update_single_common(struct sugov_cpu *sg_cpu,
 	if (!sugov_should_update_freq(sg_cpu->sg_policy, time))
 		return false;
 
+	if (sg_cpu->sg_policy->extended)
+		sugov_ext_update_adaptive_margin(sg_cpu->sg_policy, time);
+
 	boost = sugov_iowait_apply(sg_cpu, time, max_cap);
-	sugov_get_util(sg_cpu, boost);
+	sugov_get_util(sg_cpu, boost, flags);
 
 	return true;
 }
@@ -518,9 +772,11 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
 
-	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
+	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap,
+			       sg_cpu->bw_min, flags);
 
-	if (sugov_hold_freq(sg_cpu) && next_f < sg_policy->next_freq &&
+	if (!sg_policy->extended && sugov_hold_freq(sg_cpu) &&
+	    next_f < sg_policy->next_freq &&
 	    !sg_policy->need_freq_update) {
 		next_f = sg_policy->next_freq;
 
@@ -577,26 +833,44 @@ static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
 	sg_cpu->sg_policy->last_freq_update_time = time;
 }
 
-static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
+static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time,
+					   unsigned int flags)
 {
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned long util = 0, max_cap;
+	unsigned long util = 0, sibling_util = 0, floor = 0, max_cap;
 	unsigned int j;
 
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
 
+	if (sg_policy->extended)
+		sugov_ext_update_adaptive_margin(sg_policy, time);
+
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
 		unsigned long boost;
+		/* Match stock MT6989 6.1 ignore_idle_ctrl: immediately ignore idle sibling CPUs. */
+		if (sg_policy->extended && j != sg_cpu->cpu &&
+		    available_idle_cpu(j))
+			continue;
 
 		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
-		sugov_get_util(j_sg_cpu, boost);
+		sugov_get_util(j_sg_cpu, boost, j == sg_cpu->cpu ? flags : 0);
 
+		if (j != sg_cpu->cpu)
+			sibling_util = max(j_sg_cpu->util, sibling_util);
 		util = max(j_sg_cpu->util, util);
+		floor = max(j_sg_cpu->bw_min, floor);
 	}
 
-	return get_next_freq(sg_policy, util, max_cap);
+	/*
+	 * A sibling entering idle or decaying blocked load must not clamp
+	 * frequency ramp-up driven by an active sibling in the same cluster.
+	 */
+	if ((flags & SUGOV_EXT_BLOCKED) && sibling_util && sibling_util >= util)
+		flags &= ~SUGOV_EXT_BLOCKED;
+
+	return get_next_freq(sg_policy, util, max_cap, floor, flags);
 }
 
 static void
@@ -614,7 +888,7 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 	ignore_dl_rate_limit(sg_cpu);
 
 	if (sugov_should_update_freq(sg_policy, time)) {
-		next_f = sugov_next_freq_shared(sg_cpu, time);
+		next_f = sugov_next_freq_shared(sg_cpu, time, flags);
 
 		if (!sugov_update_next_freq(sg_policy, time, next_f))
 			goto unlock;
@@ -775,31 +1049,6 @@ static const struct kobj_type sugov_ext_tunables_ktype = {
 	.release = &sugov_tunables_free,
 };
 
-static void sugov_ext_init_capacity(struct sugov_policy *sg_policy)
-{
-	struct mt6989_opp_capacity_table table;
-	struct of_phandle_args args;
-	struct device_node *node;
-	unsigned int domain;
-	int ret;
-
-	if (!IS_ENABLED(CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT) ||
-	    !sg_policy->extended)
-		return;
-
-	node = of_get_cpu_node(sg_policy->policy->cpu, NULL);
-	ret = of_parse_phandle_with_args(node, "performance-domains",
-					 "#performance-domain-cells", 0, &args);
-	of_node_put(node);
-	if (ret)
-		return;
-
-	domain = args.args[0];
-	of_node_put(args.np);
-	if (domain < MT6989_NR_DOMAINS && !mt6989_opp_capacity_read(&table))
-		sg_policy->opp_capacity = table.domains[domain];
-}
-
 static struct sugov_policy *sugov_policy_alloc(struct cpufreq_policy *policy)
 {
 	struct sugov_policy *sg_policy;
@@ -927,7 +1176,6 @@ static int sugov_init(struct cpufreq_policy *policy)
 
 	sg_policy->extended = IS_ENABLED(CONFIG_ROTHKO_CPU_FREQ_GOV_SUGOV_EXT) &&
 			      policy->governor == &sugov_ext_gov;
-	sugov_ext_init_capacity(sg_policy);
 
 	mutex_lock(&global_tunables_lock);
 
@@ -951,7 +1199,9 @@ static int sugov_init(struct cpufreq_policy *policy)
 	}
 
 	tunables->rate_limit_us = cpufreq_policy_transition_delay_us(policy);
-	tunables->up_rate_limit_us = tunables->rate_limit_us;
+	tunables->up_rate_limit_us = sg_policy->extended ?
+		max(tunables->rate_limit_us, SUGOV_EXT_DEFAULT_UP_RATE_US) :
+		tunables->rate_limit_us;
 	tunables->down_rate_limit_us = tunables->rate_limit_us;
 
 	policy->governor_data = sg_policy;
@@ -1027,6 +1277,12 @@ static int sugov_start(struct cpufreq_policy *policy)
 	sg_policy->work_in_progress		= false;
 	sg_policy->limits_changed		= false;
 	sg_policy->cached_raw_freq		= 0;
+	sg_policy->am_margin			= SUGOV_EXT_AM_CEILING;
+	sg_policy->am_his[0]			= SUGOV_EXT_AM_CEILING;
+	sg_policy->am_his[1]			= SUGOV_EXT_AM_CEILING;
+	sg_policy->am_his_idx			= 0;
+	sg_policy->am_ramp_up			= 0;
+	sg_policy->am_last_update_ns		= 0;
 
 	sg_policy->need_freq_update = cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS);
 
@@ -1122,6 +1378,137 @@ static struct cpufreq_governor sugov_ext_gov = {
 };
 
 cpufreq_governor_init(sugov_ext_gov);
+
+static unsigned int sugov_ext_margin_to_pct(unsigned int raw)
+{
+	if (raw <= SCHED_CAPACITY_SCALE)
+		return 0;
+	return 100U - (SCHED_CAPACITY_SCALE * 100U) / raw;
+}
+
+static ssize_t sched_turn_point_freq_show(struct kobject *kobj,
+					  struct kobj_attribute *attr,
+					  char *buf)
+{
+	int len = 0;
+	unsigned int i;
+
+	for (i = 0; i < SUGOV_EXT_NR_GEARS; i++)
+		len += sysfs_emit_at(buf, len, "C%u=%lu ", i,
+				     READ_ONCE(sugov_ext_turn_point_freq[i]));
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+static ssize_t sched_turn_point_freq_store(struct kobject *kobj,
+					   struct kobj_attribute *attr,
+					   const char *buf, size_t cnt)
+{
+	int cluster;
+	unsigned long freq;
+
+	if (sscanf(buf, "%d %lu", &cluster, &freq) != 2)
+		return -EINVAL;
+	if (cluster < 0 || cluster >= (int)SUGOV_EXT_NR_GEARS)
+		return -EINVAL;
+	WRITE_ONCE(sugov_ext_turn_point_freq[cluster], freq);
+	return cnt;
+}
+
+static ssize_t sched_target_margin_show(struct kobject *kobj,
+					struct kobj_attribute *attr,
+					char *buf)
+{
+	int len = 0;
+	unsigned int i;
+
+	for (i = 0; i < SUGOV_EXT_NR_GEARS; i++)
+		len += sysfs_emit_at(buf, len, "C%u=%u low:C%u=%u ", i,
+				     sugov_ext_margin_to_pct(READ_ONCE(sugov_ext_target_margin[i])),
+				     i,
+				     sugov_ext_margin_to_pct(READ_ONCE(sugov_ext_target_margin_low[i])));
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+static ssize_t sched_target_margin_store(struct kobject *kobj,
+					 struct kobj_attribute *attr,
+					 const char *buf, size_t cnt)
+{
+	int cluster, margin;
+
+	if (sscanf(buf, "%d %d", &cluster, &margin) != 2)
+		return -EINVAL;
+	if (cluster < 0 || cluster >= (int)SUGOV_EXT_NR_GEARS ||
+	    margin < 0 || margin > 95)
+		return -EINVAL;
+	WRITE_ONCE(sugov_ext_target_margin[cluster],
+		   (SCHED_CAPACITY_SCALE * 100U) / (100U - (unsigned int)margin));
+	return cnt;
+}
+
+static ssize_t sched_target_margin_low_show(struct kobject *kobj,
+					    struct kobj_attribute *attr,
+					    char *buf)
+{
+	return sched_target_margin_show(kobj, attr, buf);
+}
+
+static ssize_t sched_target_margin_low_store(struct kobject *kobj,
+					     struct kobj_attribute *attr,
+					     const char *buf, size_t cnt)
+{
+	int cluster, margin;
+
+	if (sscanf(buf, "%d %d", &cluster, &margin) != 2)
+		return -EINVAL;
+	if (cluster < 0 || cluster >= (int)SUGOV_EXT_NR_GEARS ||
+	    margin < 0 || margin > 95)
+		return -EINVAL;
+	WRITE_ONCE(sugov_ext_target_margin_low[cluster],
+		   (SCHED_CAPACITY_SCALE * 100U) / (100U - (unsigned int)margin));
+	return cnt;
+}
+
+static struct kobj_attribute sched_turn_point_freq_attr =
+	__ATTR(sched_turn_point_freq, 0664, sched_turn_point_freq_show,
+	       sched_turn_point_freq_store);
+static struct kobj_attribute sched_target_margin_attr =
+	__ATTR(sched_target_margin, 0664, sched_target_margin_show,
+	       sched_target_margin_store);
+static struct kobj_attribute sched_target_margin_low_attr =
+	__ATTR(sched_target_margin_low, 0664, sched_target_margin_low_show,
+	       sched_target_margin_low_store);
+
+static struct attribute *sugov_ext_sched_ctl_attrs[] = {
+	&sched_turn_point_freq_attr.attr,
+	&sched_target_margin_attr.attr,
+	&sched_target_margin_low_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group sugov_ext_sched_ctl_group = {
+	.attrs = sugov_ext_sched_ctl_attrs,
+};
+
+static int __init sugov_ext_sched_ctl_init(void)
+{
+	struct device *cpu_root = bus_get_dev_root(&cpu_subsys);
+	struct kobject *kobj;
+	int ret;
+
+	if (!cpu_root)
+		return -ENODEV;
+	kobj = kobject_create_and_add("sched_ctl", &cpu_root->kobj);
+	put_device(cpu_root);
+	if (!kobj)
+		return -ENOMEM;
+	ret = sysfs_create_group(kobj, &sugov_ext_sched_ctl_group);
+	if (ret)
+		kobject_put(kobj);
+	return ret;
+}
+late_initcall(sugov_ext_sched_ctl_init);
 #endif
 
 #ifdef CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL

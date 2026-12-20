@@ -444,8 +444,8 @@ static long port_ccb_ioctl(struct port_t *port, unsigned int cmd, unsigned long 
 			break;
 		}
 		/*user id counts from ccb start*/
-		if (ctrl_info.user_id + SMEM_USER_CCB_START >
-				SMEM_USER_CCB_END) {
+		if (ctrl_info.user_id >
+				SMEM_USER_CCB_END - SMEM_USER_CCB_START) {
 			CCCI_ERROR_LOG(0, TAG,
 				"get ccb ctrl fail: user_id = %d!\n",
 				ctrl_info.user_id);
@@ -626,26 +626,28 @@ static int smem_dev_mmap(struct file *fp, struct vm_area_struct *vma)
 	struct ccci_smem_region *ccb_ctl =
 		ccci_md_get_smem_by_user_id(SMEM_USER_RAW_CCB_CTRL);
 
-	if ((smem_port->addr_phy == 0) || (smem_port->length == 0))
+	if (vma->vm_pgoff != 0 || (vma->vm_flags & VM_EXEC) ||
+	    vma->vm_end <= vma->vm_start)
+		return -EINVAL;
+
+	if (!smem_port || (smem_port->addr_phy == 0) || (smem_port->length == 0))
 		return -EFAULT;
 
-	if (ccb_ctl == NULL)
-		return -EFAULT;
+	len = vma->vm_end - vma->vm_start;
+	if (!PAGE_ALIGNED(len))
+		return -EINVAL;
 
 	switch (port->rx_ch) {
 	case CCCI_CCB_CTRL:
+		if (ccb_ctl == NULL)
+			return -EFAULT;
+		if (!PAGE_ALIGNED(ccb_ctl->base_ap_view_phy))
+			return -EINVAL;
 		CCCI_NORMAL_LOG(0, CHAR,
 			"remap control addr:0x%llx len:%d  map-len:%lu\n",
 			(unsigned long long)ccb_ctl->base_ap_view_phy,
-			ccb_ctl->size, vma->vm_end - vma->vm_start);
-		if (vma->vm_end < vma->vm_start) {
-			CCCI_ERROR_LOG(0, CHAR,
-				"vm_end:%lu < vm_start:%lu request from %s\n",
-				vma->vm_end, vma->vm_start, port->name);
-			return -EINVAL;
-		}
-		len = vma->vm_end - vma->vm_start;
-		if (len > ccb_ctl->size) {
+			ccb_ctl->size, len);
+		if (len > (ccb_ctl->size & ~(PAGE_SIZE - 1))) {
 			CCCI_ERROR_LOG(0, CHAR,
 				"invalid mm size request from %s\n",
 				port->name);
@@ -676,19 +678,14 @@ static int smem_dev_mmap(struct file *fp, struct vm_area_struct *vma)
 		break;
 
 	case CCCI_SMEM_CH:
+		if (!PAGE_ALIGNED(smem_port->addr_phy))
+			return -EINVAL;
 		CCCI_NORMAL_LOG(0, CHAR,
 			"remap addr:0x%llx len:%d  map-len:%lu\n",
 			(unsigned long long)smem_port->addr_phy,
 			smem_port->length,
-			vma->vm_end - vma->vm_start);
-		if (vma->vm_end < vma->vm_start) {
-			CCCI_ERROR_LOG(0, CHAR,
-				"vm_end:%lu < vm_start:%lu request from %s\n",
-				vma->vm_end, vma->vm_start, port->name);
-			return -EINVAL;
-		}
-		len = vma->vm_end - vma->vm_start;
-		if (len > smem_port->length) {
+			len);
+		if (len > (smem_port->length & ~(PAGE_SIZE - 1))) {
 			CCCI_ERROR_LOG(0, CHAR,
 				"invalid mm size request from %s\n",
 				port->name);

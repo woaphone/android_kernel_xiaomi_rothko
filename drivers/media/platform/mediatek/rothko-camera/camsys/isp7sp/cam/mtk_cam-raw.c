@@ -1566,8 +1566,6 @@ static int mtk_raw_pm_suspend_prepare(struct mtk_raw_device *dev)
 
 	dev_dbg(dev->dev, "- %s\n", __func__);
 
-	if (pm_runtime_suspended(dev->dev))
-		return 0;
 
 	/* Disable ISP's view finder and wait for TG idle */
 	dev_dbg(dev->dev, "cam suspend, disable VF\n");
@@ -1597,8 +1595,8 @@ static int mtk_raw_pm_post_suspend(struct mtk_raw_device *dev)
 
 	dev_dbg(dev->dev, "- %s\n", __func__);
 
-	if (pm_runtime_suspended(dev->dev))
-		return 0;
+	/* pm_runtime_force_suspend() disabled runtime PM;
+	 * force_resume must run even when suspended. */
 
 	/* Force ISP HW to resume */
 	ret = pm_runtime_force_resume(dev->dev);
@@ -2077,8 +2075,6 @@ static int mtk_yuv_pm_suspend_prepare(struct mtk_yuv_device *dev)
 {
 	int ret;
 
-	if (pm_runtime_suspended(dev->dev))
-		return 0;
 
 	/* Force ISP HW to idle */
 	ret = pm_runtime_force_suspend(dev->dev);
@@ -2089,8 +2085,8 @@ static int mtk_yuv_pm_post_suspend(struct mtk_yuv_device *dev)
 {
 	int ret;
 
-	if (pm_runtime_suspended(dev->dev))
-		return 0;
+	/* pm_runtime_force_suspend() disabled runtime PM;
+	 * force_resume must run even when suspended. */
 
 	/* Force ISP HW to resume */
 	ret = pm_runtime_force_resume(dev->dev);
@@ -2619,8 +2615,6 @@ static int mtk_rms_pm_suspend_prepare(struct mtk_rms_device *dev)
 {
 	int ret;
 
-	if (pm_runtime_suspended(dev->dev))
-		return 0;
 
 	/* Force ISP HW to idle */
 	ret = pm_runtime_force_suspend(dev->dev);
@@ -2631,8 +2625,8 @@ static int mtk_rms_pm_post_suspend(struct mtk_rms_device *dev)
 {
 	int ret;
 
-	if (pm_runtime_suspended(dev->dev))
-		return 0;
+	/* pm_runtime_force_suspend() disabled runtime PM;
+	 * force_resume must run even when suspended. */
 
 	/* Force ISP HW to resume */
 	ret = pm_runtime_force_resume(dev->dev);
