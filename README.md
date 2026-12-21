@@ -139,7 +139,14 @@ tools/bazel run --config=fast --jobs=8 --lto=none \
   //common:rothko_dist -- --destdir="$PWD/out/rothko/dist-6.18.66-v49"
 ```
 
-> 公开源码树已移除本地专有固件（`common/firmware/rothko/`），原始 ACK 补丁规范保留在 [README-ACK.md](README-ACK.md)。
+> 公开源码树按开源规范不包含 7 个闭源专有二进制固件（`*.bin` 已被 `.gitignore` 忽略，仓库仅保留 `wifi.cfg` / `txpowerctrl.cfg` / `lib3a.ccu_dummy` / `remoteproc_scp` 4 个配置）。如需从零编译，请从本机 `/vendor/firmware/`（或官方线刷包 `vendor.img`）提取以下 7 个文件放入 `common/firmware/rothko/`（合计约 3.1 MB）：
+> - `mali_csffw.bin`（Mali GPU CSF 固件）
+> - `WIFI_MT6639_PATCH_MCU_dx3_1_hdr.bin`、`WIFI_RAM_CODE_MT6639_dx3_1.bin`（MT6639 Wi-Fi 固件）
+> - `BT_RAM_CODE_MT6639_dx3_1_hdr.bin`（MT6639 蓝牙固件）
+> - `aw882xx_acf.bin`（AW882xx 功放音频配置）
+> - `aw8697_haptic.bin`、`aw8697_rtp_1.bin`（线性马达震动固件）
+>
+> 原始 ACK 补丁规范保留在 [README-ACK.md](README-ACK.md)。
 
 ---
 
