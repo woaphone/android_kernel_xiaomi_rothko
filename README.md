@@ -1,7 +1,7 @@
 # Redmi K70 Ultra（rothko / MT6989 / 天玑 9300+）Linux 6.18.66 完整单内核移植
 
-> **跨五个大版本、零官方 6.18 源码、历经 278 轮构建交付 / 150 个 AK3 实机包 / 49 轮 v1→v49 系统级打磨**
-> 把一台原厂死锁在 **Linux 6.1 + 530 个闭源 vendor 模块** 的联发科旗舰芯片（天玑 9300+ / MT6989），完整拉起至 **Android 17（HyperOS 4.0）+ Linux 6.18.66 单内核主力日用**。
+> **从零开始、跨五个大版本（6.1 → 6.18）、零官方 6.18 源码、历经 30 天 / 278 个构建交付 / 150 个 AK3 实机包 / 49 轮 v1→v49 系统级打磨**
+> 把一台原厂死锁在 **Linux 6.1 + 530 个闭源 vendor 模块** 的联发科旗舰芯片（天玑 9300+ / MT6989），从最初的“黑屏无日志 TF-A 崩死”，一步步硬生生推到 **Android 17（HyperOS 4.0）+ Linux 6.18.66 单内核主力日用**。
 
 - **最终收官版本**：**v49**（2026-12-21）
 - **标准内核发布串**：`6.18.66-android17-6-g841e14e62023-ab17127459-woaphone-4k`
@@ -10,51 +10,44 @@
 - **实机验证系统**：官方 HyperOS 4.0 / Android 17（`OS4.0.2.0.XNNCNXM`）与 HyperOS 3 / Android 16，**SELinux `Enforcing` 完整生效**
 - **交付形态**：**单包 AnyKernel3**（内置全套平台驱动，无需刷写 `vendor_boot` / `vendor_dlkm`），`Module.symvers`（22,245 项）ABI 稳定兼容外置模块
 
-> **必读文档导航**：
+> **文档导航**：
 > - **[最终收官文档-rothko-6.18.66-v49.md](最终收官文档-rothko-6.18.66-v49.md)** —— 全周期移植总结、红线铁律、编译验收规范
 > - **[历史文档/20261221-rothko-6.18.66-v49终极体检与v45至v49功耗优化实锤报告.md](历史文档/20261221-rothko-6.18.66-v49终极体检与v45至v49功耗优化实锤报告.md)** —— v45→v49 功耗与调度实锤数据 + v49 实机终极缺陷审计
-> - **[历史文档/](历史文档/README.md)** —— 全部 32 份历史移植、反汇编审计、交接与跨版本通用教程归档
+> - **[历史文档/MTK内核从零开始高版本移植超级完整通用教程.md](历史文档/MTK内核从零开始高版本移植超级完整通用教程.md)** —— MTK 平台跨大版本移植完整方法论
+> - **[历史文档/](历史文档/README.md)** —— 全部 33 份历史移植、反汇编审计、交接与排障文档归档
 
 ---
 
 ## 为什么这件事极具含金量？
 
-在联发科旗舰平台上做跨 5 个大版本内核升级（**6.1 → 6.18**），不是“换个源码编个 `Image`”那么简单：
-- 原厂只有 **Linux 6.1.162** 与 **530 个高度耦合的 `vendor_dlkm` / `vendor_boot` 闭源 `.ko`**，不存在任何官方 6.18 BSP；
-- 天玑 9300+（MT6989）涉及 **TF-A / BL31、GenieZone EL2、VCP / SCP / SSPM / MCUPM 多协处理器邮箱、双 PMIF、双电荷泵 120W 私有协议、Mali R44P1 + GPUEB + SLBC、N12 面板 + VIS 独显、MT6639 Wi-Fi 7 + PCIe Gen3 + UARTHUB、CCCI 5G Modem、MiTEE FF-A & TUI** 等数十个高度私有的硬件子系统；
-- 并且还要**不改官方 ROM、不改 `vendor_boot`、不关 SELinux**，单靠一个 `boot` 分区内核直接扛起 HyperOS 4.0（Android 17）完整日用、高刷、120W 快充与超低功耗。
+在联发科旗舰平台上做跨 5 个大版本内核升级（**Linux 6.1 → 6.18**），不是“套个 defconfig 编出 Image”那么简单：
+- 原厂只有 **Linux 6.1.162** 与 **530 个高度耦合的闭源 `vendor_dlkm` / `vendor_boot` `.ko`**，全球没有任何官方 6.18 BSP；
+- 天玑 9300+（MT6989）内部牵扯 **TF-A / BL31、GenieZone EL2、VCP / SCP / SSPM / MCUPM 多协处理器邮箱、双 PMIF、SC858x 双电荷泵 120W 私有协议、Mali R44P1 + GPUEB + SLBC、N12 面板 + VIS 独显、MT6639 Wi-Fi 7 + PCIe Gen3 + UARTHUB、CCCI 5G Modem、MiTEE FF-A & TUI** 等数十个高度私有硬件子系统；
+- 并且最终目标是在**不改官方 ROM、不改 `vendor_boot`、不关 SELinux** 的苛刻条件下，单靠一个 `boot` 分区单内核完整跑通 HyperOS 4.0（Android 17）高刷、120W 澎湃秒充、全外设、深度休眠与超低功耗。
 
 ---
 
 ## 经历了哪些地狱级攻坚，才换来今天的成果？
 
-这 30 天里，本仓库背后的每一项“看起来理所当然能用的功能”，都是靠 **expdb 内存尸体取证、ramoops/pstore 锁死现场抓取、原厂 6.1 `.ko` 逐行 ARM64 反汇编、ftrace 微秒级追踪** 硬生生啃下来的：
+这 30 天里，本仓库背后的每一项“看起来理所当然能用的功能”，都是靠 **`expdb` 内存尸体取证、`ramoops/pstore` 硬锁死现场抓取、原厂 6.1 `.ko` 逐行 ARM64 反汇编、`ftrace` 微秒级追凶** 一步一步啃下来的：
 
-### 1. 从黑屏无日志 TF-A 崩死到单内核直启 Android 17（6.18.33 → 6.18.66）
-- **首次点亮之战**：早期连串口和 `console` 都没有，直接从手机拉回 `expdb` 解析出 TF-A Type 9 异常，逐个补齐 MT6989 时钟树、双 PMIF、PMIC/Regulator、DVFSRC、UFS-PHY、I2C/SPI、Tinysys/SCMI 与 `ramoops` 传统物理内存布局（`0x48090000`），才第一次跑出完整内核启动日志。
-- **双模式虚拟化兼容**：攻克 **NoGZ EL2 VHE** 与 **原厂 GenieZone EL1** 双模式 GPU SMMU 一致性队列挂死问题（`arm-smmu-v3.c` 按 `is_kernel_in_hyp_mode()` 动态分流），同一份内核兼容双启动环境。
-- **Android 17 一阶段 `/init` + SELinux `Enforcing` 破局**：针对 Android 17 强制校验 `vendor_boot` 内 6.1 模块导致 panic，在 `kernel/module/main.c` 精确拦截 `6.1.*-android14-*` 返回 `-EEXIST`；自研 `CONFIG_SECURITY_SELINUX_ROTHKO_COMPAT` 桥接 Android 14 vendor 策略与 Android 17 平台策略，实现 **SELinux `Enforcing` 零关键 AVC 满血启动**。
+### 1. 破冰启蒙：从黑屏无日志 TF-A 崩死，一路打通整机第一/第二屏（2026-11-22 ~ 11-25）
+- **盲启破局**：第一版 `Android15-6.18.33首次启动测试`（2026-11-22）连串口和 console 都没有，直接刷机失败拉回 `expdb`，从 33,784 行 `expdb-strings` 里揪出 TF-A Type 9 异常；连续攻克 GenieZone 启动交接、MT6989 时钟树、双 PMIF/PMIC/Regulator、DVFSRC、UFS-PHY、I2C/SPI、Tinysys/SCMI 与 `ramoops` 传统物理地址（`0x48090000`），**首次在真机跑出 `Linux 6.18.33-android17-6` 内核日志**。
+- **48 小时连闯 30 关点亮全机**：11 月 23–25 日连续 40+ 轮实机验证，逐个打穿 SMMU 生命周期、USB0 解耦 VCP、CMDQ、N12/VIS 面板、DRM-PQ、MML 拓扑、Mali GPU L2 握手（`79b3acb5`）、MiTEE RPC 与 KeyMint 会话（`886242cd` / `9f823735`）、Trusty/CCCI 柔性数组（`4d99cab5` / `07cc9213`）、SCP/CHRE 通信（`292c03b6`）、VENC/MDP/音频（`3875c210`）、Goodix 坐标读回与 MT6639 WLAN 校准（`d4ed6f7d` / `146f5b11`），**最终实现“第二屏联合点亮 → 完整进桌面 → 全外设在线”**。
 
-### 2. 显示、GPU、相机、听筒与 120W 澎湃秒充全链条打通
-- **120W 双电荷泵快充**：逐寄存器核对 SC858x 主从芯片状态机、OTG 互斥保护与 5V 交接期 300ms 轮询（解决 10 秒慢轮询卡死 ~1.1A 顽疾），实现原厂级 4:1 双 CP PPS 澎湃秒充。
-- **N12 高刷显示 + GPU 全套原厂能效**：啃透 CMDQ 邮箱、MML 共享映射、DPTX PHY、N12 165Hz 替换 144Hz 档位与顶部横线闪屏回归排查；补齐 Mali MGMM / GPU_BM_2 / SLBC / SWPM / PMU / LTR，实现实机 GPU 空载下探 **OPP42（26MHz）且 `PowerCount/MTCMOS/BUCK = 0` 完整断电**。
-- **相机与听筒出声**：修通前置 OV20B 按 DT 电压使能供电轨、相机 Watchdog 分配失败永久等待死锁；对照原厂 `audio_device.xml` 找回 MT6681 听筒 `RCV Mux`（`Voice Playback -> DACL`）彻底恢复通话听筒。
-- **s2idle 深睡与 Wi-Fi 7 不断网**：修完唤醒后 Wi-Fi/BT 整芯复位（PCIe Gen3 `ACTIVE_WAKEUP` + MSI 保存恢复 + AER 恢复）、USB 休眠不断连、UARTHUB 波特率恢复与触控 `palm_sensor` 空指针。
+### 2. 硬核拉满：10 轮死磕 120W 双电荷泵、NoGZ VHE、屏下指纹与 253 模块拆分（2026-11-26 ~ 12-03）
+- **10 连迭代攻克 120W 澎湃秒充**：从 `00d24c9f` 首次开启双泵直充起，历经 TSBAT 修复（`803e061e`）、双泵稳压（`e8fe304d`）、启动调压（`4dc488a9`）、启泵初始化（`c5431e34`）、55W 显示与 UV32（`bd3b8e1c`）、带载反馈（`18e3ca6b`）、双泵 2.7A/2.9A 带载（`260aefbc` / `e2d6ae6f`）、状态栏修复（`f5e80dbf`），直到 `9b485e15` 正式打通 **SC858x 4:1 双电荷泵 120W 私有快充协议**。
+- **NoGZ EL2 VHE + 屏下指纹 + 手电筒 PPB + 165Hz + SELinux Enforcing**：攻克 NoGZ EL2 VHE 启动（`e08fd58e`）、N12 165Hz 高刷（`09b97865` / `e5875592`）、手电筒 PPB 真实电池功率预算（`56826508`）、亮屏/息屏屏下指纹与 AOD（`4e06dfcd` / `af5f9f8a` / `eb669372`）、内置 KernelSU + ReKernel-X、`SELinux Enforcing` 兼容（`91d075f5`），并同步完成了 **GKI 纯净基础核 + 253 个主板驱动全量模块化四分区拆分实验（`ece4470e5`）**。
 
-### 3. 巅峰收官：v45 → v49 功耗与调度极限压榨（实机数据实锤）
-这是整个项目最惊艳的收尾五连击——**靠反汇编原厂模块 + pstore 硬锁死破案 + ftrace 逐微秒追凶，把功耗和无效升频彻底打穿**：
+### 3. 跃迁 6.18.66：单内核直启 Android 17、双模式 SMMU、s2idle 与听筒全通（2026-12-04 ~ 12-13）
+- **Android 17（HyperOS 4.0）单内核直启**：升级至 ACK `android17-6.18-lts` **6.18.66**（`007b3119`），在 `kernel/module/main.c` 精确拦截 `vendor_boot` 内 6.1 模块返回 `-EEXIST`（`2b47b6bd`），自研 `CONFIG_SECURITY_SELINUX_ROTHKO_COMPAT` 桥接 Android 14 vendor 与 Android 17 平台策略（`7355fc86`），无需改动官方系统即可 SELinux `Enforcing` 满血启动。
+- **硬骨头逐个清零**：攻克 **NoGZ EL2 / 原厂 GZ EL1 双模式 GPU SMMU**（`793f4709`）、MT6681 听筒 `RCV Mux` 恢复通话出声（`e88bf0aa`）、s2idle 深睡与 PCIe MSI/`ACTIVE_WAKEUP`/AER/USB 唤醒不断连（`a2f26cea` / `7e9d1ba3` / `6b15088a`）、前置 OV20B 供电轨、相机 Watchdog 永久等待死锁（`d5d50280`）、ZRAM/Swap 稳定性与顶部横线闪屏回溯锁定无闪屏基线（`82caaf51` / `ffecdaef`），至 **v32（`660b5ae4`）** 冻结稳定基线。
 
-1. **1:1 移植原厂 `lpm-gov-MHSP` 休眠调度器（v45 → v46）**
-   - 完整反汇编原厂 `lpm-gov-MHSP.ko` 全部 12 个函数并移植到 6.18；
-   - v45 首次上机黑屏后，从 `console-ramoops-0`（262KB）铁证锁定 `CPU0 hard LOCKUP`，逐条核对原厂 `gov_select` 汇编（`cmp x0, #0x1f5; ccmp x19, x8, #0x2, hs; b.hi`）查明是移植时把 `std <= 500 || avg > 6 * std` 误写成 `&&`；v46 修复后一次点亮，`lpm_gov_mhsp` 全面接管，`mcusysoff` / `system-vcore` 深层休眠全线激活，功耗断崖式下跌。
-2. **保留 Scene 调度的同时彻底消除 6000+ 行/分钟日志风暴（v45 → v48）**
-   - 针对 Scene `powercfg.sh` bind-mount 导致 PowerHAL 疯狂报错刷屏，在 `powerhal_cpu_ctrl.c` 静默吸收多频点串且零破坏 Scene 调度；
-   - 顺手清理 PSCI、Wi-Fi `halDumpMsduReportStats` 与 DRM/VCP/MMDVFS 11 处高频刷屏（8 分钟直接砍掉 **5,700+ 行无用 dmesg** 与 **577 次无谓硬件 fmeter 测频**），让 `dmesg` 从 `0.000000` 保持纯净。
-3. **`sugov_ext` 原厂反汇编深审与实机反证（v47 → v48）**
-   - 反汇编原厂 `cpufreq_sugov_ext.ko` / `scheduler.ko` / `metis.ko`，通过 v47 实机反证了“250us 绕过 `down_rate_limit_us` 引发 801 次/秒锯齿切频”与“单开非线性 FIE 撕裂 6.18 主线线性 EM 导致任务误推超大核”，在 v48 精准收口保留 `am_ramp_up` 修复与空闲兄弟核 `iowait_boost` 衰减。
-4. **终极一击：抓出 250 个后台子线程永久卡死 `uclamp.min = 614`（v49）**
-   - 通过 5 秒实机采样反算精准频点（`2850×614/803 = 2200MHz`、`3400×614/1024 = 2100MHz`）并全机扫描 7000+ 线程，揪出 HyperOS 启动加速未设 `SCHED_FLAG_RESET_ON_FORK` 导致桌面（80）、SystemUI（76）、QQ（73）等 **250 个后台子线程终身残留 `uclamp.min = 614`**，被 EAS 强塞进中核/超大核一秒轰炸 311 次；
-   - 在 `kernel/sched/core.c` `uclamp_fork()` 实施 `fair_policy && user_defined && value > 256` 精准拦截，**100% 保留 `surfaceflinger`/`composer` 地板与所有运行期主动 `sched_setattr()` boost**。
+### 4. 巅峰收官：原厂全对齐 + v45→v49 功耗与调频终极压榨（2026-12-15 ~ 12-21）
+- **原厂 GPU / 调度生态补齐（v38 → v44）**：补齐 Mali SLC / MGMM / GPU_BM_2 / SWPM / PMU / LTR 与 Metis / FPSGO / `mtk_core_ctl` / XGF，实现实机 GPU 空载下探 **OPP42（26MHz）且 `PowerCount/MTCMOS/BUCK = 0` 完整断电**。
+- **1:1 移植原厂 `lpm-gov-MHSP`（v45 → v46）**：完整反汇编原厂 `lpm-gov-MHSP.ko` 全部 12 个函数；v45 首刷黑屏后从 `console-ramoops-0`（262KB）实锤 `CPU0 hard LOCKUP`，对照原厂 `gov_select` 汇编（`cmp x0, #0x1f5; ccmp x19, x8, #0x2, hs; b.hi`）锁定 `std <= 500 || avg > 6 * std` 误抄为 `&&` 的根因；v46 修复后一次点亮，`mcusysoff` / `system-vcore` 深层休眠全线生效，功耗暴跌。
+- **全链路高频刷屏静音 + `sugov_ext` 实机反证收口（v45 → v48）**：保留 Scene 调度的同时在 `powerhal_cpu_ctrl.c` 静默吸收 Scene bind-mount 写入（消灭 6000+ PowerHAL 刷屏），清掉 PSCI、Wi-Fi 与 DRM/VCP/MMDVFS 11 处高频日志（8 分钟砍掉 **5,700+ 行刷屏与 577 次无谓 VCP fmeter 硬件测频**）；经 v47 实机反证“250us 绕过 `down_rate_limit_us` 引发 801 次/秒锯齿切频”与“单开非线性 FIE 撕裂主线线性 EM”，在 v48 精准收口。
+- **终极一击：清除 250 个后台子线程永久卡死 `uclamp.min = 614`（v49）**：通过 5 秒实机采样反算频点（`2200MHz` / `2100MHz`）并全机扫描 7000+ 线程，实锤 HyperOS 启动加速未设 `SCHED_FLAG_RESET_ON_FORK` 导致桌面（80）、SystemUI（76）、QQ（73）等 **250 个后台子线程终身残留 `614`**、一秒轰炸超大核 311 次；在 `kernel/sched/core.c` `uclamp_fork()` 实施 `fair_policy && user_defined && value > 256` 精准过滤，**100% 保留 `surfaceflinger`/`composer` 地板与全部运行期主动 `sched_setattr()` boost**。
 
 #### v48 → v49 实机硬核数据对比（同口径开机 ~2 分钟实测）
 
@@ -71,42 +64,58 @@
 
 ---
 
-## 历史里程碑 Build ID 演进墙（全部真实可核验）
+## 完整历史里程碑 Build ID 演进墙（2026-11-22 → 2026-12-21）
 
-> 项目累计产出 **278 个构建交付目录、150 个 AK3 实机包**，以下按时间线记录最具代表性的关键里程碑 Build ID：
+> 项目从第一天盲启起累计产出 **278 个构建交付目录、150 个 AK3 实机包**（部分最早期镜像已本地清理，全部 Build ID 均溯源核验自早期交付目录、交接档案与 Git 历史）：
 
-### 阶段一：6.18.33 从零首启与基础外设点亮（2026-11-22 ~ 12-03）
-| 里程碑版本 | Build ID | 核心突破 |
-|---|---|---|
-| 120W 私有协议首通 | `9b485e15` | 接入双电荷泵 120W 私有快充协议 |
-| 144Hz/双击/充电/OTG/耳机全修 | `42920a6f` / `57151326` | 面板高刷、双击唤醒、充电、OTG 与 USB 耳机全通 |
-| 显示绿帧修复 | `f09204d9` / `be76141d` | 修复 DRM 显示绿帧异常 |
-| 相机对焦与 FT3683/Goodix 触控 | `19b96a0e` / `870f7333` | 补齐 GKI 偏移、相机对焦与触控屏驱动 |
-| SIH6887 原厂震动与 VIS 独显 | `bb6a5cff` / `c2a5f4b6` | 恢复原厂触感震动与 VIS 独显链路 |
-| Android 14–17 通用与 SELinux 兼容 | `91d075f5` / `ee36449e` / `ab2902c5` | 跨版本 SELinux 与 Recovery 兼容 |
-| 6.18.33 最终发布基线 | `bf212aa0` / `241582d6` / `325e3ea4` | 6.18.33 阶段收官基线 |
+### 阶段零：6.18.33 从零盲启、点亮第二屏与全外设打通（2026-11-22 ~ 11-25）
+| 日期 | 里程碑版本 | Build ID | 核心突破 |
+|---|---|---|---|
+| 11-22 | 首次启动测试 & GenieZone 修复 | `第六轮 dist`（`Image.lz4` 21,567,557 B） | `expdb` 破局 TF-A Type 9 崩死，**首次跑出 `Linux 6.18.33-android17-6` 内核日志** |
+| 11-22 | SMMU / APU-SMMU / GPUFREQ / VCP-AO | 早期 `boot.img` 序列 | 连续修复 SMMU 生命周期、背光柔性数组与 VCP-AO 启动依赖 |
+| 11-23 | USB0 解耦 VCP & N12-VIS 首次接入 | `035b8a1c` / `26bb0043` / `28dc178f` | 打通 USB/ADB 通信、动态 4MiB 日志、VIS 探测与 DRM-PQ 初始化 |
+| 11-23 | MiTEE + Mali GPU L2 握手 + HWC | `5dbd759f` / `feb59752` / `886242cd` / `801b41d2` / `79b3acb5` / `9f823735` | 打通 FF-A/MiTEE RPC、KeyMint 会话与 Mali GPU L2 硬件握手 |
+| 11-23 | **第二屏点亮 & 启动闭环 & CCCI/Trusty** | `a03b9edb` / `fce01b6c` / `07a03ba3` / `7472fa15` / `30bfc977` / `4d99cab5` / `07cc9213` | 恢复 MML 拓扑、**第二屏联合点亮与完整启动闭环**、修复 Trusty/CCCI 柔性数组 |
+| 11-24 | MiTEE 端点 + SCP/CHRE + 音频/硬解/相机 | `7ca09ab6` / `150e2d2c` / `292c03b6` / `71895747` / `43cb5d6d` / `24e50fb2` / `3875c210` | 200MiB pstore 取证、SCP/CHRE 传感器通信、VENC/VIS/音频/相机与 MML 联调 |
+| 11-24 | N12 面板/护眼 + 充电 + WLAN 校准 | `d7c3cebd` / `58bce442` / `10d43ab0` / `b0957fbe` / `adea8f2a` / `18ce5bca` / `d4ed6f7d` | Goodix 坐标读回、N12 复亮、Codec2-MDP、小米 USB 充电上报与 MT6639 校准 |
+| 11-25 | WLAN 统一边界 + **内置 KernelSU** + CPU 深态 | `146f5b11` / `12f219de` / `121442d8` / `aab8aed9` / `02aa933a` / `9e79c0d7` / `827545cd` / `7b378bd0` | 首次内置 KernelSU、打通 CPU 三簇全频点、快切、蓝牙/Doze 与运行态深态初始化 |
 
-### 阶段二：升级 6.18.66、直启 Android 17 与全子系统攻坚（2026-12-04 ~ 12-11）
-| 里程碑版本 | Build ID | 核心突破 |
-|---|---|---|
-| 6.18.66 初始合入与日用修复 | `007b3119` / `e4342704` | 升级至 ACK `android17-6.18-lts` 6.18.66 |
-| 双模式 GPU SMMU + 听筒路由 | `793f4709` / `e88bf0aa` / `c38c075a` | NoGZ EL2 / GZ EL1 双兼容 SMMU、MT6681 听筒出声、VIS 修复 |
-| Android 17 单内核直启 + SELinux | `2b47b6bd` / `7355fc86` | 6.1 模块 `-EEXIST` 兼容、SELinux 策略桥接、标准 GKI 版本串 |
-| PCIe / MSI / UARTHUB / s2idle 深睡 | `a2f26cea` / `51b14a4a` / `7e9d1ba3` / `e5255639` | 攻克 s2idle 唤醒 SError、Wi-Fi 复位与 USB 断连 |
-| 调速器基线 + 小米 BPF + 相机 Watchdog | `2b55cb1a` / `7120755b` / `d5d50280` | `sugov_ext` 低负载降频、`MiuiMmPerf` BPF 兼容、相机 Watchdog 死锁修复 |
-| 185Hz 高刷 + APUSYS + WLAN 控制权修复 | `dd818be9` / `7080ecbf` / `92f05897` / `429b6731` | 185Hz 实验、APUSYS 移植与 WLAN 挂起同步 |
+### 阶段一：NoGZ VHE、屏下指纹、十连迭代 120W 双泵与首次公开（2026-11-26 ~ 11-28）
+| 日期 | 里程碑版本 | Build ID | 核心突破 |
+|---|---|---|---|
+| 11-26 | DDR 联动 + 手电筒 PPB + **首个 GitHub Release** | `e36d91b6` / `543bfb70` / `680c3390` / `56826508` / `69742cc9` | DDR 升档监控、WLAN 息屏恢复、手电筒真实电池预算、发布 `ack-6.18.33-69742cc9` |
+| 11-26 | **屏下指纹硬件接入 + NoGZ EL2 VHE + N12 高刷** | `4e06dfcd` / `f94c6e77` / `3a8c629f` / `e08fd58e` / `252c886d` / `09b97865` | 攻克 NoGZ EL2 VHE 启动、MiTEE 顺序、屏下指纹硬件与 N12 高刷测试 |
+| 11-27 | 亮屏/息屏指纹 + AOD + 兼容命名 | `e28d17be` / `05c98adb` / `1d3df46a` / `af5f9f8a` / `287b8bd5` / `eb669372` / `1307336b` | 亮屏/息屏指纹与 AOD 全通、Recovery DVFSRC 修复、公开 `fb56a9de` |
+| 11-27 ~ 28 | **十连迭代攻克 SC858x 120W 双电荷泵** | `00d24c9f` → `803e061e` → `e8fe304d` → `4dc488a9` → `c5431e34` → `bd3b8e1c` → `18e3ca6b` → `260aefbc` → `f5e80dbf` → `e2d6ae6f` → **`9b485e15`** | 从 4:1 首通、TSBAT/稳压/启泵、55W/2.9A 带载一路干通 **120W 私有协议**（发布 `ack-6.18.33-9b485e15`） |
+| 11-28 | GKI 四分区全量 253 模块拆分实验 | `ece4470e5` / `b21fedf2` / `80ccd1f8` | 完成 GKI 纯净核 + 253 个 MT6989 主板驱动全量模块化与自定义 AVB 签名实验 |
 
-### 阶段三：v5 → v32 全面审计、回归排查与基线冻结（2026-12-10 ~ 12-13）
+### 阶段二：165Hz、ReKernel-X、SELinux Enforcing 与 6.18.33 收官（2026-11-29 ~ 12-03）
+| 日期 | 里程碑版本 | Build ID | 核心突破 |
+|---|---|---|---|
+| 11-29 ~ 30 | 165Hz + ReKernel-X + PPS 恒压收尾 + LPM | `e5875592` / `48dcc71d` / `bce1e990` / `79e797ce` / `8102a76c` / `6ed072a0` / `066c1b65` / `1d0ff187` / `87a79983` | 接入 165Hz 与 ReKernel-X、优化 PPS 恒压收尾、同步 120W/KSU/MTP（同期并线探索 7.3） |
+| 12-01 ~ 02 | **SELinux Enforcing** + 0b 屏/FT3683 + 震动/VIS | `961da5a8` / `91d075f5` / `870f7333` / `c2a5f4b6` / `bb6a5cff` / `19b96a0e` | 实现 SELinux Enforcing、修复 GKI 结构体偏移、相机对焦、SIH6887 原厂震动与 VIS |
+| 12-02 ~ 03 | 6.18.33 阶段收官发布 | `42920a6f` / `57151326` / `bf212aa0` / `325e3ea4` / `3756fd24` / `241582d6` / `f09204d9` / `ab2902c5` | 144Hz/双击/充电/OTG/USB 耳机/绿帧全修，冻结 6.18.33 阶段最终基线 |
+
+### 阶段三：跃迁 ACK 6.18.66、直启 Android 17 与全子系统攻坚（2026-12-04 ~ 12-09）
+| 日期 | 里程碑版本 | Build ID | 核心突破 |
+|---|---|---|---|
+| 12-04 ~ 05 | **升级 ACK 6.18.66** + 相机/日用合入 | `007b3119` / `e4342704` / `2be535c4` / `25059458` / `c486d033`（+ LKM 实验 `f051e97f`） | 正式迁移至 ACK `android17-6.18-lts` 6.18.66，补齐 USB 角色与前置 OV20B 供电 |
+| 12-06 | 双模式 SMMU + s2idle/PCIe/UARTHUB + **听筒恢复** | `6b144eb1` / `9922a44b` / `3d7750f5` / `c1a7d970` / `51b14a4a` / `de095921` / `2bfb6b66` / `a2f26cea` / `793f4709` / `c38c075a` / `e88bf0aa` | 攻克 NoGZ/GZ 双模式 SMMU、PCIe MSI/UARTHUB 休眠唤醒、USB 断连与 MT6681 听筒出声 |
+| 12-07 | **Android 17 单内核直启 + SELinux 桥接** | `2b47b6bd` / `7355fc86` | 6.1 模块 `-EEXIST` 兼容、SELinux 策略桥接、标准 Android 17 GKI 发布串 |
+| 12-08 | 调速器基线 + 小米 BPF + 相机 Watchdog | `2b55cb1a` / `7120755b` / `d5d50280` | `sugov_ext` 低负载降频、`MiuiMmPerf` BPF 兼容、相机 Watchdog 永久等待修复 |
+| 12-09 | 185Hz + APUSYS + s2idle SError + WLAN 控制权 | `dd818be9` / `7e9d1ba3` / `e5255639` / `7080ecbf` / `219eeab0` / `0ef027b5` / `bcf9d299` / `92f05897` / `c1e3eb5f` / `a253f96f` | 185Hz 实验、APUSYS 移植、s2idle 唤醒 SError/MMINFRA 与 WLAN 控制权崩溃修复 |
+
+### 阶段四：v3 → v32 系统级深审、回归排查与基线冻结（2026-12-10 ~ 12-13）
 | 版本 | Build ID | 核心改动 |
 |---|---|---|
-| v5 – v10 | `a2865a2e` / `0c49d457` / `91b728aa` / `66f97e02` / `e77fe235` / `c73a3102` | PCIe 低功耗域、视频解码/OTG、分档调频、开机亮度交接 |
-| v11 – v15 | `296606b0` / `904dd19a` / `0356520f` / `c2ae3787` / `1da2274e` | 全量缺陷审计、掉帧回退验证、Scene 限频、夜间断网修复 |
+| v3 – v10 | `768b20ee` / `429b6731` / `a2865a2e` / `0c49d457` / `91b728aa` / `66f97e02` / `e77fe235` / `c73a3102` | WLAN 挂起同步、PCIe 低功耗域、视频解码/OTG、分档调频、开机亮度交接 |
+| v11 – v15 | `296606b0` / `904dd19a` / `0356520f` / `c2ae3787` / `1da2274e` | 全量缺陷审计、v12 掉帧对照回退、Scene 限频、夜间断网无线修复 |
 | v16 – v19 | `0d38afe8` / `5baacc6c` / `2b25d660` / `5c62ee29` | 稳压防重启、0b 屏指纹与小米节点、VOW AFE 热重启、ZRAM/通话全修 |
 | v20 – v25 | `8cb2d03a` / `19e182fc` / `da0b4feb` / `feb01a44` / `423c8f00` / `b5190c8e` | Wi-Fi 卡死与变色、OTG/相机电源、全量对照原厂修复 |
 | v26 – v29 | `82caaf51` / `44f59e0e` / `9aa126c2` / `ffecdaef` | 恢复 v26 干净无闪屏显示基线 + 稳定 120W 双泵快充 |
 | v30 – v32 | `77f2983f` / `6b15088a` / `660b5ae4` | `sugov_ext` 三条红线固化、睡眠 Wi-Fi AER 修复、v32 冻结基线 |
 
-### 阶段四：v33 → v49 原厂深度对齐与终极功耗巅峰收官（2026-12-15 ~ 12-21）
+### 阶段五：v33 → v49 原厂深度对齐与终极功耗巅峰收官（2026-12-15 ~ 12-21）
 | 版本 | Build ID | 核心改动 |
 |---|---|---|
 | v33 – v34 | `64f59aca` / `0452e9e0` / `e8a5e9c9` | Goodix 触控修复、P2P/PMSG 布局修复 + KSU 正式配置家族 |
