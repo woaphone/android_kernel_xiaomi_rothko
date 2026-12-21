@@ -5,6 +5,7 @@
  */
 
 #include <trace/hooks/sched.h>
+#include <linux/rothko_sched.h>
 #undef TRACE_INCLUDE_PATH
 #include "sched.h"
 #include "pelt.h"
@@ -1570,7 +1571,8 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 
 	trace_android_rvh_select_task_rq_rt(p, cpu, flags & 0xF,
 					flags, &target_cpu);
-	if (target_cpu >= 0)
+	if (target_cpu >= 0 && target_cpu < nr_cpu_ids &&
+	    !rothko_cpu_paused(target_cpu))
 		return target_cpu;
 
 	/* For anything but wake ups, just return the task_cpu */
@@ -1621,6 +1623,7 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 	 * Respect the sync flag as long as the task can run on this CPU.
 	 */
 	if (should_honor_rt_sync(this_cpu_rq, p, sync) &&
+	    !rothko_cpu_paused(this_cpu) &&
 	    cpumask_test_cpu(this_cpu, p->cpus_ptr)) {
 		cpu = this_cpu;
 		goto out_unlock;
@@ -1649,6 +1652,7 @@ out_unlock:
 	rcu_read_unlock();
 
 out:
+	cpu = rothko_sched_avoid_paused_cpu(p, cpu);
 	return cpu;
 }
 
@@ -1900,6 +1904,13 @@ static int find_lowest_rq(struct task_struct *sched_ctx, struct task_struct *exe
 
 	if (!ret)
 		return -1; /* No targets found */
+
+	if (!cpumask_empty(&__cpu_pause_mask)) {
+		cpumask_andnot(lowest_mask, lowest_mask,
+			       &__cpu_pause_mask);
+		if (cpumask_empty(lowest_mask))
+			return -1;
+	}
 
 	cpu = task_cpu(sched_ctx);
 
@@ -2324,6 +2335,13 @@ static int rto_next_cpu(struct root_domain *rd)
 
 		/* this will be any CPU in the rd->rto_mask, and can be a halted cpu update it */
 		trace_android_rvh_rto_next_cpu(rd->rto_cpu, rd->rto_mask, &cpu);
+		if (cpu < nr_cpu_ids && rothko_cpu_paused(cpu)) {
+			cpumask_t avail;
+
+			cpumask_andnot(&avail, rd->rto_mask,
+				       &__cpu_pause_mask);
+			cpu = cpumask_next(rd->rto_cpu, &avail);
+		}
 
 		rd->rto_cpu = cpu;
 

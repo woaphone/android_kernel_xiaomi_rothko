@@ -60,6 +60,8 @@ EXPORT_SYMBOL_GPL(fpsgo_notify_frame_hint_fp);
 
 void (*fpsgo_notify_buffer_quota_fp)(int pid, int quota, unsigned long long identifier);
 EXPORT_SYMBOL_GPL(fpsgo_notify_buffer_quota_fp);
+void (*fpsgo_notify_touch_fp)(int pid, int start, unsigned long long frame_time);
+EXPORT_SYMBOL_GPL(fpsgo_notify_touch_fp);
 
 struct proc_dir_entry *perfmgr_root;
 EXPORT_SYMBOL(perfmgr_root);
@@ -610,6 +612,12 @@ static long device_ioctl(struct file *filp,
 				msgKM->start);
 		break;
 	case FPSGO_TOUCH:
+		if (!fpsgo_notify_touch_fp) {
+			ret = -EAGAIN;
+			break;
+		}
+		fpsgo_notify_touch_fp(msgKM->tid, (int)msgKM->start,
+				      msgKM->frame_time);
 		break;
 	case FPSGO_VSYNC:
 		if (fpsgo_notify_vsync_fp)

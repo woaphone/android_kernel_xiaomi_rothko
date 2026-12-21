@@ -88,6 +88,7 @@ void MTK_LTR_gpu_pmu_start_swpm(unsigned int interval_ns){
 	//Get the first device - it doesn't matter in this case
 	pm_kbdev = kbase_find_device(-1);
 	if (!pm_kbdev) {
+		mutex_unlock(&gpu_pmu_info_lock);
 		return;
 	}
 
@@ -135,7 +136,7 @@ void MTK_LTR_gpu_pmu_stop(void){
 EXPORT_SYMBOL(MTK_LTR_gpu_pmu_stop);
 
 void MTK_LTR_gpu_pmu_suspend(void){
-	if (init_flag != gpm_kernel_side) {
+	if (init_flag != gpm_kernel_side || !pm_kbdev) {
 		return;
 	}
 	kbase_vinstr_suspend(pm_kbdev->vinstr_ctx);
@@ -143,7 +144,7 @@ void MTK_LTR_gpu_pmu_suspend(void){
 EXPORT_SYMBOL(MTK_LTR_gpu_pmu_suspend);
 
 void MTK_LTR_gpu_pmu_resume(void){
-	if (init_flag != gpm_kernel_side) {
+	if (init_flag != gpm_kernel_side || !pm_kbdev) {
 		return;
 	}
 	kbase_vinstr_resume(pm_kbdev->vinstr_ctx);

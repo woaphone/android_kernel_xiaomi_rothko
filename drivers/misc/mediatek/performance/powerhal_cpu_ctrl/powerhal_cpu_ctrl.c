@@ -324,6 +324,41 @@ static ssize_t setting_write(struct file *file, const char __user *buf, size_t l
 	int *setting = pde_data(file_inode(file));
 	int value, ret;
 
+	if (setting == &adpf_enable && len > 0 && len < 256) {
+		/*
+		 * Userspace schedulers (e.g. Scene) bind-mount adpf_enable onto
+		 * perfserv_freq to suppress PowerHAL CPU frequency overrides.
+		 * Silently accept multi-integer frequency strings without altering
+		 * adpf_enable so libPowerHal stops 1 Hz retry/logcat error spam.
+		 */
+		char kbuf[256];
+		size_t n = min_t(size_t, len, sizeof(kbuf) - 1);
+
+		if (!copy_from_user(kbuf, buf, n)) {
+			char *s;
+
+			kbuf[n] = '\0';
+			s = strim(kbuf);
+			if (strpbrk(s, " \t")) {
+				char *p = s, *tok;
+				int cnt = 0, dummy;
+				bool all_ints = true;
+
+				while ((tok = strsep(&p, " \t")) != NULL) {
+					if (!*tok)
+						continue;
+					if (kstrtoint(tok, 10, &dummy)) {
+						all_ints = false;
+						break;
+					}
+					cnt++;
+				}
+				if (all_ints && cnt >= 2)
+					return (ssize_t)len;
+			}
+		}
+	}
+
 	if (len >= 32)
 		return -EINVAL;
 	ret = kstrtoint_from_user(buf, len, 10, &value);

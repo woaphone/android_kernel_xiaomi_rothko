@@ -25,6 +25,7 @@
 #include <linux/platform_data/spi-mt65xx.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sched.h>
 #include <linux/spi/spi.h>
 #include <linux/notifier.h>
 #include <linux/power_supply.h>
@@ -97,6 +98,11 @@
  * proprietary in-bootloader packet format is not reconstructed here. */
 #define FT_FW_NAME		"focaltech_ts_fw_rothko.bin"
 
+#if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+extern void rothko_touch_boost_game_mode(bool game_mode);
+extern void rothko_touch_boost_irq_enter(void);
+#endif
+
 /* Single bound controller instance for the TUI broker callbacks. */
 static struct ft3683 *ft3683_tui_dev;
 
@@ -159,6 +165,7 @@ struct ft3683 {
 	bool tui_active;
 	bool tui_saved_raw;
 	wait_queue_head_t tui_wait;
+	bool irq_rt_set;
 	u8 tx[FT3683_DMA_BUF_LEN] ____cacheline_aligned;
 	u8 rx[FT3683_DMA_BUF_LEN] ____cacheline_aligned;
 };
@@ -883,7 +890,20 @@ static irqreturn_t ft3683_irq(int irq, void *arg)
 	struct ft3683 *ts = arg;
 	u8 data[FT3683_REPORT_LEN];
 	bool fod_down = false;
+	struct sched_param sp = { .sched_priority = MAX_RT_PRIO - 1 };
 	int ret;
+
+#if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+	/* Stock xiaomi_touch_common touch_irq_cpumask() called from
+	 * fts_irq_handler@0x9154; apply the DT game/normal cpumask to the
+	 * IRQ kthread. */
+	rothko_touch_boost_irq_enter();
+#endif
+	/* Stock fts_irq_handler@0x7748 calls
+	 * sched_setscheduler_nocheck(current, SCHED_FIFO, 99). */
+	if (!READ_ONCE(ts->irq_rt_set) &&
+	    !sched_setscheduler_nocheck(current, SCHED_FIFO, &sp))
+		WRITE_ONCE(ts->irq_rt_set, true);
 
 	mutex_lock(&ts->lock);
 	if (READ_ONCE(ts->tui_active)) {
@@ -1147,6 +1167,11 @@ static int ft3683_exit_sleep_locked(struct ft3683 *ts)
 	mutex_unlock(&ts->lock);
 	ts->suspended = false;
 	enable_irq(ts->spi->irq);
+#if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+	/* Re-apply game IRQ boost state after resume. */
+	rothko_touch_boost_game_mode(
+		ts->game_modes[XIAOMI_TOUCH_MODE_GAME_MODE] != 0);
+#endif
 	return ret;
 }
 
@@ -1261,6 +1286,10 @@ static int ft3683_set_mode(struct ft3683 *ts, struct xiaomi_touch_request *req)
 		if (value < 0 || value > game_max[req->mode])
 			return -EINVAL;
 		ts->game_modes[req->mode] = value;
+#if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+		if (req->mode == XIAOMI_TOUCH_MODE_GAME_MODE)
+			rothko_touch_boost_game_mode(value != 0);
+#endif
 		return 0;
 	case XIAOMI_TOUCH_MODE_ACTIVE_MODE:
 		ts->active_mode = value != 0;

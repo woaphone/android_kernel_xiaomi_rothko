@@ -656,7 +656,7 @@ int mtk_disp_set_per_larb_hrt_bw(struct mtk_drm_crtc *mtk_crtc, unsigned int bw)
 			}
 		} else {
 			if (priv->data->mmsys_id == MMSYS_MT6989) {
-				DDPMSG("%s, crtc:%d clear channel BW, bw:%u", __func__, crtc_idx, bw);
+				DDPDBG("%s, crtc:%d clear channel BW, bw:%u", __func__, crtc_idx, bw);
 				tmp1 = bw;
 			}
 		}

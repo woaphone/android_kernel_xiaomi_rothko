@@ -48,6 +48,15 @@
 #include "gbe_common.h"
 #include "fbt_cpu_ux.h"
 
+/*
+ * 6.18 has no MTK sugov/adaptive-margin module exporting this hook.
+ * Keep the factory hook live inside FPSGO/FBT instead of compiling it
+ * out behind CONFIG_MTK_CPUFREQ_SUGOV_EXT.
+ */
+void (*fpsgo_notify_fbt_is_boost_fp)(int fpsgo_is_boost) =
+	fpsgo_ctrl2fbt_is_boost;
+EXPORT_SYMBOL_GPL(fpsgo_notify_fbt_is_boost_fp);
+
 #define CREATE_TRACE_POINTS
 #define MAX_MAGT_TARGET_FPS_NUM 10
 #define MAX_MAGT_DEP_LIST_NUM 10
@@ -1449,6 +1458,14 @@ static void __exit fpsgo_exit(void)
 	exit_gbe_common();
 }
 
+static void fpsgo_notify_touch(int pid, int start,
+			       unsigned long long frame_time)
+{
+	if (!fpsgo_is_enable())
+		return;
+	fpsgo_com_notify_touch(pid, start, frame_time);
+}
+
 static int __init fpsgo_init(void)
 {
 	FPSGO_LOGI("[FPSGO_CTRL] init\n");
@@ -1500,6 +1517,7 @@ static int __init fpsgo_init(void)
 	fpsgo_get_fstb_active_fp = fpsgo_get_fstb_active;
 	fpsgo_wait_fstb_active_fp = fpsgo_wait_fstb_active;
 	fpsgo_notify_buffer_quota_fp = fpsgo_notify_buffer_quota;
+	fpsgo_notify_touch_fp = fpsgo_notify_touch;
 	fpsgo_get_pid_fp = fpsgo_get_pid;
 	register_get_fpsgo_is_boosting_fp = register_get_fpsgo_is_boosting;
 	unregister_get_fpsgo_is_boosting_fp = unregister_get_fpsgo_is_boosting;

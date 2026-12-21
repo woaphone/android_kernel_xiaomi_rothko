@@ -723,7 +723,7 @@ static int mali_get_gpu_pmu_swapnreset_stop(void)
 	return PMU_OK;
 }
 
-int mali_get_gpu_pmu_deinit(void)
+static int mali_get_gpu_pmu_deinit(void)
 {
 	if (!binited) {
 		pr_info("[PMU] not inited, call mtk_get_gpu_pmu_init first\n");

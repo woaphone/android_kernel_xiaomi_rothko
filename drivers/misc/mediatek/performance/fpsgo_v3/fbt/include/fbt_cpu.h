@@ -27,6 +27,9 @@ void fbt_cpufreq_cb_cap(int cid, int cap, unsigned long long *freq_lastest_ts,
 void fpsgo_ctrl2fbt_cpufreq_cb_exp(int cid, unsigned long freq);
 #endif  // FPSGO_DYNAMIC_WL
 void fpsgo_ctrl2fbt_vsync(unsigned long long ts);
+void fpsgo_ctrl2fbt_is_boost(int enable);
+void fpsgo_ctrl2fbt_touch_boost(int pid, int start,
+		unsigned long long frame_time);
 void fpsgo_ctrl2fbt_vsync_period(unsigned long long period_ts);
 int fpsgo_ctrl2fbt_switch_uclamp(int enable);
 void fpsgo_comp2fbt_frame_start(struct render_info *thr,

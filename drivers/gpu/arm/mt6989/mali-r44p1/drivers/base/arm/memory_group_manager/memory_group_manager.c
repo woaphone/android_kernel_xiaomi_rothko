@@ -33,6 +33,7 @@
 #include <linux/memory_group_manager.h>
 #if IS_ENABLED(CONFIG_MALI_MTK_MGMM)
 #include <linux/shrinker.h>
+#include <linux/highmem.h>
 #include <linux/ktime.h>
 #include <linux/random.h>
 #include <linux/kthread.h>
@@ -133,7 +134,11 @@ struct mgm_groups {
 	int rank_mode;
 	gfp_t gfp_mask;
 	size_t count;
+#if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
 	struct shrinker reclaim;
+#else
+	struct shrinker *reclaim;
+#endif
 	uint64_t ui64RankBoundary;
 	size_t szRefillTarget;
 	size_t szSelectTarget;
@@ -622,7 +627,7 @@ static void update_size(struct memory_group_manager_device *mgm_dev, unsigned in
 }
 
 #if IS_ENABLED(CONFIG_MALI_MTK_MGMM)
-struct page* mtk_fetch_page(struct mgm_groups *data, int order, int i32Rank)
+static struct page* mtk_fetch_page(struct mgm_groups *data, int order, int i32Rank)
 {
 	struct page* p = NULL, *pp;
 	int i, o = 0;
@@ -835,7 +840,11 @@ static unsigned long mtk_mgm_pool_reclaim_count_objects(struct shrinker *s,
 	struct mgm_groups *data;
 	size_t ret;
 
+#if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
 	data = container_of(s, struct mgm_groups, reclaim);
+#else
+	data = s->private_data;
+#endif
 	ret = 0;
 
 	ret += (data->nr_rank[0][0] < data->szSelectTarget) ? 0 : mtk_mgm_pool_reclaim_count_objects_local(data->nr_rank[0][0], data->szRefillTarget);
@@ -857,7 +866,11 @@ static unsigned long mtk_mgm_pool_reclaim_scan_objects(struct shrinker *s,
 	size_t ret = 0;
 	struct page *p;
 
+#if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
 	data = container_of(s, struct mgm_groups, reclaim);
+#else
+	data = s->private_data;
+#endif
 
 	target = (data->nr_rank[0][0] < data->szSelectTarget) ? 0 : mtk_mgm_pool_reclaim_count_objects_local(data->nr_rank[0][0], data->szRefillTarget);
 	for (i = 0; i < target; i++){
@@ -1385,6 +1398,7 @@ static int memory_group_manager_probe(struct platform_device *pdev)
 	mgm_data->max_pool[0] = mgm_data->max_pool[1] = RANK_POOL_LIMIT;
 	mgm_data->count = 0;
 	mgm_data->gfp_mask = GFP_HIGHUSER | __GFP_ZERO;
+#if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
 	mgm_data->reclaim.count_objects = mtk_mgm_pool_reclaim_count_objects;
 	mgm_data->reclaim.scan_objects = mtk_mgm_pool_reclaim_scan_objects;
 	mgm_data->reclaim.seeks = DEFAULT_SEEKS;
@@ -1394,6 +1408,22 @@ static int memory_group_manager_probe(struct platform_device *pdev)
 #else
 	register_shrinker(&mgm_data->reclaim, "mali-mGMM");
 #endif
+#else
+	mgm_data->reclaim = shrinker_alloc(0, "mali-mGMM");
+	if (!mgm_data->reclaim) {
+		dev_err(&pdev->dev, "Failed to allocate mGMM shrinker\n");
+		mgm_term_data(mgm_data);
+		kfree(mgm_data);
+		kfree(mgm_dev);
+		return -ENOMEM;
+	}
+	mgm_data->reclaim->private_data = mgm_data;
+	mgm_data->reclaim->count_objects = mtk_mgm_pool_reclaim_count_objects;
+	mgm_data->reclaim->scan_objects = mtk_mgm_pool_reclaim_scan_objects;
+	mgm_data->reclaim->seeks = DEFAULT_SEEKS;
+	mgm_data->reclaim->batch = 0;
+	shrinker_register(mgm_data->reclaim);
+#endif
 	mgm_data->szSelectTarget = X_GUARD;
 	mgm_data->lp_alloc = MODE_DEFAULT;
 	{
@@ -1402,7 +1432,11 @@ static int memory_group_manager_probe(struct platform_device *pdev)
 		mgm_data->refill_worker = kthread_create_worker(0, "mgm_refill_worker");
 		if (IS_ERR(mgm_data->refill_worker)) {
 			dev_err(&pdev->dev, "Failed to create mgm_refill_worker\n");
+#if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
 			unregister_shrinker(&mgm_data->reclaim);
+#else
+			shrinker_free(mgm_data->reclaim);
+#endif
 			mgm_term_data(mgm_data);
 			kfree(mgm_data);
 			kfree(mgm_dev);
@@ -1449,7 +1483,11 @@ static void memory_group_manager_remove(struct platform_device *pdev)
 #if IS_ENABLED(CONFIG_MALI_MTK_MGMM)
 	if (mgm_data->refill_worker)
 		kthread_destroy_worker(mgm_data->refill_worker);
+#if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
 	unregister_shrinker(&mgm_data->reclaim);
+#else
+	shrinker_free(mgm_data->reclaim);
+#endif
 #endif	/* CONFIG_MALI_MTK_MGMM */
 
 	mgm_term_data(mgm_data);

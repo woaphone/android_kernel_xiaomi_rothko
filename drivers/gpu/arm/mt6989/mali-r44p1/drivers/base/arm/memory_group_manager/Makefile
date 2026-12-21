@@ -28,7 +28,11 @@ obj-$(CONFIG_MALI_MEMORY_GROUP_MANAGER) += mali_mgm_$(MTK_PLATFORM_VERSION)_r44.
 mali_mgm_$(MTK_PLATFORM_VERSION)_r44-y := memory_group_manager.o
 ccflags-y += -DCONFIG_MALI_MTK_PREVENT_PRINTK_TOO_MUCH
 ifeq ($(MTK_PLATFORM_VERSION),mt6989)
+ifeq ($(CONFIG_MTK_GPU_MT6989_SUPPORT),y)
+CONFIG_MALI_MTK_MGMM := y
+endif
 ccflags-$(CONFIG_MALI_MTK_MGMM) += -DCONFIG_MALI_MTK_MGMM
+ccflags-y += -I$(srctree)/drivers/gpu/drm/mediatek/mt6989/include
 endif
 ifeq ($(MTK_PLATFORM_VERSION),mt6897)
 ccflags-$(CONFIG_MALI_MTK_MGMM) += -DCONFIG_MALI_MTK_MGMM

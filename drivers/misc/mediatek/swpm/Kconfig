@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_SWPM_MODULE
+	bool "MediaTek SWPM core for MT6989"
+	depends on MTK_TINYSYS_SCMI && MTK_TINYSYS_SSPM_SUPPORT
+	help
+	  MediaTek Software Power Model (SWPM) core ported from the MT6989
+	  6.1 vendor stack: SWPM manager, v6989 platform interface, SSPM
+	  SCMI command channel and /proc/swpm debug nodes.  It closes the
+	  in-kernel GPU power model, LTR PMU and mfg counter feedback paths.
+	  Build this in (=y) to keep the previous in-tree SWPM binaries and
+	  avoid conflicting 6.1 vendor modules.
+
+config MTK_SWPM_PERF_ARMV8_PMU
+	bool "MediaTek SWPM ARMv8/DSU PMU"
+	depends on MTK_SWPM_MODULE && PERF_EVENTS
+	default y
+	help
+	  Register the ARMv8 PMU events (L3DC, INST_SPEC, cycles) and the
+	  DSU cycle counter used by the SWPM power model on MT6989.

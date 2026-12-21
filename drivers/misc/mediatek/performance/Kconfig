@@ -27,3 +27,41 @@ config MTK_FPSGO_DDR_RESCUE_DEFAULT
 	  Enable first-stage frame rescue and its DDR vote by default. FBT requests peak
 	  memory bandwidth during an eligible frame rescue and releases it
 	  when the rescue ends. Userspace can change the flag in sysfs.
+
+config ROTHKO_TOUCH_BOOST
+	bool "MediaTek touch_boost and touch IRQ boost (rothko 6.18 port)"
+	depends on ARM64 && SMP && PROC_FS && CPU_FREQ && MTK_PERFORMANCE_MODULE
+	default y
+	help
+	  Port of stock touch_boost.ko: /proc/touch_boost parameters,
+	  input BTN_TOUCH event driven per-cluster freq_qos boost and the
+	  stock xiaomi_touch_common touch IRQ freq/cpumask boost.
+
+config ROTHKO_TASK_TURBO
+	bool "MediaTek task_turbo vendor hook port (rothko 6.18)"
+	depends on ARM64 && SMP && TRACEPOINTS
+	depends on ANDROID_VENDOR_OEM_DATA && ANDROID_VENDOR_HOOKS
+	default y
+	help
+	  Port of stock task_turbo.ko: feats/turbo_pid/unset_turbo_pid
+	  parameters, Binder/fork/set_user_nice vendor hooks and RenderThread
+	  auto detection.
+
+config ROTHKO_CPUQOS
+	bool "MediaTek cpuqos_v3 LLC QoS port (rothko 6.18)"
+	depends on ARM64 && SMP && PROC_FS && SYSFS && CGROUPS && TRACEPOINTS
+	depends on ANDROID_VENDOR_OEM_DATA && ANDROID_VENDOR_HOOKS
+	default y
+	help
+	  Port of stock cpuqos_v3.ko: /sys/devices/system/cpu/cpuqos
+	  attributes, /proc/cpuqosmgr/cpuqos_ioctl and cpuqos_v3 exported
+	  control APIs for the mediatek,cpuqos-v3 DT node.
+
+config ROTHKO_CORE_CTL
+	bool "MediaTek core_ctl port (rothko 6.18)"
+	depends on ARM64 && SMP && PROC_FS && SYSFS && CPU_FREQ && TRACEPOINTS
+	depends on ANDROID_VENDOR_OEM_DATA && ANDROID_VENDOR_HOOKS
+	default y
+	help
+	  Port of stock mtk_core_ctl.ko: per-cluster core_ctl sysfs attributes,
+	  /proc/cpumgr/core_ioctl, boost state and safe software CPU pause.

@@ -6581,7 +6581,7 @@ void mtk_drm_top_clk_prepare_enable(struct drm_device *drm)
 
 	//set_swpm_disp_active(true);
 
-	DDPMSG("DDDDDR %s+\n", __func__);
+	DDPDBG("DDDDDR %s+\n", __func__);
 
 	mtk_drm_pm_ctrl(priv, DISP_PM_GET);
 
@@ -6675,7 +6675,7 @@ void mtk_drm_top_clk_disable_unprepare(struct drm_device *drm)
 	mtk_vidle_enable(false, priv);
 
 
-	DDPMSG("DDDDDR %s+\n", __func__);
+	DDPDBG("DDDDDR %s+\n", __func__);
 
 	mtk_drm_pm_ctrl(priv, DISP_PM_PUT);
 

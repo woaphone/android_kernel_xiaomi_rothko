@@ -1742,7 +1742,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 
 		phy_power_on(dsi->phy);
 
-		DDPMSG("DDDDDR %s+\n", __func__);
+		DDPDBG("DDDDDR %s+\n", __func__);
 
 		ret = clk_prepare_enable(dsi->engine_clk);
 		if (ret < 0) {
@@ -3530,7 +3530,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 			return;
 
 
-		DDPMSG("DDDDDR %s+\n", __func__);
+		DDPDBG("DDDDDR %s+\n", __func__);
 		clk_disable_unprepare(dsi->engine_clk);
 		clk_disable_unprepare(dsi->digital_clk);
 

@@ -1175,7 +1175,7 @@ static int __vcp_enable_pm_clk(enum feature_id id, unsigned long caller)
 	}
 	pwclkcnt++;
 #ifdef VCP_CLK_FMETER
-	pr_notice("[VCP] %s id %d done %d clk %d\n", __func__, id,
+	pr_debug("[VCP] %s id %d done %d clk %d\n", __func__, id,
 		pwclkcnt, mt_get_fmeter_freq(vcpreg.fmeter_ck, vcpreg.fmeter_type));
 #endif
 unlock:

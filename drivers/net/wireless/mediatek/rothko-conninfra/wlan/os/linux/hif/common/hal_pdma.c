@@ -6149,10 +6149,7 @@ static void halDumpMsduReportStats(struct ADAPTER *prAdapter)
 	if (!stats->fgTxLatencyEnabled || time_before(jiffies, next_update))
 		return;
 
-	buf = kalMemAlloc(u4BufferSize, VIR_MEM_TYPE);
-	if (buf == NULL)
-		return;
-	kalMemZero(buf, u4BufferSize);
+	buf = NULL;
 
 	/* By wifi.cfg first. If it is not set 1s by default; 100ms on more. */
 	if (prWifiVar->u4MsduStatsUpdateInterval != 0)
@@ -6196,6 +6193,19 @@ static void halDumpMsduReportStats(struct ADAPTER *prAdapter)
 	if (prWifiVar->fgTxLatencyPerBss)
 		report_num = BSSID_NUM;
 
+	{
+		uint32_t u4HalDbg = 0;
+
+		wlanGetDriverDbgLevel(DBG_HAL_IDX, &u4HalDbg);
+		if (!(u4HalDbg & DBG_CLASS_LOUD))
+			return;
+	}
+
+	buf = kalMemAlloc(u4BufferSize, VIR_MEM_TYPE);
+	if (buf == NULL)
+		return;
+	kalMemZero(buf, u4BufferSize);
+
 	/* TX_Delay [%u:%u:%u:%u]=[%u:%u:%u:%u:%u/%u,%u:%u:%u:%u:%u/%u,...]
 	 * [threholds]=[BSS0 slot0:slot1:slot2:slot3:slot4:slot5/avg,BSS1 ...
 	 */
@@ -6223,7 +6233,7 @@ static void halDumpMsduReportStats(struct ADAPTER *prAdapter)
 	pos += kalSnprintf(buf + pos, u4BufferSize - pos, "Txfail:%u",
 			report->u4TxFail);
 
-	DBGLOG(HAL, INFO, "%s", buf);
+	DBGLOG(HAL, LOUD, "%s", buf);
 	kalMemFree(buf, VIR_MEM_TYPE, u4BufferSize);
 #endif
 }

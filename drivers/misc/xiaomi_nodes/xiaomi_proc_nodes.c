@@ -94,35 +94,41 @@ static int __init xiaomi_proc_nodes_init(void)
 		return -ENOMEM;
 	}
 
-	touch_boost_dir = proc_mkdir("touch_boost", NULL);
-	if (!touch_boost_dir) {
-		pr_err("failed to create /proc/touch_boost\n");
-		remove_proc_entry("scene_tid", mi_mem_engine_dir);
-		remove_proc_entry("mi_mem_engine", NULL);
-		mi_mem_engine_dir = NULL;
-		return -ENOMEM;
-	}
+#if !IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+		touch_boost_dir = proc_mkdir("touch_boost", NULL);
+		if (!touch_boost_dir) {
+			pr_err("failed to create /proc/touch_boost\n");
+			remove_proc_entry("scene_tid", mi_mem_engine_dir);
+			remove_proc_entry("mi_mem_engine", NULL);
+			mi_mem_engine_dir = NULL;
+			return -ENOMEM;
+		}
 
-	if (!proc_create("force_stop_boost", 0666, touch_boost_dir,
-			 &sink_proc_ops)) {
-		pr_err("failed to create /proc/touch_boost/force_stop_boost\n");
-		remove_proc_entry("touch_boost", NULL);
-		touch_boost_dir = NULL;
-		remove_proc_entry("scene_tid", mi_mem_engine_dir);
-		remove_proc_entry("mi_mem_engine", NULL);
-		mi_mem_engine_dir = NULL;
-		return -ENOMEM;
-	}
+		if (!proc_create("force_stop_boost", 0666, touch_boost_dir,
+				 &sink_proc_ops)) {
+			pr_err("failed to create /proc/touch_boost/force_stop_boost\n");
+			remove_proc_entry("touch_boost", NULL);
+			touch_boost_dir = NULL;
+			remove_proc_entry("scene_tid", mi_mem_engine_dir);
+			remove_proc_entry("mi_mem_engine", NULL);
+			mi_mem_engine_dir = NULL;
+			return -ENOMEM;
+		}
 
-	pr_info("registered /proc/mi_mem_engine/scene_tid and "
-		"/proc/touch_boost/force_stop_boost\n");
+#endif
+
+	pr_info("registered /proc/mi_mem_engine/scene_tid%s\n",
+		IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST) ? "" :
+		" and /proc/touch_boost/force_stop_boost");
 	return 0;
 }
 
 static void __exit xiaomi_proc_nodes_exit(void)
 {
-	remove_proc_entry("force_stop_boost", touch_boost_dir);
-	remove_proc_entry("touch_boost", NULL);
+	if (touch_boost_dir) {
+		remove_proc_entry("force_stop_boost", touch_boost_dir);
+		remove_proc_entry("touch_boost", NULL);
+	}
 	remove_proc_entry("scene_tid", mi_mem_engine_dir);
 	remove_proc_entry("mi_mem_engine", NULL);
 }

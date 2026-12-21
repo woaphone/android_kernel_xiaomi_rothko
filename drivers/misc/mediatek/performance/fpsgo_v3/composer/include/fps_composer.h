@@ -105,6 +105,7 @@ int register_get_fpsgo_is_boosting(fpsgo_notify_is_boost_cb func_cb);
 int unregister_get_fpsgo_is_boosting(fpsgo_notify_is_boost_cb func_cb);
 int fpsgo_com2other_notify_fpsgo_is_boosting(int boost);
 void fpsgo_com_notify_fpsgo_is_boost(int enable);
+void fpsgo_com_notify_touch(int pid, int start, unsigned long long frame_time);
 
 int fpsgo_ctrl2comp_adpf_create_session(int tgid, int render_tid, unsigned long long buffer_id,
 	int *dep_arr, int dep_num, unsigned long long target_time);

@@ -8282,7 +8282,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 		u32 eof = readl(mtk_get_gce_backup_slot_va(mtk_crtc,
 							  DISP_SLOT_ROTHKO_DSI_EOF));
 
-		dev_info_ratelimited(crtc->dev->dev,
+		dev_dbg(crtc->dev->dev,
 			"N12 scanout: present=%u DSI EOF tick=%u\n",
 			cb_data->pres_fence_idx, eof);
 	}
@@ -11073,7 +11073,7 @@ void mtk_crtc_config_default_path(struct mtk_drm_crtc *mtk_crtc)
 		}
 	}
 
-	DDPMSG("%s:%d scaling_en:%d hdisplay:%d vdisplay:%d lcm:width:%d lcm_height:%d\n",
+	DDPDBG("%s:%d scaling_en:%d hdisplay:%d vdisplay:%d lcm:width:%d lcm_height:%d\n",
 		__func__, __LINE__, mtk_crtc->scaling_ctx.scaling_en,
 		crtc->state->adjusted_mode.hdisplay, crtc->state->adjusted_mode.vdisplay,
 		mtk_crtc->scaling_ctx.lcm_width, mtk_crtc->scaling_ctx.lcm_height);

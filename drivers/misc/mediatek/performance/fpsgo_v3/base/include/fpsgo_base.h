@@ -44,6 +44,8 @@ enum {
 typedef void (*fpsgo_notify_is_boost_cb)(int fpsgo_is_boosting);
 extern int (*register_get_fpsgo_is_boosting_fp)(fpsgo_notify_is_boost_cb func_cb);
 extern int (*unregister_get_fpsgo_is_boosting_fp)(fpsgo_notify_is_boost_cb func_cb);
+/* Factory sugov hook equivalent, implemented by FBT on 6.18. */
+extern void (*fpsgo_notify_fbt_is_boost_fp)(int fpsgo_is_boost);
 
 /* composite key for render_info rbtree */
 struct fbt_render_key {

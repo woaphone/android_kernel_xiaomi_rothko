@@ -10,6 +10,7 @@
 #define INSTANTIATE_EXPORTED_MIGRATE_DISABLE
 #include <linux/sched.h>
 #include <linux/rothko_metis.h>
+#include <linux/rothko_sched.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer_api.h>
 #include <linux/ktime_api.h>
@@ -1333,7 +1334,8 @@ int get_nohz_timer_target(void)
 	if (done)
 		return cpu;
 
-	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE)) {
+	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE) &&
+	    !rothko_cpu_paused(cpu)) {
 		if (!idle_cpu(cpu))
 			return cpu;
 		default_cpu = cpu;
@@ -1347,6 +1349,8 @@ int get_nohz_timer_target(void)
 		for_each_cpu_and(i, sched_domain_span(sd), hk_mask) {
 			if (cpu == i)
 				continue;
+			if (rothko_cpu_paused(i))
+				continue;
 
 			if (!idle_cpu(i))
 				return i;
@@ -1355,6 +1359,14 @@ int get_nohz_timer_target(void)
 
 	if (default_cpu == -1)
 		default_cpu = housekeeping_any_cpu(HK_TYPE_KERNEL_NOISE);
+	if (rothko_cpu_paused(default_cpu)) {
+		for_each_cpu(i, cpu_online_mask) {
+			if (!rothko_cpu_paused(i)) {
+				default_cpu = i;
+				break;
+			}
+		}
+	}
 
 	return default_cpu;
 }
@@ -2140,6 +2152,20 @@ static void uclamp_fork(struct task_struct *p)
 	for_each_clamp_id(clamp_id)
 		p->uclamp[clamp_id].active = false;
 
+	/*
+	 * Prevent transient high per-task launch boosts (e.g. HyperOS/MTK
+	 * uclamp.min=614 without SCHED_FLAG_RESET_ON_FORK) from leaking
+	 * permanently onto cloned background CFS threads, while preserving
+	 * low baseline hints (e.g. surfaceflinger/composer 65..69) and all
+	 * explicit runtime sched_setattr() boosts on UI/RenderThread.
+	 */
+	if (fair_policy(p->policy) &&
+	    p->uclamp_req[UCLAMP_MIN].user_defined &&
+	    p->uclamp_req[UCLAMP_MIN].value > (SCHED_CAPACITY_SCALE / 4)) {
+		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN],
+			      uclamp_none(UCLAMP_MIN), false);
+	}
+
 	if (likely(!p->sched_reset_on_fork))
 		return;
 
@@ -2677,6 +2703,9 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 
 	/* check for all cases */
 	trace_android_rvh_is_cpu_allowed(p, cpu, &allowed);
+
+	if (rothko_cpu_paused(cpu) && !is_per_cpu_kthread(p))
+		allowed = false;
 
 	/* Non kernel threads are not allowed during either online or offline. */
 	if (!(p->flags & PF_KTHREAD))
@@ -3360,6 +3389,7 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 	const struct cpumask *cpu_allowed_mask = task_cpu_possible_mask(p);
 	const struct cpumask *cpu_valid_mask = cpu_active_mask;
 	bool kthread = p->flags & PF_KTHREAD;
+	cpumask_t valid_nopaused;
 	unsigned int dest_cpu;
 	int ret = 0;
 
@@ -3377,6 +3407,17 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 		 * set_cpus_allowed_common() and actually reset p->cpus_ptr.
 		 */
 		cpu_valid_mask = cpu_online_mask;
+	}
+
+	if (!cpumask_empty(&__cpu_pause_mask)) {
+		cpumask_t valid_intersect;
+
+		cpumask_andnot(&valid_nopaused, cpu_valid_mask,
+			       &__cpu_pause_mask);
+		cpumask_and(&valid_intersect, &valid_nopaused,
+			    ctx->new_mask);
+		if (!cpumask_empty(&valid_intersect))
+			cpu_valid_mask = &valid_nopaused;
 	}
 
 	if (!kthread && !cpumask_subset(ctx->new_mask, cpu_allowed_mask)) {

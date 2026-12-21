@@ -20,7 +20,17 @@
 
 #include <linux/atomic.h>
 #include <linux/rothko_metis.h>
+#include <linux/bitops.h>
+#include <linux/cpufreq.h>
+#include <linux/jiffies.h>
+#include <linux/limits.h>
+#include <linux/minmax.h>
+#include <linux/pid.h>
+#include <linux/pm_qos.h>
+#include <linux/sched/clock.h>
 #include <linux/sched/signal.h>
+#include <linux/smp.h>
+#include <linux/workqueue.h>
 #include <linux/sched/task.h>
 #include <linux/threads.h>
 #include <linux/cred.h>
@@ -37,6 +47,20 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
+#include <linux/plist.h>
+#include <linux/rwsem.h>
+#include <linux/rtmutex.h>
+#include <linux/futex.h>
+#include <linux/rcupdate.h>
+#include <linux/refcount.h>
+#include <linux/sched/prio.h>
+#include <trace/hooks/vendor_hooks.h>
+#include <trace/hooks/binder.h>
+#include <trace/hooks/futex.h>
+#include <trace/hooks/rwsem.h>
+#include <trace/hooks/dtask.h>
+#include "../../../drivers/android/binder_internal.h"
+#include "../../../kernel/futex/futex.h"
 
 #define METIS_MAX_IOCTL_COPY	256U
 #define METIS_PARAM_STR_LEN	256U
@@ -51,6 +75,17 @@ static struct metis_req_u64 metis_last_vip;
 static struct metis_req_u64 metis_last_link;
 static atomic64_t metis_ioctl_count = ATOMIC64_INIT(0);
 static atomic64_t metis_link_ioctl_count = ATOMIC64_INIT(0);
+static int metis_ui_last_cpu = -1;
+static int metis_ren_last_cpu = -1;
+static int metis_sf_last_cpu = -1;
+static int metis_hwc_last_cpu = -1;
+static int metis_foreground_uid;
+static int metis_foreground_pid;
+static u64 metis_frame_boost_start;
+static u64 metis_vtask_monitor_beg;
+static u64 metis_vtask_monitor_end;
+static bool metis_vtask_monitor;
+static struct pid *metis_link_pid;
 
 /*
  * Module parameters under /sys/module/metis/parameters/attr-name.
@@ -100,11 +135,47 @@ module_param(mi_async_binder_link_enable, uint, 0664);
 static unsigned int is_break_enable;
 module_param(is_break_enable, uint, 0664);
 
+static unsigned int speed_touch_enable;
+module_param(speed_touch_enable, uint, 0664);
+
 static unsigned int trace_motion_event;
 module_param(trace_motion_event, uint, 0664);
 
 static int cold_start_app_tgid;
-module_param(cold_start_app_tgid, int, 0664);
+static int metis_coldstart_set(const char *val, const struct kernel_param *kp)
+{
+	struct task_struct *p;
+	int pid, tgid = 0, ret;
+
+	ret = kstrtoint(val, 10, &pid);
+	if (ret)
+		return ret;
+	if (pid < 0)
+		return -EINVAL;
+	if (pid) {
+		rcu_read_lock();
+		p = find_task_by_vpid(pid);
+		if (p)
+			tgid = READ_ONCE(p->tgid);
+		rcu_read_unlock();
+		if (!tgid)
+			return -ESRCH;
+	}
+	WRITE_ONCE(cold_start_app_tgid, tgid);
+	return 0;
+}
+
+static int metis_coldstart_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(cold_start_app_tgid));
+}
+
+static const struct kernel_param_ops metis_coldstart_ops = {
+	.set = metis_coldstart_set,
+	.get = metis_coldstart_get,
+};
+module_param_cb(cold_start_app_tgid, &metis_coldstart_ops,
+		&cold_start_app_tgid, 0664);
 
 static unsigned int protect_cs;
 module_param(protect_cs, uint, 0664);
@@ -124,6 +195,189 @@ static char _name##_buf[METIS_PARAM_STR_LEN];				\
 module_param_string(_name, _name##_buf, sizeof(_name##_buf), 0664)
 
 #ifdef ROTHKO_TASK_POLICY
+/*
+ * Private VIP reason bits stored in task_struct::android_oem_data1[4].
+ * kernel/sched only tests the slot for non-zero, so any set reason marks the
+ * task as VIP while independent callers can clear their own reason bit.
+ */
+#define METIS_VIP_DYNAMIC	BIT(0)
+#define METIS_VIP_UI		BIT(1)
+#define METIS_VIP_RENDER	BIT(2)
+#define METIS_VIP_LINK		BIT(3)
+#define METIS_VIP_ASYNC_BINDER	BIT(4)
+#define METIS_VIP_COLDSTART	BIT(5)
+#define METIS_VIP_SPEED_TOUCH	BIT(6)
+#define METIS_VIP_STATIC	BIT(7)
+#define METIS_VIP_TRACK_MASK	GENMASK_ULL(15, 0)
+
+#define METIS_EXPIRY_SLOTS	128
+struct metis_vip_expiry {
+	struct pid *pid;
+	u64 bits;
+	unsigned long expires;
+};
+
+static DEFINE_MUTEX(metis_expiry_lock);
+static struct metis_vip_expiry metis_expiry[METIS_EXPIRY_SLOTS];
+static struct delayed_work metis_expiry_work;
+
+static int metis_vip_task_update(struct task_struct *p, u64 bits, u64 mask)
+{
+	u64 old;
+
+	if (p->flags & PF_KTHREAD)
+		return -EINVAL;
+	old = READ_ONCE(metis_vip(p));
+	do {
+	} while (!try_cmpxchg(&metis_vip(p), &old, (old & ~mask) | bits));
+	return 0;
+}
+
+static void metis_vip_expiry_workfn(struct work_struct *work)
+{
+	unsigned long now = jiffies, next = ULONG_MAX;
+	struct pid *pid;
+	struct task_struct *p;
+	u64 bits;
+	bool more = false;
+	int i;
+
+	mutex_lock(&metis_expiry_lock);
+	for (i = 0; i < METIS_EXPIRY_SLOTS; i++) {
+		struct metis_vip_expiry *e = &metis_expiry[i];
+
+		if (!e->pid)
+			continue;
+		if (time_before(now, e->expires)) {
+			more = true;
+			if (time_before(e->expires, next))
+				next = e->expires;
+			continue;
+		}
+		pid = e->pid;
+		bits = e->bits;
+		e->pid = NULL;
+		e->bits = 0;
+		mutex_unlock(&metis_expiry_lock);
+		p = get_pid_task(pid, PIDTYPE_PID);
+		if (p) {
+			metis_vip_task_update(p, 0, bits);
+			put_task_struct(p);
+		}
+		put_pid(pid);
+		mutex_lock(&metis_expiry_lock);
+	}
+	if (more) {
+		unsigned long delay = time_after(next, now) ? next - now : 1;
+
+		mod_delayed_work(system_wq, &metis_expiry_work, delay);
+	}
+	mutex_unlock(&metis_expiry_lock);
+}
+
+static int metis_vip_arm_expiry(struct task_struct *p, u64 bit,
+				unsigned long expires)
+{
+	struct pid *key, *old_key = NULL;
+	unsigned long now, next;
+	int i, slot = -1;
+
+	key = get_task_pid(p, PIDTYPE_PID);
+	if (!key)
+		return -ESRCH;
+
+	mutex_lock(&metis_expiry_lock);
+	for (i = 0; i < METIS_EXPIRY_SLOTS; i++) {
+		if (metis_expiry[i].pid == key &&
+		    metis_expiry[i].bits == bit) {
+			metis_expiry[i].expires = expires;
+			slot = i;
+			goto armed;
+		}
+		if (!metis_expiry[i].pid && slot < 0)
+			slot = i;
+	}
+	if (slot < 0) {
+		unsigned long oldest = ULONG_MAX;
+
+		for (i = 0; i < METIS_EXPIRY_SLOTS; i++) {
+			if (metis_expiry[i].pid &&
+			    time_before(metis_expiry[i].expires, oldest)) {
+				oldest = metis_expiry[i].expires;
+				slot = i;
+			}
+		}
+		if (slot < 0) {
+			mutex_unlock(&metis_expiry_lock);
+			put_pid(key);
+			return -ENOSPC;
+		}
+		old_key = metis_expiry[slot].pid;
+	}
+	metis_expiry[slot].pid = key;
+	metis_expiry[slot].bits = bit;
+	metis_expiry[slot].expires = expires;
+	key = NULL;
+armed:
+	if (old_key)
+		put_pid(old_key);
+	now = jiffies;
+	next = expires;
+	for (i = 0; i < METIS_EXPIRY_SLOTS; i++) {
+		if (metis_expiry[i].pid &&
+		    time_before(metis_expiry[i].expires, next))
+			next = metis_expiry[i].expires;
+	}
+	mod_delayed_work(system_wq, &metis_expiry_work,
+			 time_after(next, now) ? next - now : 1);
+	mutex_unlock(&metis_expiry_lock);
+	if (key)
+		put_pid(key);
+	return 0;
+}
+
+static void metis_vip_cancel_expiry(struct task_struct *p, u64 bits)
+{
+	struct pid *key = get_task_pid(p, PIDTYPE_PID);
+	int i;
+
+	if (!key)
+		return;
+	mutex_lock(&metis_expiry_lock);
+	for (i = 0; i < METIS_EXPIRY_SLOTS; i++) {
+		if (metis_expiry[i].pid != key)
+			continue;
+		metis_expiry[i].bits &= ~bits;
+		if (!metis_expiry[i].bits) {
+			put_pid(metis_expiry[i].pid);
+			metis_expiry[i].pid = NULL;
+		}
+	}
+	mutex_unlock(&metis_expiry_lock);
+	put_pid(key);
+}
+
+static int metis_vip_set_state(struct task_struct *p, u64 bit,
+			       unsigned long duration_ms, bool enable)
+{
+	unsigned long expires = 0;
+	int ret;
+
+	if (enable && duration_ms)
+		expires = jiffies + msecs_to_jiffies(duration_ms);
+	if (enable) {
+		ret = metis_vip_task_update(p, bit, bit);
+		if (ret)
+			return ret;
+		if (expires)
+			ret = metis_vip_arm_expiry(p, bit, expires);
+		return ret;
+	}
+	ret = metis_vip_task_update(p, 0, bit);
+	metis_vip_cancel_expiry(p, bit);
+	return ret;
+}
+
 static int metis_vip_set(const char *val, const struct kernel_param *kp)
 {
 	struct task_struct *p;
@@ -142,7 +396,7 @@ static int metis_vip_set(const char *val, const struct kernel_param *kp)
 	p = find_get_task_by_vpid(tid);
 	if (!p)
 		return -ESRCH;
-	WRITE_ONCE(metis_vip(p), enabled);
+	metis_vip_set_state(p, METIS_VIP_STATIC, 0, enabled);
 	put_task_struct(p);
 	scnprintf(kp->arg, METIS_PARAM_STR_LEN, "%d:%d", tid, enabled);
 	return 0;
@@ -218,6 +472,1036 @@ int metis_fbt_update(pid_t pid, u64 bits, u64 mask)
 	} while (!try_cmpxchg(&metis_fbt(p), &old, (old & ~mask) | bits));
 	rcu_read_unlock();
 	return 0;
+}
+
+/*
+ * Real cluster frequency boost for metis ioctl 0x06 (fboost).
+ *
+ * Evidence from stock metis.ko (6.1.162):
+ *   - boost_cluster @ 0x6a24 stores {bfreq, mode, duration}; fboost_run
+ *     @ 0x4 applies mode 1 by raising the cluster FREQ_QOS_MIN request to
+ *     min_cluster_freqs[cluster] (defaults 1324800/1785600/1708800 kHz)
+ *     and mode 2 by restoring it to 0.
+ *   - metis_freq_qos_request_init @ 0x7800 installs FREQ_QOS_MIN/MAX
+ *     requests per policy; metis_update_policy_online @ 0x75c8 clamps the
+ *     cluster boost against the effective policy maximum.
+ *   - fboost_run calls the optional corectl callback (and the PerfLock
+ *     get/update callbacks when an external provider registered them).
+ *
+ * The 6.18 rothko tree has core_ctl_set_boost() but no PerfLock provider
+ * (no register_get_perflock_last_freqs_hook/update_perflock_freq_hook
+ * client).  PerfLock's cache resync therefore has no in-kernel peer here;
+ * this driver keeps the real frequency effect with FREQ_QOS_MIN clamped to
+ * the current policy max so thermal/PPM/FPSGO upper limits stay authoritative.
+ */
+#define METIS_FBOOST_CLUSTERS	3
+struct metis_fboost_cluster {
+	struct cpufreq_policy *policy;
+	struct freq_qos_request min_req;
+	bool req_valid;
+	bool active;
+	unsigned long until;
+};
+static struct metis_fboost_cluster metis_fb_clusters[METIS_FBOOST_CLUSTERS];
+static DEFINE_MUTEX(metis_fboost_lock);
+static struct delayed_work metis_fboost_work;
+static bool metis_fboost_corectl_on;
+static unsigned int min_cluster_freqs[METIS_FBOOST_CLUSTERS] = {
+	1324800, 1785600, 1708800,
+};
+module_param_array(min_cluster_freqs, uint, NULL, 0664);
+
+#if IS_ENABLED(CONFIG_ROTHKO_CORE_CTL)
+extern int core_ctl_set_boost(bool boost);
+static void metis_fboost_corectl(bool enable)
+{
+	int ret = core_ctl_set_boost(enable);
+
+	if (ret && enable)
+		pr_debug("core_ctl boost enable failed: %d\n", ret);
+}
+#else
+static void metis_fboost_corectl(bool enable) { }
+#endif
+
+static int metis_cpu_to_cluster(int cpu)
+{
+	int i;
+
+	if (cpu < 0)
+		return -1;
+	for (i = 0; i < METIS_FBOOST_CLUSTERS; i++)
+		if (clusters[i] & BIT(cpu))
+			return i;
+	return -1;
+}
+
+static int metis_fboost_init_locked(void)
+{
+	int i, ready = 0;
+
+	for (i = 0; i < METIS_FBOOST_CLUSTERS; i++) {
+		struct metis_fboost_cluster *fc = &metis_fb_clusters[i];
+		struct cpufreq_policy *policy;
+		unsigned int cpu;
+		int ret;
+
+		if (fc->policy) {
+			ready++;
+			continue;
+		}
+		cpu = __ffs(clusters[i]);
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy)
+			continue;
+		ret = freq_qos_add_request(&policy->constraints, &fc->min_req,
+					   FREQ_QOS_MIN,
+					   FREQ_QOS_MIN_DEFAULT_VALUE);
+		if (ret < 0) {
+			cpufreq_cpu_put(policy);
+			continue;
+		}
+		fc->policy = policy;
+		fc->req_valid = true;
+		ready++;
+	}
+	return ready ? 0 : -ENODEV;
+}
+
+static void metis_fboost_release_cluster_locked(int i)
+{
+	struct metis_fboost_cluster *fc = &metis_fb_clusters[i];
+
+	if (fc->req_valid)
+		freq_qos_update_request(&fc->min_req, FREQ_QOS_MIN_DEFAULT_VALUE);
+	fc->active = false;
+	fc->until = 0;
+}
+
+static void metis_fboost_stop_locked(void)
+{
+	int i;
+
+	for (i = 0; i < METIS_FBOOST_CLUSTERS; i++)
+		metis_fboost_release_cluster_locked(i);
+}
+
+static int metis_fboost_start(int cluster, unsigned int duration_ms)
+{
+	struct metis_fboost_cluster *fc;
+	struct cpufreq_policy *policy;
+	unsigned int cpu, freq, maxfreq;
+	bool enable_corectl = false;
+	int i, ret;
+
+	if (cluster < 0 || cluster >= METIS_FBOOST_CLUSTERS)
+		return -EINVAL;
+	if (!READ_ONCE(mi_freq_enable))
+		return 0;
+
+	if (!duration_ms)
+		duration_ms = READ_ONCE(mi_boost_duration);
+	duration_ms = clamp_t(unsigned int, duration_ms, 1, 1000);
+
+	mutex_lock(&metis_fboost_lock);
+	ret = metis_fboost_init_locked();
+	if (ret)
+		goto out;
+	for (i = 0; i < METIS_FBOOST_CLUSTERS; i++)
+		if (i != cluster && metis_fb_clusters[i].active)
+			metis_fboost_release_cluster_locked(i);
+
+	fc = &metis_fb_clusters[cluster];
+	if (!fc->req_valid) {
+		ret = -ENODEV;
+		goto out;
+	}
+	policy = fc->policy;
+	maxfreq = READ_ONCE(policy->max);
+	if (!maxfreq)
+		maxfreq = READ_ONCE(policy->cpuinfo.max_freq);
+	freq = READ_ONCE(min_cluster_freqs[cluster]);
+	if (!freq)
+		freq = READ_ONCE(policy->min);
+	if (!freq)
+		freq = maxfreq;
+	if (maxfreq && freq > maxfreq)
+		freq = maxfreq;
+	if (!freq) {
+		ret = -ENODEV;
+		goto out;
+	}
+	/* 0/1 are both success for freq_qos_update_request() (1 = changed). */
+	ret = freq_qos_update_request(&fc->min_req, freq);
+	if (ret >= 0) {
+		ret = 0;
+		fc->active = true;
+		fc->until = jiffies + msecs_to_jiffies(duration_ms);
+		mod_delayed_work(system_wq, &metis_fboost_work,
+				 msecs_to_jiffies(duration_ms));
+		if (!metis_fboost_corectl_on) {
+			metis_fboost_corectl_on = true;
+			enable_corectl = true;
+		}
+	}
+	cpu = __ffs(clusters[cluster]);
+	pr_debug("fboost cluster %d cpu %u freq %u max %u for %u ms ret %d\n",
+		 cluster, cpu, freq, maxfreq, duration_ms, ret);
+	if (enable_corectl)
+		metis_fboost_corectl(true);
+out:
+	mutex_unlock(&metis_fboost_lock);
+	return ret;
+}
+
+static void metis_fboost_workfn(struct work_struct *work)
+{
+	unsigned long now = jiffies, next = ULONG_MAX;
+	bool any = false;
+	int i;
+
+	mutex_lock(&metis_fboost_lock);
+	for (i = 0; i < METIS_FBOOST_CLUSTERS; i++) {
+		struct metis_fboost_cluster *fc = &metis_fb_clusters[i];
+
+		if (!fc->active)
+			continue;
+		if (time_after_eq(now, fc->until)) {
+			metis_fboost_release_cluster_locked(i);
+		} else {
+			any = true;
+			if (time_before(fc->until, next))
+				next = fc->until;
+		}
+	}
+	if (any) {
+		mod_delayed_work(system_wq, &metis_fboost_work,
+				 time_after(next, now) ? next - now : 1);
+	} else if (metis_fboost_corectl_on) {
+		metis_fboost_corectl_on = false;
+		metis_fboost_corectl(false);
+	}
+	mutex_unlock(&metis_fboost_lock);
+}
+
+static void metis_fboost_stop(void)
+{
+	mutex_lock(&metis_fboost_lock);
+	metis_fboost_stop_locked();
+	if (metis_fboost_corectl_on) {
+		metis_fboost_corectl_on = false;
+		metis_fboost_corectl(false);
+	}
+	mutex_unlock(&metis_fboost_lock);
+}
+
+static void metis_fboost_exit(void)
+{
+	int i;
+
+	mutex_lock(&metis_fboost_lock);
+	metis_fboost_stop_locked();
+	if (metis_fboost_corectl_on) {
+		metis_fboost_corectl_on = false;
+		metis_fboost_corectl(false);
+	}
+	for (i = 0; i < METIS_FBOOST_CLUSTERS; i++) {
+		struct metis_fboost_cluster *fc = &metis_fb_clusters[i];
+
+		if (fc->req_valid) {
+			freq_qos_remove_request(&fc->min_req);
+			fc->req_valid = false;
+		}
+		if (fc->policy) {
+			cpufreq_cpu_put(fc->policy);
+			fc->policy = NULL;
+		}
+	}
+	mutex_unlock(&metis_fboost_lock);
+}
+
+/*
+ * Stock metis.ko metis_link_init() (0xc90) / metis_link_exit() (0x2aa8)
+ * VIP propagation hooks.  All callbacks run in atomic or spinlock-held
+ * contexts, so they never sleep: VIP bits are updated with cmpxchg and the
+ * expiry/ref bookkeeping uses a spinlock + RCU-safe put_task_struct().
+ */
+#define METIS_VIP_LOCK			BIT(8)
+#define METIS_VIP_BINDER		BIT(9)
+#define METIS_VIP_ART_MUTEX		BIT(10)
+
+#define METIS_HOOK_BOOST_SLOTS		64
+#define METIS_FUTEX_WAIT_SLOTS		64
+/* Stock durations are in jiffies (HZ=250):
+ * do_set_lock_vip() 50, do_set_binder_vip() sync 50 / async 12,
+ * art-mutex owner 15.
+ */
+#define METIS_LOCK_VIP_JIFFIES		50UL
+#define METIS_BINDER_SYNC_JIFFIES	50UL
+#define METIS_BINDER_ASYNC_JIFFIES	12UL
+#define METIS_ART_MUTEX_JIFFIES		15UL
+#define METIS_FUTEX_RECORD_JIFFIES	(5UL * HZ)
+#define METIS_RWSEM_OWNER_FLAGS		0x3UL
+#define METIS_MUTEX_OWNER_FLAGS		0x7UL
+
+struct metis_hook_boost {
+	struct task_struct *task;
+	void *lock;
+	u64 bits;
+	unsigned long expires;
+};
+
+struct metis_futex_wait {
+	struct task_struct *waiter;
+	int owner_tid;
+	unsigned long expires;
+};
+
+/* Private to kernel/locking/rwsem.c; layout checked against 6.18 rwsem.c:375. */
+struct metis_rwsem_waiter {
+	struct list_head list;
+	struct task_struct *task;
+	int type;
+	unsigned long timeout;
+	bool handoff_set;
+	bool donor_wakeup;
+};
+
+static DEFINE_SPINLOCK(metis_hook_lock);
+static struct metis_hook_boost metis_boosts[METIS_HOOK_BOOST_SLOTS];
+static struct metis_futex_wait metis_futex_waits[METIS_FUTEX_WAIT_SLOTS];
+static atomic_t metis_futex_wait_count = ATOMIC_INIT(0);
+static struct delayed_work metis_hook_expiry_work;
+
+static bool metis_link_boost_enabled(void)
+{
+	return READ_ONCE(mi_fboost_enable) && READ_ONCE(mi_link_enable) &&
+	       READ_ONCE(vip_link_enable);
+}
+
+static bool metis_async_link_enabled(void)
+{
+	return READ_ONCE(mi_fboost_enable) &&
+	       READ_ONCE(mi_async_binder_link_enable) &&
+	       READ_ONCE(vip_link_async_binder);
+}
+
+/* A normal VIP task for lock/futex/binder propagation.  Stock vip mask
+ * (0x602b000) excludes the async-binder-only bit (0x4000).
+ */
+static bool metis_vip_task_generic(struct task_struct *p)
+{
+	u64 vip;
+
+	if (!p || (READ_ONCE(p->flags) & PF_KTHREAD))
+		return false;
+	vip = READ_ONCE(metis_vip(p));
+	if (vip & ~(u64)METIS_VIP_ASYNC_BINDER)
+		return true;
+	return READ_ONCE(metis_fbt(p)) & (METIS_VIP | METIS_VVIP);
+}
+
+static u64 metis_boost_other_bits_locked(struct task_struct *task, int skip)
+{
+	u64 bits = 0;
+	int i;
+
+	for (i = 0; i < METIS_HOOK_BOOST_SLOTS; i++)
+		if (i != skip && metis_boosts[i].task == task)
+			bits |= metis_boosts[i].bits;
+	return bits;
+}
+
+static void metis_hook_boost_task(struct task_struct *p, u64 bits,
+				  unsigned long delta, void *lock)
+{
+	struct metis_hook_boost *e;
+	struct task_struct *extra = NULL, *put_old = NULL;
+	u64 clear_old = 0;
+	unsigned long flags, expires, next = ULONG_MAX;
+	int i, slot = -1;
+
+	if (!p || !bits || (READ_ONCE(p->flags) & PF_KTHREAD))
+		return;
+	metis_vip_task_update(p, bits, bits);
+	expires = jiffies + delta;
+	get_task_struct(p);
+	extra = p;
+
+	spin_lock_irqsave(&metis_hook_lock, flags);
+	for (i = 0; i < METIS_HOOK_BOOST_SLOTS; i++) {
+		e = &metis_boosts[i];
+		if (!e->task) {
+			if (slot < 0)
+				slot = i;
+			continue;
+		}
+		if (lock) {
+			if (e->lock == lock) {
+				slot = i;
+				break;
+			}
+		} else if (!e->lock && e->task == p) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		unsigned long oldest = ULONG_MAX;
+
+		for (i = 0; i < METIS_HOOK_BOOST_SLOTS; i++) {
+			if (metis_boosts[i].task &&
+			    time_before(metis_boosts[i].expires, oldest)) {
+				oldest = metis_boosts[i].expires;
+				slot = i;
+			}
+		}
+	}
+	if (slot < 0) {
+		spin_unlock_irqrestore(&metis_hook_lock, flags);
+		put_task_struct(extra);
+		return;
+	}
+	e = &metis_boosts[slot];
+	if (e->task && e->task == p && e->lock == lock) {
+		e->bits |= bits;
+		if (time_after(expires, e->expires))
+			e->expires = expires;
+		goto out;
+	}
+	if (e->task) {
+		put_old = e->task;
+		clear_old = e->bits & ~metis_boost_other_bits_locked(put_old, slot);
+		if (put_old == p)
+			clear_old &= ~bits;
+		e->task = NULL;
+		e->lock = NULL;
+		e->bits = 0;
+		e->expires = 0;
+	}
+	e->task = extra;
+	e->lock = lock;
+	e->bits = bits;
+	e->expires = expires;
+	extra = NULL;
+out:
+	for (i = 0; i < METIS_HOOK_BOOST_SLOTS; i++) {
+		if (metis_boosts[i].task &&
+		    time_before(metis_boosts[i].expires, next))
+			next = metis_boosts[i].expires;
+	}
+	spin_unlock_irqrestore(&metis_hook_lock, flags);
+	if (extra)
+		put_task_struct(extra);
+	if (put_old) {
+		if (clear_old)
+			metis_vip_task_update(put_old, 0, clear_old);
+		put_task_struct(put_old);
+	}
+	if (next != ULONG_MAX)
+		mod_delayed_work(system_wq, &metis_hook_expiry_work,
+				 time_after(next, jiffies) ? next - jiffies : 1);
+}
+
+static void metis_hook_release_lock(void *lock)
+{
+	struct task_struct *task = NULL;
+	u64 clear_bits = 0;
+	unsigned long flags;
+	int i;
+
+	if (!lock ||
+	    !(READ_ONCE(metis_vip(current)) & METIS_VIP_LOCK))
+		return;
+	spin_lock_irqsave(&metis_hook_lock, flags);
+	for (i = 0; i < METIS_HOOK_BOOST_SLOTS; i++) {
+		struct metis_hook_boost *e = &metis_boosts[i];
+
+		if (e->task && e->lock == lock) {
+			task = e->task;
+			clear_bits = e->bits &
+				~metis_boost_other_bits_locked(task, i);
+			e->task = NULL;
+			e->lock = NULL;
+			e->bits = 0;
+			e->expires = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&metis_hook_lock, flags);
+	if (task) {
+		if (clear_bits)
+			metis_vip_task_update(task, 0, clear_bits);
+		put_task_struct(task);
+	}
+}
+
+static void metis_hook_expiry_workfn(struct work_struct *work)
+{
+	for (;;) {
+		struct task_struct *clear_task = NULL, *put_waiter = NULL;
+		u64 clear_bits = 0;
+		unsigned long flags, now, next = ULONG_MAX;
+		int i;
+
+		spin_lock_irqsave(&metis_hook_lock, flags);
+		now = jiffies;
+		for (i = 0; i < METIS_HOOK_BOOST_SLOTS; i++) {
+			struct metis_hook_boost *e = &metis_boosts[i];
+
+			if (!e->task)
+				continue;
+			if (time_after_eq(now, e->expires)) {
+				clear_task = e->task;
+				clear_bits = e->bits &
+					~metis_boost_other_bits_locked(e->task, i);
+				e->task = NULL;
+				e->lock = NULL;
+				e->bits = 0;
+				e->expires = 0;
+				break;
+			}
+			if (time_before(e->expires, next))
+				next = e->expires;
+		}
+		if (!clear_task) {
+			for (i = 0; i < METIS_FUTEX_WAIT_SLOTS; i++) {
+				struct metis_futex_wait *w = &metis_futex_waits[i];
+
+				if (!w->waiter)
+					continue;
+				if (time_after_eq(now, w->expires)) {
+					put_waiter = w->waiter;
+					w->waiter = NULL;
+					w->owner_tid = 0;
+					w->expires = 0;
+					atomic_dec(&metis_futex_wait_count);
+					break;
+				}
+				if (time_before(w->expires, next))
+					next = w->expires;
+			}
+		}
+		if (!clear_task && !put_waiter) {
+			spin_unlock_irqrestore(&metis_hook_lock, flags);
+			if (next != ULONG_MAX)
+				mod_delayed_work(system_wq,
+						 &metis_hook_expiry_work,
+						 time_after(next, jiffies) ?
+						 next - jiffies : 1);
+			return;
+		}
+		spin_unlock_irqrestore(&metis_hook_lock, flags);
+		if (clear_task) {
+			if (clear_bits)
+				metis_vip_task_update(clear_task, 0, clear_bits);
+			put_task_struct(clear_task);
+		}
+		if (put_waiter)
+			put_task_struct(put_waiter);
+	}
+}
+
+static void metis_futex_wait_record(struct task_struct *waiter, int owner_tid)
+{
+	struct task_struct *evicted = NULL;
+	unsigned long flags, expires = jiffies + METIS_FUTEX_RECORD_JIFFIES;
+	int i, slot = -1;
+
+	spin_lock_irqsave(&metis_hook_lock, flags);
+	for (i = 0; i < METIS_FUTEX_WAIT_SLOTS; i++) {
+		if (metis_futex_waits[i].waiter == waiter) {
+			slot = i;
+			break;
+		}
+		if (!metis_futex_waits[i].waiter && slot < 0)
+			slot = i;
+	}
+	if (slot < 0) {
+		unsigned long oldest = ULONG_MAX;
+
+		for (i = 0; i < METIS_FUTEX_WAIT_SLOTS; i++) {
+			if (metis_futex_waits[i].waiter &&
+			    time_before(metis_futex_waits[i].expires, oldest)) {
+				oldest = metis_futex_waits[i].expires;
+				slot = i;
+			}
+		}
+		if (slot < 0) {
+			spin_unlock_irqrestore(&metis_hook_lock, flags);
+			return;
+		}
+		evicted = metis_futex_waits[slot].waiter;
+		metis_futex_waits[slot].waiter = NULL;
+		atomic_dec(&metis_futex_wait_count);
+	}
+	if (!metis_futex_waits[slot].waiter) {
+		get_task_struct(waiter);
+		metis_futex_waits[slot].waiter = waiter;
+		atomic_inc(&metis_futex_wait_count);
+	}
+	metis_futex_waits[slot].owner_tid = owner_tid;
+	metis_futex_waits[slot].expires = expires;
+	spin_unlock_irqrestore(&metis_hook_lock, flags);
+	if (evicted)
+		put_task_struct(evicted);
+	mod_delayed_work(system_wq, &metis_hook_expiry_work,
+			 time_after(expires, jiffies) ? expires - jiffies : 1);
+}
+
+static bool metis_futex_wait_take(struct task_struct *waiter, int *owner_tid_out,
+				  bool match_owner, int owner_pid)
+{
+	struct task_struct *evicted = NULL;
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	if (!waiter || atomic_read(&metis_futex_wait_count) == 0)
+		return false;
+	spin_lock_irqsave(&metis_hook_lock, flags);
+	for (i = 0; i < METIS_FUTEX_WAIT_SLOTS; i++) {
+		struct metis_futex_wait *w = &metis_futex_waits[i];
+
+		if (w->waiter != waiter)
+			continue;
+		if (match_owner && w->owner_tid != owner_pid)
+			continue;
+		if (owner_tid_out)
+			*owner_tid_out = w->owner_tid;
+		evicted = w->waiter;
+		w->waiter = NULL;
+		w->owner_tid = 0;
+		w->expires = 0;
+		atomic_dec(&metis_futex_wait_count);
+		found = true;
+		break;
+	}
+	spin_unlock_irqrestore(&metis_hook_lock, flags);
+	if (evicted)
+		put_task_struct(evicted);
+	return found;
+}
+
+static void metis_futex_clear_owner_art_mutex(int tid)
+{
+	struct task_struct *owner;
+
+	if (tid <= 0)
+		return;
+	owner = find_get_task_by_vpid(tid);
+	if (!owner)
+		return;
+	if (!(READ_ONCE(owner->flags) & PF_KTHREAD) &&
+	    (READ_ONCE(metis_vip(owner)) & METIS_VIP_ART_MUTEX))
+		metis_vip_task_update(owner, 0, METIS_VIP_ART_MUTEX);
+	put_task_struct(owner);
+}
+
+/* ---- Binder hooks (stock do_set_binder_vip @ 0x954) ---- */
+static void metis_binder_set_priority_hook(void *ignore,
+					   struct binder_transaction *t,
+					   struct task_struct *task)
+{
+	struct task_struct *caller;
+
+	if (!t || !task || !READ_ONCE(mi_fboost_enable))
+		return;
+	caller = (t->from && t->from->task) ? t->from->task : current;
+	if (t->flags & TF_ONE_WAY) {
+		if (!metis_async_link_enabled())
+			return;
+		if (READ_ONCE(metis_vip(caller)) & METIS_VIP_ASYNC_BINDER)
+			metis_hook_boost_task(task, METIS_VIP_BINDER,
+					      METIS_BINDER_ASYNC_JIFFIES,
+					      NULL);
+		return;
+	}
+	if (!metis_link_boost_enabled())
+		return;
+	if (metis_vip_task_generic(caller))
+		metis_hook_boost_task(task, METIS_VIP_BINDER,
+				      METIS_BINDER_SYNC_JIFFIES, NULL);
+}
+
+static void metis_binder_restore_priority_hook(void *ignore,
+					       struct binder_transaction *t)
+{
+	if (!READ_ONCE(mi_fboost_enable))
+		return;
+	/* Stock clears the binder bit on the task passed as current; 6.18's
+	 * hook passes only @t, so current is the restored thread.
+	 */
+	if (READ_ONCE(metis_vip(current)) & METIS_VIP_BINDER)
+		metis_vip_task_update(current, 0, METIS_VIP_BINDER);
+}
+
+/* ---- Futex hooks (stock mi_do_futex @ 0x1e5c et al.) ---- */
+static void metis_alter_futex_plist_add_hook(void *ignore,
+					     struct plist_node *node,
+					     struct plist_head *head,
+					     bool *already_on_hb)
+{
+	if (!node || !head || !already_on_hb || *already_on_hb)
+		return;
+	if (!metis_link_boost_enabled())
+		return;
+	if (!metis_vip_task_generic(current))
+		return;
+	if (current->prio < MAX_RT_PRIO)
+		return;
+	/* Stock inserts the VIP waiter ahead of normal waiters.  Using the
+	 * plist priority keeps prio_list/node_list consistent for plist_del().
+	 */
+	if (node->prio >= MAX_RT_PRIO)
+		node->prio = MAX_RT_PRIO - 1;
+}
+
+static void metis_do_futex_hook(void *ignore, u32 __user *uaddr, int cmd,
+				unsigned int *flags, u32 __user *uaddr2)
+{
+	u32 word;
+	int tgid = READ_ONCE(cold_start_app_tgid);
+	int owner_tid;
+
+	if (!metis_link_boost_enabled() || !uaddr)
+		return;
+	if (cmd != FUTEX_WAIT && cmd != FUTEX_WAIT_BITSET)
+		return;
+	if (!tgid || !metis_vip_task_generic(current))
+		return;
+	/* Non-sleeping uaccess; stock mi_do_futex() brackets __get_user()
+	 * with pagefault_disable() as well.
+	 */
+	pagefault_disable();
+	if (__get_user(word, uaddr)) {
+		pagefault_enable();
+		return;
+	}
+	pagefault_enable();
+	/* Stock mi_do_futex() records the ART lock owner tid from the futex
+	 * word only for the coldstart app tgid.
+	 */
+	if ((word & 0xffff) != (u32)tgid)
+		return;
+	owner_tid = ((int)word) >> 16;
+	if (owner_tid <= 0 || owner_tid == task_pid_vnr(current))
+		return;
+	metis_futex_wait_record(current, owner_tid);
+}
+
+static void metis_futex_sleep_start_hook(void *ignore, struct task_struct *p)
+{
+	struct task_struct *owner;
+	unsigned long flags;
+	int owner_tid = 0, i;
+	bool found = false;
+
+	if (!p || !metis_link_boost_enabled() ||
+	    !metis_vip_task_generic(p))
+		return;
+	if (atomic_read(&metis_futex_wait_count) == 0)
+		return;
+	spin_lock_irqsave(&metis_hook_lock, flags);
+	for (i = 0; i < METIS_FUTEX_WAIT_SLOTS; i++) {
+		if (metis_futex_waits[i].waiter == p) {
+			owner_tid = metis_futex_waits[i].owner_tid;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&metis_hook_lock, flags);
+	if (!found || owner_tid <= 0)
+		return;
+	owner = find_get_task_by_vpid(owner_tid);
+	if (!owner)
+		return;
+	if (owner != p && !(READ_ONCE(owner->flags) & PF_KTHREAD) &&
+	    !(READ_ONCE(metis_vip(owner)) & METIS_VIP_ART_MUTEX))
+		metis_hook_boost_task(owner, METIS_VIP_ART_MUTEX,
+				      METIS_ART_MUTEX_JIFFIES, NULL);
+	put_task_struct(owner);
+}
+
+static void metis_futex_wake_traverse_hook(void *ignore,
+					   struct plist_head *chain,
+					   int *target_nr, union futex_key key,
+					   u32 bitset)
+{
+	struct futex_q *q;
+
+	if (!chain || !metis_link_boost_enabled() ||
+	    atomic_read(&metis_futex_wait_count) == 0)
+		return;
+	if (!(READ_ONCE(metis_vip(current)) & METIS_VIP_ART_MUTEX))
+		return;
+	plist_for_each_entry(q, chain, list) {
+		if (q->pi_state || q->rt_waiter || !q->task)
+			continue;
+		if (!futex_match(&q->key, &key))
+			continue;
+		if (!(q->bitset & bitset))
+			continue;
+		if (!metis_futex_wait_take(q->task, NULL, true,
+					   task_pid_vnr(current)))
+			continue;
+		if (READ_ONCE(metis_vip(current)) & METIS_VIP_ART_MUTEX)
+			metis_vip_task_update(current, 0, METIS_VIP_ART_MUTEX);
+		break;
+	}
+}
+
+static void metis_futex_wait_end_hook(void *ignore, unsigned int flags,
+				      u32 bitset)
+{
+	int owner_tid = 0;
+
+	if (!metis_link_boost_enabled())
+		return;
+	if (metis_futex_wait_take(current, &owner_tid, false, 0))
+		metis_futex_clear_owner_art_mutex(owner_tid);
+}
+
+/* ---- rwsem hooks (stock mi_rwsem_* @ 0x103c/0x120c/0x12a8/0x2e28) ---- */
+static int metis_rwsem_waiter_prio(struct task_struct *p)
+{
+	if (!metis_vip_task_generic(p))
+		return 5;
+	return 2;
+}
+
+static void metis_alter_rwsem_list_add_hook(void *ignore,
+					    struct rwsem_waiter *waiter,
+					    struct rw_semaphore *sem,
+					    bool *already_on_list)
+{
+	struct metis_rwsem_waiter *new_w, *w;
+
+	if (!waiter || !sem || !already_on_list || *already_on_list)
+		return;
+	if (!metis_link_boost_enabled() ||
+	    !metis_vip_task_generic(current))
+		return;
+	new_w = (struct metis_rwsem_waiter *)waiter;
+	list_for_each_entry(w, &sem->wait_list, list) {
+		if (w->handoff_set)
+			continue;
+		if (metis_rwsem_waiter_prio(w->task) <= 2)
+			continue;
+		list_add_tail(&new_w->list, &w->list);
+		*already_on_list = true;
+		return;
+	}
+	list_add_tail(&new_w->list, &sem->wait_list);
+	*already_on_list = true;
+}
+
+static void metis_rwsem_wait_start_common(struct rw_semaphore *sem)
+{
+	struct task_struct *owner;
+	unsigned long raw;
+
+	if (!sem || !metis_link_boost_enabled() ||
+	    !metis_vip_task_generic(current))
+		return;
+	/* Stock boosts the writer owner only (reader owners are ambiguous). */
+	if (!(atomic_long_read(&sem->count) & RWSEM_WRITER_LOCKED))
+		return;
+	rcu_read_lock();
+	raw = atomic_long_read(&sem->owner);
+	owner = (struct task_struct *)(raw & ~METIS_RWSEM_OWNER_FLAGS);
+	if (owner && owner != current &&
+	    refcount_inc_not_zero(&owner->usage)) {
+		rcu_read_unlock();
+		metis_hook_boost_task(owner, METIS_VIP_LOCK,
+				      METIS_LOCK_VIP_JIFFIES, sem);
+		put_task_struct(owner);
+		return;
+	}
+	rcu_read_unlock();
+}
+
+static void metis_rwsem_write_wait_start_hook(void *ignore,
+					      struct rw_semaphore *sem)
+{
+	metis_rwsem_wait_start_common(sem);
+}
+
+static void metis_rwsem_read_wait_start_hook(void *ignore,
+					     struct rw_semaphore *sem)
+{
+	metis_rwsem_wait_start_common(sem);
+}
+
+static void metis_rwsem_release_hook(void *ignore, struct rw_semaphore *sem)
+{
+	metis_hook_release_lock(sem);
+}
+
+/* ---- mutex / rtmutex hooks (stock do_set_lock_vip @ 0x2c34) ---- */
+static void metis_mutex_wait_start_hook(void *ignore, struct mutex *lock)
+{
+	struct task_struct *owner;
+	unsigned long raw;
+
+	if (!lock || !metis_link_boost_enabled() ||
+	    !metis_vip_task_generic(current))
+		return;
+	raw = atomic_long_read(&lock->owner);
+	owner = (struct task_struct *)(raw & ~METIS_MUTEX_OWNER_FLAGS);
+	if (!owner || owner == current ||
+	    !refcount_inc_not_zero(&owner->usage))
+		return;
+	metis_hook_boost_task(owner, METIS_VIP_LOCK,
+			      METIS_LOCK_VIP_JIFFIES, lock);
+	put_task_struct(owner);
+}
+
+static void metis_mutex_release_hook(void *ignore, struct mutex *lock)
+{
+	metis_hook_release_lock(lock);
+}
+
+static void metis_rtmutex_wait_start_hook(void *ignore,
+					  struct rt_mutex_base *lock)
+{
+	struct task_struct *owner;
+
+	if (!lock || !metis_link_boost_enabled() ||
+	    !metis_vip_task_generic(current))
+		return;
+	owner = rt_mutex_owner(lock);
+	if (!owner || owner == current ||
+	    !refcount_inc_not_zero(&owner->usage))
+		return;
+	metis_hook_boost_task(owner, METIS_VIP_LOCK,
+			      METIS_LOCK_VIP_JIFFIES, lock);
+	put_task_struct(owner);
+}
+
+static void metis_rtmutex_release_hook(void *ignore, struct rt_mutex *lock)
+{
+	metis_hook_release_lock(lock);
+}
+
+static void metis_hook_tables_cleanup(void)
+{
+	for (;;) {
+		struct task_struct *task = NULL, *waiter = NULL;
+		u64 bits = 0;
+		unsigned long flags;
+		int i;
+
+		spin_lock_irqsave(&metis_hook_lock, flags);
+		for (i = 0; i < METIS_HOOK_BOOST_SLOTS; i++) {
+			if (metis_boosts[i].task) {
+				task = metis_boosts[i].task;
+				bits = metis_boosts[i].bits;
+				metis_boosts[i].task = NULL;
+				metis_boosts[i].lock = NULL;
+				metis_boosts[i].bits = 0;
+				metis_boosts[i].expires = 0;
+				break;
+			}
+		}
+		if (!task) {
+			for (i = 0; i < METIS_FUTEX_WAIT_SLOTS; i++) {
+				if (metis_futex_waits[i].waiter) {
+					waiter = metis_futex_waits[i].waiter;
+					metis_futex_waits[i].waiter = NULL;
+					metis_futex_waits[i].owner_tid = 0;
+					metis_futex_waits[i].expires = 0;
+					atomic_dec(&metis_futex_wait_count);
+					break;
+				}
+			}
+		}
+		spin_unlock_irqrestore(&metis_hook_lock, flags);
+		if (!task && !waiter)
+			return;
+		if (task) {
+			metis_vip_task_update(task, 0, bits);
+			put_task_struct(task);
+		}
+		if (waiter)
+			put_task_struct(waiter);
+	}
+}
+
+static void metis_hooks_init(void)
+{
+	int ret;
+
+#define METIS_REG_HOOK(fn, cb)						\
+	do {								\
+		ret = register_trace_##fn(cb, NULL);			\
+		if (ret)						\
+			pr_warn("register %s failed: %d\n", #fn, ret);	\
+	} while (0)
+	METIS_REG_HOOK(android_vh_binder_set_priority,
+		       metis_binder_set_priority_hook);
+	METIS_REG_HOOK(android_vh_binder_restore_priority,
+		       metis_binder_restore_priority_hook);
+	METIS_REG_HOOK(android_vh_alter_futex_plist_add,
+		       metis_alter_futex_plist_add_hook);
+	METIS_REG_HOOK(android_vh_do_futex, metis_do_futex_hook);
+	METIS_REG_HOOK(android_vh_futex_sleep_start,
+		       metis_futex_sleep_start_hook);
+	METIS_REG_HOOK(android_vh_futex_wake_traverse_plist,
+		       metis_futex_wake_traverse_hook);
+	METIS_REG_HOOK(android_vh_futex_wait_end, metis_futex_wait_end_hook);
+	METIS_REG_HOOK(android_vh_alter_rwsem_list_add,
+		       metis_alter_rwsem_list_add_hook);
+	METIS_REG_HOOK(android_vh_rwsem_write_wait_start,
+		       metis_rwsem_write_wait_start_hook);
+	METIS_REG_HOOK(android_vh_rwsem_read_wait_start,
+		       metis_rwsem_read_wait_start_hook);
+	METIS_REG_HOOK(android_vh_rwsem_wake_finish, metis_rwsem_release_hook);
+	METIS_REG_HOOK(android_vh_rwsem_lock_released, metis_rwsem_release_hook);
+	METIS_REG_HOOK(android_vh_mutex_wait_start, metis_mutex_wait_start_hook);
+	METIS_REG_HOOK(android_vh_mutex_lock_released, metis_mutex_release_hook);
+	METIS_REG_HOOK(android_vh_rtmutex_wait_start,
+		       metis_rtmutex_wait_start_hook);
+	METIS_REG_HOOK(android_vh_rtmutex_lock_released,
+		       metis_rtmutex_release_hook);
+#undef METIS_REG_HOOK
+}
+
+static void metis_hooks_exit(void)
+{
+	unregister_trace_android_vh_binder_set_priority(
+		metis_binder_set_priority_hook, NULL);
+	unregister_trace_android_vh_binder_restore_priority(
+		metis_binder_restore_priority_hook, NULL);
+	unregister_trace_android_vh_alter_futex_plist_add(
+		metis_alter_futex_plist_add_hook, NULL);
+	unregister_trace_android_vh_do_futex(metis_do_futex_hook, NULL);
+	unregister_trace_android_vh_futex_sleep_start(
+		metis_futex_sleep_start_hook, NULL);
+	unregister_trace_android_vh_futex_wake_traverse_plist(
+		metis_futex_wake_traverse_hook, NULL);
+	unregister_trace_android_vh_futex_wait_end(
+		metis_futex_wait_end_hook, NULL);
+	unregister_trace_android_vh_alter_rwsem_list_add(
+		metis_alter_rwsem_list_add_hook, NULL);
+	unregister_trace_android_vh_rwsem_write_wait_start(
+		metis_rwsem_write_wait_start_hook, NULL);
+	unregister_trace_android_vh_rwsem_read_wait_start(
+		metis_rwsem_read_wait_start_hook, NULL);
+	unregister_trace_android_vh_rwsem_wake_finish(
+		metis_rwsem_release_hook, NULL);
+	unregister_trace_android_vh_rwsem_lock_released(
+		metis_rwsem_release_hook, NULL);
+	unregister_trace_android_vh_mutex_wait_start(
+		metis_mutex_wait_start_hook, NULL);
+	unregister_trace_android_vh_mutex_lock_released(
+		metis_mutex_release_hook, NULL);
+	unregister_trace_android_vh_rtmutex_wait_start(
+		metis_rtmutex_wait_start_hook, NULL);
+	unregister_trace_android_vh_rtmutex_lock_released(
+		metis_rtmutex_release_hook, NULL);
+	cancel_delayed_work_sync(&metis_hook_expiry_work);
+	metis_hook_tables_cleanup();
 }
 
 struct metis_list {
@@ -447,6 +1731,340 @@ static __poll_t metis_poll(struct file *filp, struct poll_table_struct *wait)
 	return EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
 }
 
+#ifdef ROTHKO_TASK_POLICY
+#define METIS_DEFAULT_VIP_MS		1000
+#define METIS_ASYNC_BINDER_MAX_MS	48
+#define METIS_DYNAMIC_PRIO_MIN_MS	100
+#define METIS_DYNAMIC_PRIO_MAX_MS	5000
+#define METIS_VIP_CLEAN_MASK		(METIS_VIP_SPEED_TOUCH | METIS_VIP_UI | \
+					 METIS_VIP_RENDER)
+
+static struct task_struct *metis_ioctl_get_task(pid_t pid, bool allow_self,
+						int *err)
+{
+	struct task_struct *p = NULL;
+
+	if (pid <= 0) {
+		if (allow_self && pid == 0) {
+			get_task_struct(current);
+			return current;
+		}
+		*err = -EINVAL;
+		return NULL;
+	}
+	if (allow_self && pid == task_pid_vnr(current)) {
+		get_task_struct(current);
+		return current;
+	}
+	rcu_read_lock();
+	p = find_task_by_vpid(pid);
+	if (p)
+		get_task_struct(p);
+	rcu_read_unlock();
+	if (!p)
+		*err = -EINVAL;
+	return p;
+}
+
+static void metis_note_foreground(struct task_struct *p)
+{
+	int uid = __kuid_val(task_uid(p));
+
+	if (uid != READ_ONCE(metis_foreground_uid)) {
+		if (READ_ONCE(metis_debug))
+			pr_info("change foreground uid from %d to %d\n",
+				READ_ONCE(metis_foreground_uid), uid);
+		WRITE_ONCE(metis_foreground_uid, uid);
+	}
+	WRITE_ONCE(metis_foreground_pid, task_pid_vnr(p));
+}
+
+static bool metis_speed_touch_enabled(void)
+{
+	return READ_ONCE(speed_touch_enable) &&
+	       READ_ONCE(trace_motion_event);
+}
+
+static long metis_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	void __user *uarg = (void __user *)arg;
+	unsigned int nr = _IOC_NR(cmd);
+	unsigned int size = _IOC_SIZE(cmd);
+	struct metis_req_u64 req;
+	struct task_struct *p;
+	unsigned int ms;
+	int ret;
+
+	if (!READ_ONCE(mi_fboost_enable))
+		return -EPERM;
+
+	atomic64_inc(&metis_ioctl_count);
+	if (READ_ONCE(metis_debug))
+		pr_info("ioctl nr 0x%02x cmd 0x%08x\n", nr, cmd);
+
+	switch (nr) {
+	case 0x00:
+		/* UI frame token: record ui_last_cpu/foreground and mark UI VIP. */
+		WRITE_ONCE(metis_ui_last_cpu, raw_smp_processor_id());
+		metis_note_foreground(current);
+		WRITE_ONCE(metis_vtask_monitor_beg, local_clock());
+		WRITE_ONCE(metis_vtask_monitor, true);
+		return metis_vip_set_state(current, METIS_VIP_UI,
+					   METIS_DEFAULT_VIP_MS, true);
+
+	case 0x01:
+		/* Render frame token: record ren_last_cpu and mark render VIP. */
+		WRITE_ONCE(metis_ren_last_cpu, raw_smp_processor_id());
+		metis_note_foreground(current);
+		return metis_vip_set_state(current, METIS_VIP_RENDER,
+					   METIS_DEFAULT_VIP_MS, true);
+
+	case 0x02:
+		/* Foreground update with a default-duration dynamic VIP grant. */
+		metis_note_foreground(current);
+		return metis_vip_set_state(current, METIS_VIP_DYNAMIC,
+					   METIS_DEFAULT_VIP_MS, true);
+
+	case 0x03:
+		/* UI frame token release: end vtask monitor and drop fboost. */
+		WRITE_ONCE(metis_vtask_monitor_end, local_clock());
+		WRITE_ONCE(metis_vtask_monitor, false);
+		metis_fboost_stop();
+		return metis_vip_set_state(current, METIS_VIP_UI, 0, false);
+
+	case 0x04:
+	case 0x05:
+		/* Reserved upstream commands: genuinely no-op in stock metis.ko. */
+		return 0;
+
+	case 0x06: {
+		int cpu = READ_ONCE(metis_ui_last_cpu);
+		int cluster;
+
+		if (!READ_ONCE(mi_freq_enable))
+			return 0;
+		if (cpu < 0)
+			cpu = raw_smp_processor_id();
+		cluster = metis_cpu_to_cluster(cpu);
+		if (cluster < 0)
+			cluster = metis_cpu_to_cluster(raw_smp_processor_id());
+		if (cluster < 0)
+			return -EINVAL;
+		WRITE_ONCE(metis_frame_boost_start, local_clock());
+		return metis_fboost_start(cluster, READ_ONCE(mi_boost_duration));
+	}
+
+	case 0x07:
+		/* {s32 pid; u32 time_ms}: set dynamic VIP on pid. */
+		if (size != sizeof(req))
+			return -EINVAL;
+		if (!uarg || copy_from_user(&req, uarg, sizeof(req)))
+			return -EFAULT;
+		mutex_lock(&metis_state_lock);
+		metis_last_vip = req;
+		mutex_unlock(&metis_state_lock);
+		if (req.pid <= 0)
+			return -EINVAL;
+		p = metis_ioctl_get_task(req.pid, false, &ret);
+		if (!p)
+			return ret;
+		ms = req.val ? min_t(u32, req.val, 10000U) :
+			       METIS_DEFAULT_VIP_MS;
+		if (READ_ONCE(metis_debug))
+			pr_info("set dynamic vip pid %d time %u\n", req.pid, ms);
+		ret = metis_vip_set_state(p, METIS_VIP_DYNAMIC, ms, true);
+		put_task_struct(p);
+		return ret;
+
+	case 0x08:
+		/* {s32 pid; u32 val}: dynamic vtask priority VIP window. */
+		if (size != sizeof(req))
+			return -EINVAL;
+		if (!uarg || copy_from_user(&req, uarg, sizeof(req)))
+			return -EFAULT;
+		mutex_lock(&metis_state_lock);
+		metis_last_vip = req;
+		mutex_unlock(&metis_state_lock);
+		p = metis_ioctl_get_task(req.pid, true, &ret);
+		if (!p)
+			return ret;
+		ms = clamp_t(u32, req.val, METIS_DYNAMIC_PRIO_MIN_MS,
+			     METIS_DYNAMIC_PRIO_MAX_MS);
+		ret = metis_vip_set_state(p, METIS_VIP_DYNAMIC, ms, true);
+		put_task_struct(p);
+		return ret;
+
+	case 0x09:
+		/* {s32 pid}: clear dynamic VIP on pid (0 means current). */
+		if (size != sizeof(req))
+			return -EINVAL;
+		if (!uarg || copy_from_user(&req, uarg, sizeof(req)))
+			return -EFAULT;
+		p = metis_ioctl_get_task(req.pid, true, &ret);
+		if (!p)
+			return ret;
+		ret = metis_vip_set_state(p, METIS_VIP_DYNAMIC, 0, false);
+		if (READ_ONCE(metis_debug))
+			pr_info("clear dynamic vip pid %d\n", req.pid);
+		put_task_struct(p);
+		return ret;
+
+	case 0x0a:
+		/* {s32 pid; u32 time_ms}: async binder-link VIP window. */
+		if (size != sizeof(req))
+			return -EINVAL;
+		if (!uarg || copy_from_user(&req, uarg, sizeof(req)))
+			return -EFAULT;
+		mutex_lock(&metis_state_lock);
+		metis_last_vip = req;
+		mutex_unlock(&metis_state_lock);
+		if (!READ_ONCE(mi_async_binder_link_enable))
+			return 0;
+		p = metis_ioctl_get_task(req.pid, true, &ret);
+		if (!p)
+			return ret;
+		ms = req.val ? min_t(u32, req.val,
+				     METIS_ASYNC_BINDER_MAX_MS) :
+			       METIS_ASYNC_BINDER_MAX_MS;
+		ms = max_t(u32, ms, 1);
+		ret = metis_vip_set_state(p, METIS_VIP_ASYNC_BINDER, ms, true);
+		put_task_struct(p);
+		return ret;
+
+	case 0x0b:
+		/* Cancel async binder-link VIP on the calling thread. */
+		return metis_vip_set_state(current, METIS_VIP_ASYNC_BINDER,
+					   0, false);
+
+	case 0x0c:
+	case 0x0d:
+	case 0x0e:
+		/* Reserved upstream commands: genuinely no-op in stock metis.ko. */
+		return 0;
+
+	case 0x0f:
+		/* SF motion/speed-touch event: record sf_last_cpu + VIP. */
+		WRITE_ONCE(metis_sf_last_cpu, raw_smp_processor_id());
+		if (!metis_speed_touch_enabled())
+			return 0;
+		return metis_vip_set_state(current, METIS_VIP_SPEED_TOUCH,
+					   METIS_DEFAULT_VIP_MS, true);
+
+	case 0x10:
+		/* HWC motion/speed-touch event: record hwc_last_cpu + VIP. */
+		WRITE_ONCE(metis_hwc_last_cpu, raw_smp_processor_id());
+		if (!metis_speed_touch_enabled())
+			return 0;
+		return metis_vip_set_state(current, METIS_VIP_SPEED_TOUCH,
+					   METIS_DEFAULT_VIP_MS, true);
+
+	case 0x11:
+	case 0x12:
+		/* Speed-touch release: clean UI/render/touch VIP reasons. */
+		if (!metis_speed_touch_enabled())
+			return 0;
+		return metis_vip_set_state(current, METIS_VIP_CLEAN_MASK,
+					   0, false);
+
+	default:
+		return -ENOTTY;
+	}
+}
+
+static long metis_link_ioctl(struct file *filp, unsigned int cmd,
+			     unsigned long arg)
+{
+	void __user *uarg = (void __user *)arg;
+	unsigned int nr = _IOC_NR(cmd);
+	unsigned int size = _IOC_SIZE(cmd);
+	struct metis_req_u64 req;
+	struct task_struct *p;
+	struct pid *old_pid = NULL;
+	int ret;
+
+	if (!READ_ONCE(mi_fboost_enable))
+		return 0;
+
+	atomic64_inc(&metis_link_ioctl_count);
+	if (READ_ONCE(metis_debug))
+		pr_info("link ioctl nr 0x%02x cmd 0x%08x\n", nr, cmd);
+
+	switch (nr) {
+	case 0x00:
+		/* {s32 pid; u32 flags}: exclusive link VIP for pid. */
+		if (size && size < sizeof(req))
+			return -EINVAL;
+		if (!uarg || copy_from_user(&req, uarg, sizeof(req)))
+			return -EFAULT;
+		mutex_lock(&metis_state_lock);
+		metis_last_link = req;
+		mutex_unlock(&metis_state_lock);
+		if (req.pid <= 0)
+			return -EINVAL;
+		mutex_lock(&metis_state_lock);
+		if (metis_link_pid) {
+			/* Stock keeps the first active link VIP until release. */
+			mutex_unlock(&metis_state_lock);
+			return 0;
+		}
+		mutex_unlock(&metis_state_lock);
+		p = metis_ioctl_get_task(req.pid, false, &ret);
+		if (!p)
+			return ret;
+		ret = metis_vip_set_state(p, METIS_VIP_LINK, 200, true);
+		if (!ret) {
+			mutex_lock(&metis_state_lock);
+			if (!metis_link_pid) {
+				metis_link_pid = get_task_pid(p, PIDTYPE_PID);
+				if (!metis_link_pid)
+					ret = -ESRCH;
+			} else {
+				ret = metis_vip_set_state(p, METIS_VIP_LINK,
+							  0, false);
+			}
+			mutex_unlock(&metis_state_lock);
+		}
+		put_task_struct(p);
+		return ret;
+
+	case 0x01:
+		/* Clear the active link VIP recorded by cmd 0x00. */
+		mutex_lock(&metis_state_lock);
+		old_pid = metis_link_pid;
+		metis_link_pid = NULL;
+		mutex_unlock(&metis_state_lock);
+		if (old_pid) {
+			p = get_pid_task(old_pid, PIDTYPE_PID);
+			if (p) {
+				metis_vip_set_state(p, METIS_VIP_LINK, 0, false);
+				put_task_struct(p);
+			}
+			put_pid(old_pid);
+		}
+		return 0;
+
+	case 0x02:
+		/* No-op in stock metis_link_ioctl. */
+		return 0;
+
+	case 0x03:
+		/* Cold-start app link VIP on the calling thread. */
+		if (READ_ONCE(cold_start_app_tgid) &&
+		    current->tgid == READ_ONCE(cold_start_app_tgid))
+			return metis_vip_set_state(current, METIS_VIP_COLDSTART,
+						   200, true);
+		return 0;
+
+	case 0x04:
+		/* Clear cold-start link VIP on the calling thread. */
+		return metis_vip_set_state(current, METIS_VIP_COLDSTART,
+					   0, false);
+
+	default:
+		return -ENOTTY;
+	}
+}
+#else /* ROTHKO_TASK_POLICY */
 static long metis_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	void __user *uarg = (void __user *)arg;
@@ -458,36 +2076,21 @@ static long metis_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return -EPERM;
 
 	atomic64_inc(&metis_ioctl_count);
-
 	switch (nr) {
-	case 0x07:
-	case 0x08:
-	case 0x09:
-	case 0x0a:
-		if (uarg) {
-			if (copy_from_user(&req, uarg, sizeof(req)))
-				return -EFAULT;
-			mutex_lock(&metis_state_lock);
-			metis_last_vip = req;
-			mutex_unlock(&metis_state_lock);
-		}
-		return 0;
-
+	case 0x07 ... 0x0a:
+		if (size != sizeof(req))
+			return -EINVAL;
+		if (!uarg || copy_from_user(&req, uarg, sizeof(req)))
+			return -EFAULT;
+		mutex_lock(&metis_state_lock);
+		metis_last_vip = req;
+		mutex_unlock(&metis_state_lock);
+		return -EOPNOTSUPP;
 	case 0x00 ... 0x06:
 	case 0x0b ... 0x12:
-		return 0;
-
+		return -EOPNOTSUPP;
 	default:
-		if (size > PAGE_SIZE)
-			return -EINVAL;
-		if ((_IOC_DIR(cmd) & _IOC_WRITE) && size > 0 &&
-		    size <= METIS_MAX_IOCTL_COPY && uarg) {
-			u8 tmp[METIS_MAX_IOCTL_COPY];
-
-			if (copy_from_user(tmp, uarg, size))
-				return -EFAULT;
-		}
-		return 0;
+		return -ENOTTY;
 	}
 }
 
@@ -501,36 +2104,24 @@ static long metis_link_ioctl(struct file *filp, unsigned int cmd,
 
 	if (!READ_ONCE(mi_fboost_enable))
 		return 0;
-
 	atomic64_inc(&metis_link_ioctl_count);
-
 	switch (nr) {
 	case 0x00:
-		if (uarg) {
-			if (copy_from_user(&req, uarg, sizeof(req)))
-				return -EFAULT;
-			mutex_lock(&metis_state_lock);
-			metis_last_link = req;
-			mutex_unlock(&metis_state_lock);
-		}
-		return 0;
-
-	case 0x01 ... 0x04:
-		return 0;
-
-	default:
-		if (size > PAGE_SIZE)
+		if (size && size < sizeof(req))
 			return -EINVAL;
-		if ((_IOC_DIR(cmd) & _IOC_WRITE) && size > 0 &&
-		    size <= METIS_MAX_IOCTL_COPY && uarg) {
-			u8 tmp[METIS_MAX_IOCTL_COPY];
-
-			if (copy_from_user(tmp, uarg, size))
-				return -EFAULT;
-		}
-		return 0;
+		if (!uarg || copy_from_user(&req, uarg, sizeof(req)))
+			return -EFAULT;
+		mutex_lock(&metis_state_lock);
+		metis_last_link = req;
+		mutex_unlock(&metis_state_lock);
+		return -EOPNOTSUPP;
+	case 0x01 ... 0x04:
+		return -EOPNOTSUPP;
+	default:
+		return -ENOTTY;
 	}
 }
+#endif /* ROTHKO_TASK_POLICY */
 
 static const struct file_operations metis_fops = {
 	.owner		= THIS_MODULE,
@@ -574,6 +2165,12 @@ static int __init xiaomi_metis_init(void)
 {
 	int ret;
 
+#ifdef ROTHKO_TASK_POLICY
+	INIT_DELAYED_WORK(&metis_expiry_work, metis_vip_expiry_workfn);
+	INIT_DELAYED_WORK(&metis_fboost_work, metis_fboost_workfn);
+	INIT_DELAYED_WORK(&metis_hook_expiry_work, metis_hook_expiry_workfn);
+#endif
+
 	ret = misc_register(&metis_misc);
 	if (ret) {
 		pr_err("failed to register /dev/metis: %d\n", ret);
@@ -587,6 +2184,9 @@ static int __init xiaomi_metis_init(void)
 		return ret;
 	}
 
+#ifdef ROTHKO_TASK_POLICY
+	metis_hooks_init();
+#endif
 	pr_info("registered /dev/metis and /dev/metis_link (version %s)\n",
 		metis_version);
 	return 0;
@@ -594,8 +2194,33 @@ static int __init xiaomi_metis_init(void)
 
 static void __exit xiaomi_metis_exit(void)
 {
+#ifdef ROTHKO_TASK_POLICY
+	int i;
+
+	metis_hooks_exit();
+#endif
+
 	misc_deregister(&metis_link_misc);
 	misc_deregister(&metis_misc);
+#ifdef ROTHKO_TASK_POLICY
+	cancel_delayed_work_sync(&metis_expiry_work);
+	cancel_delayed_work_sync(&metis_fboost_work);
+	metis_fboost_exit();
+	mutex_lock(&metis_expiry_lock);
+	for (i = 0; i < METIS_EXPIRY_SLOTS; i++) {
+		if (metis_expiry[i].pid) {
+			put_pid(metis_expiry[i].pid);
+			metis_expiry[i].pid = NULL;
+		}
+	}
+	mutex_unlock(&metis_expiry_lock);
+	mutex_lock(&metis_state_lock);
+	if (metis_link_pid) {
+		put_pid(metis_link_pid);
+		metis_link_pid = NULL;
+	}
+	mutex_unlock(&metis_state_lock);
+#endif
 }
 
 module_init(xiaomi_metis_init);

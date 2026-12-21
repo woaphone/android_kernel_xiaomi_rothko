@@ -16,6 +16,7 @@
 #include <linux/sched.h>
 #include <linux/kthread.h>
 #include <linux/irq_work.h>
+#include <linux/jiffies.h>
 #include <linux/cpufreq.h>
 
 #include <mt-plat/fpsgo_common.h>
@@ -77,8 +78,12 @@ static int fpsgo_touch_latency_ko_ready;
 static int mfrc_active;
 static int mfrc_by_pass_frame_num = 2;
 
+#define FPSGO_TOUCH_BOOST_MS 100
+
 static void fpsgo_com_notify_to_do_recycle(struct work_struct *work);
 static DECLARE_WORK(do_recycle_work, fpsgo_com_notify_to_do_recycle);
+static void fpsgo_touch_boost_workfn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(touch_boost_work, fpsgo_touch_boost_workfn);
 static DEFINE_MUTEX(recycle_lock);
 static DEFINE_MUTEX(fpsgo_com_policy_cmd_lock);
 static DEFINE_MUTEX(fpsgo_boost_cb_lock);
@@ -199,20 +204,43 @@ void fpsgo_com_notify_fpsgo_is_boost(int enable)
 	if (!fpsgo_is_boosting && enable) {
 		fpsgo_is_boosting = 1;
 		fpsgo_com2other_notify_fpsgo_is_boosting(1);
-#if FPSGO_DYNAMIC_WL
 		if (fpsgo_notify_fbt_is_boost_fp)
 			fpsgo_notify_fbt_is_boost_fp(1);
-#endif
 	} else if (fpsgo_is_boosting && !enable) {
 		fpsgo_is_boosting = 0;
 		fpsgo_com2other_notify_fpsgo_is_boosting(0);
-#if FPSGO_DYNAMIC_WL
 		if (fpsgo_notify_fbt_is_boost_fp)
 			fpsgo_notify_fbt_is_boost_fp(0);
-#endif
 	}
 	mutex_unlock(&fpsgo_boost_lock);
 	mutex_unlock(&fpsgo_boost_cb_lock);
+}
+
+static void fpsgo_touch_boost_workfn(struct work_struct *work)
+{
+	fpsgo_com_notify_fpsgo_is_boost(0);
+}
+
+/* FPSGO_TOUCH ioctl: raise the FPSGO/FBT/PerfHal boost state briefly. */
+void fpsgo_com_notify_touch(int pid, int start, unsigned long long frame_time)
+{
+	unsigned long delay = msecs_to_jiffies(FPSGO_TOUCH_BOOST_MS);
+
+	FPSGO_COM_TRACE("[touch] pid=%d start=%d ts=%llu",
+			pid, start, frame_time);
+
+	if (start) {
+		fpsgo_com_notify_fpsgo_is_boost(1);
+		if (composer_wq)
+			mod_delayed_work(composer_wq, &touch_boost_work, delay);
+		else
+			schedule_delayed_work(&touch_boost_work, delay);
+	} else {
+		fpsgo_com_notify_fpsgo_is_boost(0);
+		cancel_delayed_work(&touch_boost_work);
+	}
+	/* Real FBT per-task cap / boost-state update for the target tid. */
+	fpsgo_ctrl2fbt_touch_boost(pid, start, frame_time);
 }
 
 static inline int fpsgo_com_check_is_surfaceflinger(int pid)
@@ -2638,6 +2666,7 @@ static KOBJ_ATTR_RO(is_fpsgo_boosting);
 void __exit fpsgo_composer_exit(void)
 {
 	hrtimer_cancel(&recycle_hrt);
+	cancel_delayed_work_sync(&touch_boost_work);
 	destroy_workqueue(composer_wq);
 
 	fpsgo_sysfs_remove_file(comp_kobj, &kobj_attr_connect_api_info);

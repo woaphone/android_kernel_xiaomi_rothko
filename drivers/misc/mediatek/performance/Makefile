@@ -35,3 +35,15 @@ mtk_fpsgo-y := fpsgo_v3/fpsgo_main.o \
 $(foreach obj,$(mtk_fpsgo-y),$(eval CFLAGS_$(obj) += -Wno-missing-prototypes))
 mtk_fpsgo-$(CONFIG_MTK_ROTHKO_THERMAL_INTERFACE) += fpsgo_v3/fstb/rothko_frs.o
 mtk_fpsgo-$(CONFIG_MTK_FPSGO_NATIVE_XGF) += fpsgo_cus/xgf_estimator.o
+
+
+# rothko 6.18 scheduler/touch extension drivers (v43)
+ccflags-y += -I$(srctree)/drivers
+obj-$(CONFIG_ROTHKO_TOUCH_BOOST) += touch_boost.o
+touch_boost-y := rothko_sched_ext/rothko_touch_boost.o
+obj-$(CONFIG_ROTHKO_TASK_TURBO) += task_turbo.o
+task_turbo-y := rothko_sched_ext/rothko_task_turbo.o
+obj-$(CONFIG_ROTHKO_CPUQOS) += cpuqos_v3.o
+cpuqos_v3-y := rothko_sched_ext/rothko_cpuqos.o
+obj-$(CONFIG_ROTHKO_CORE_CTL) += mtk_core_ctl.o
+mtk_core_ctl-y := rothko_sched_ext/rothko_core_ctl.o

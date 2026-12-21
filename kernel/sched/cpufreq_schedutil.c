@@ -439,9 +439,14 @@ static void sugov_ext_update_adaptive_margin(struct sugov_policy *sg_policy,
 	if (!sampled)
 		return;
 
-	/* Stay at 1.0x while idle, and arm ramp-up for the wakeup burst. */
+	/*
+	 * Stay at 1.0x while idle without arming ramp-up on tiny heartbeats.
+	 * A real wakeup after sleeping > 4ms with active load (> 6.25%) will
+	 * trigger busiest_idle_us > 4000us below, matching stock MT6989 6.1
+	 * update_active_ratio_gear().
+	 */
 	if (max_active <= SUGOV_EXT_AM_IDLE_THRESH) {
-		sg_policy->am_ramp_up = SUGOV_EXT_AM_RAMP_UP_WINDOWS;
+		sg_policy->am_ramp_up = 0;
 		sg_policy->am_his[0] = SUGOV_EXT_AM_FLOOR;
 		sg_policy->am_his[1] = SUGOV_EXT_AM_FLOOR;
 		sg_policy->am_margin = SUGOV_EXT_AM_FLOOR;
@@ -449,17 +454,16 @@ static void sugov_ext_update_adaptive_margin(struct sugov_policy *sg_policy,
 	}
 
 	/*
-	 * Match stock MT6989 6.1 nonlinear_opp_cap.c (update_active_ratio_gear /
-	 * update_adaptive_margin): after idle > 4ms, ramp margin to util_scale
-	 * (1280 = 1.25x) for 2 windows instead of deadlocking at 1.0x.
+	 * Match stock MT6989 6.1 update_active_ratio_gear() + update_adaptive_margin():
+	 * after busiest CPU idle > 4ms, give 1280 (1.25x) for 2 windows WITHOUT
+	 * overwriting am_his[0..1], so the 3rd window drops back immediately if
+	 * load is light instead of staying pinned at 1280 for a 3rd window (12ms).
 	 */
 	if (busiest_idle_us > (SUGOV_EXT_AM_WINDOW_NS / NSEC_PER_USEC))
 		sg_policy->am_ramp_up = SUGOV_EXT_AM_RAMP_UP_WINDOWS;
 
 	if (sg_policy->am_ramp_up) {
 		sg_policy->am_ramp_up--;
-		sg_policy->am_his[0] = SUGOV_EXT_AM_CEILING;
-		sg_policy->am_his[1] = SUGOV_EXT_AM_CEILING;
 		sg_policy->am_margin = SUGOV_EXT_AM_CEILING;
 		return;
 	}
@@ -849,12 +853,14 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time,
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
 		unsigned long boost;
+		/* Always decay per-CPU iowait boost even for idle siblings (stock parity). */
+		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
+
 		/* Match stock MT6989 6.1 ignore_idle_ctrl: immediately ignore idle sibling CPUs. */
 		if (sg_policy->extended && j != sg_cpu->cpu &&
 		    available_idle_cpu(j))
 			continue;
 
-		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
 		sugov_get_util(j_sg_cpu, boost, j == sg_cpu->cpu ? flags : 0);
 
 		if (j != sg_cpu->cpu)

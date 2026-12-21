@@ -726,6 +726,7 @@ config OPLUS_HANS_GENL
 	  exiting and being respawned in a loop. It does not freeze tasks.
 
 source "drivers/misc/mediatek/rothko-apusys/Kconfig"
+source "drivers/misc/mediatek/swpm/Kconfig"
 source "drivers/misc/xiaomi_nodes/Kconfig"
 
 endmenu

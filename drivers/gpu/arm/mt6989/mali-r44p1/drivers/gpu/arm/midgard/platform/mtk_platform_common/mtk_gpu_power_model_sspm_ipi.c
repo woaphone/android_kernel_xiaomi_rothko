@@ -17,7 +17,7 @@
 #include "mali_kbase_vinstr.h"
 #include <linux/scmi_protocol.h>
 #include <linux/module.h>
-#include <tinysys-scmi.h>
+#include <linux/soc/mediatek/tinysys-scmi.h>
 #include "platform/mtk_platform_common.h"
 
 

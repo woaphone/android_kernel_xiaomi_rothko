@@ -19,6 +19,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/psci.h>
+#include <linux/ratelimit.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
@@ -91,7 +92,8 @@ static void psci_idle_report_suspend_failure(struct cpuidle_device *dev,
 
 	this_cpu_or(psci_idle_suspend_reported, bit);
 	if (mt6989_idle_wfi_on_reject && !s2idle &&
-	    ret == -EINVAL && raw == PSCI_RET_INVALID_PARAMS)
+	    ((ret == -EINVAL && raw == PSCI_RET_INVALID_PARAMS) ||
+	     (ret == -EOPNOTSUPP && raw == 0)))
 		pr_debug("CPU%u idle state %d (%#x), s2idle=%d: PSCI suspend failed: %d (firmware status %d)\n",
 			 dev->cpu, idx, state, s2idle, ret, raw);
 	else

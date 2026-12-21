@@ -87,6 +87,7 @@ obj-$(CONFIG_ROTHKO_HWID)	+= hwid.o
 obj-$(CONFIG_OPLUS_HANS_GENL)	+= oplus_hans_genl.o
 obj-$(CONFIG_MTK_SENSOR_SUPPORT) += mediatek/rothko-sensorhub/
 obj-$(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) += mediatek/sspm/
+obj-$(CONFIG_MTK_SWPM_MODULE) += mediatek/swpm/
 obj-$(CONFIG_MTK_CM_IPI) += mediatek/cm_mgr/
 obj-$(CONFIG_MTK_FPSGO_V3) += mediatek/performance/
 obj-$(CONFIG_MTK_ROTHKO_IRTX_PWM) += mediatek/rothko-irtx/

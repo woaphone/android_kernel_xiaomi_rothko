@@ -332,6 +332,60 @@ out:
 	fpsgo_systrace_c_fbt_debug(pid, 0, attr.sched_util_max, "max_cap");
 }
 
+/*
+ * Apply raw uclamp values to an already referenced task. FBT touch boost
+ * saves the pre-boost clamp and uses this to restore it exactly, without
+ * clobbering a per-frame FBT cap that may have been installed meanwhile.
+ */
+int fbt_set_task_util_clamp(struct task_struct *p, unsigned int util_min,
+			unsigned int util_max)
+{
+	struct sched_attr attr = {};
+	unsigned long cur_min, cur_max;
+	int ret;
+
+	if (!p)
+		return -EINVAL;
+
+	util_max = clamp(util_max, 1U, 1024U);
+	util_min = clamp(util_min, 0U, util_max);
+
+	attr.sched_policy = -1;
+	attr.sched_flags =
+		SCHED_FLAG_KEEP_ALL |
+		SCHED_FLAG_UTIL_CLAMP |
+		SCHED_FLAG_RESET_ON_FORK;
+	attr.sched_util_min = util_min;
+	attr.sched_util_max = util_max;
+
+	cur_min = uclamp_eff_value(p, UCLAMP_MIN);
+	cur_max = uclamp_eff_value(p, UCLAMP_MAX);
+	if (cur_min == util_min && cur_max == util_max)
+		return 0;
+
+	attr.sched_policy = p->policy;
+	if (rt_policy(p->policy))
+		attr.sched_priority = p->rt_priority;
+	ret = sched_setattr_nocheck(p, &attr);
+	if (ret) {
+		fpsgo_systrace_c_fbt(p->pid, 0, ret, "touch uclamp fail");
+		return ret;
+	}
+
+	fpsgo_systrace_c_fbt_debug(p->pid, 0, util_min, "touch_min_cap");
+	fpsgo_systrace_c_fbt_debug(p->pid, 0, util_max, "touch_max_cap");
+	return 0;
+}
+
+void fbt_get_task_util_clamp(struct task_struct *p, unsigned int *util_min,
+			unsigned int *util_max)
+{
+	if (util_min)
+		*util_min = p ? uclamp_eff_value(p, UCLAMP_MIN) : 0;
+	if (util_max)
+		*util_max = p ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
+}
+
 static int generate_cpu_mask(struct device_node *node)
 {
 	int i, ret, cpu;

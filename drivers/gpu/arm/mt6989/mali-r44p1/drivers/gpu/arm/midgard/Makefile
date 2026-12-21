@@ -204,11 +204,16 @@ ifeq ($(BUILD_RULE),OOT)
 endif
 
 ifeq ($(CONFIG_MTK_GPU_MT6989_SUPPORT),y)
+    # Stock MT6989 OOT build enables MALI_DEVFREQ and MALI_MIDGARD_DVFS together.
+    # Kconfig hides MALI_MIDGARD_DVFS when MALI_DEVFREQ=y, so restore it for the
+    # in-tree build to register GED DVFS callbacks and DCS core-mask control.
+    CONFIG_MALI_MIDGARD_DVFS := y
     ifeq ($(CONFIG_MALI_DEVFREQ),y)
         CONFIG_MALI_MTK_DEVFREQ_GOVERNOR := y
         CONFIG_MALI_MTK_DEVFREQ_THERMAL := y
         ccflags-y += -I$(srctree)/drivers/devfreq
     endif
+    CONFIG_MALI_MTK_KTHREAD_ENHANCE := y
     CONFIG_MALI_MTK_ACP_DSU_REQ := y
     CONFIG_MALI_MTK_PAGE_TABLE_CLUSTERING := y
     ccflags-y += -I$(srctree)/drivers/gpu/drm/mediatek/mt6989/include
@@ -225,6 +230,11 @@ ifeq ($(CONFIG_MTK_GPU_MT6989_SUPPORT),y)
     CONFIG_MALI_MTK_TIMEOUT_REDUCE := y
     CONFIG_MALI_MTK_TIMEOUT_RESET := y
     CONFIG_MALI_MTK_JIT_RECLAIM_ANTITHRASHING := y
+    # Stock MT6989 OOT build enables these feature gates.
+    CONFIG_MALI_MTK_GPU_BM_2 := y
+    CONFIG_MALI_PMU_LP4 := y
+    CONFIG_MALI_PMU_CPB128 := y
+    CONFIG_MALI_MTK_MGMM := y
 endif
 
 # make $(src) as absolute path if it is not already, by prefixing $(srctree)

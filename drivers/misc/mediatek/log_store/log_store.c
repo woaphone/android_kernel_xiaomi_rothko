@@ -355,8 +355,15 @@ static int __init log_store_late_init(void)
 	pr_notice("log_store: sram_dram_buff addr 0x%llx, size 0x%x.\n",
 		  sram_dram_buff->buf_addr, sram_dram_buff->buf_size);
 
+	/*
+	 * The PL/LK log buffer is reserved System RAM (mblock-13-log_store).
+	 * memremap(..., MEMREMAP_WC) is rejected for System RAM by the generic
+	 * memremap() check (WARN at kernel/iomem.c) so /proc/pl_lk is never
+	 * created. Use the write-back mapping so it resolves through the direct
+	 * map of this reserved region, matching how the buffer is read here.
+	 */
 	pbuff = memremap(sram_dram_buff->buf_addr,
-			 sram_dram_buff->buf_size, MEMREMAP_WC);
+			 sram_dram_buff->buf_size, MEMREMAP_WB);
 	pr_notice("[PHY layout]log_store_mem:0x%08llx-0x%08llx (0x%llx)\n",
 		  (unsigned long long)sram_dram_buff->buf_addr,
 		  (unsigned long long)sram_dram_buff->buf_addr +

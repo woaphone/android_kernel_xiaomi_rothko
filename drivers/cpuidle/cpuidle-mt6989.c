@@ -171,18 +171,22 @@ void mt6989_lpm_s2idle_exit(unsigned int cpu, int ret)
 	if (all_entered) {
 		rothko_pstore_suspend_stage(rothko_s2idle_attempt(),
 					    "s2idle first cpu exit psci", ret);
-		if (ret >= 0) {
-			/*
-			 * DT idle states carry CPUIDLE_FLAG_RCU_IDLE and arm64 cpu_suspend()
-			 * already brackets itself with ct_cpuidle_enter/exit(), so RCU is
-			 * already watching here.
-			 */
-			for_each_online_cpu(other) {
-				if (other != cpu)
-					wake_up_if_idle(other);
-			}
-			pm_system_wakeup();
+		if (ret < 0)
+			pr_info_ratelimited("s2idle exit CPU%u PSCI failed ret=%d\n",
+					    cpu, ret);
+		/*
+		 * Match stock lpm_suspend_s2idle_reflect(): wake sibling CPUs and
+		 * complete system wakeup even if one CPU's PSCI suspend failed,
+		 * otherwise waiting CPUs can stay parked in WFI.
+		 * DT idle states carry CPUIDLE_FLAG_RCU_IDLE and arm64 cpu_suspend()
+		 * already brackets itself with ct_cpuidle_enter/exit(), so RCU is
+		 * already watching here.
+		 */
+		for_each_online_cpu(other) {
+			if (other != cpu)
+				wake_up_if_idle(other);
 		}
+		pm_system_wakeup();
 	}
 
 	lpm_smc_cpu_pm_lp(SUSPEND_SRC, MT_LPM_SMC_ACT_CLR, cpu, 0);

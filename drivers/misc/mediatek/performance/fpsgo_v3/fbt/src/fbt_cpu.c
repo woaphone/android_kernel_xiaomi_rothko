@@ -29,6 +29,8 @@
 #include <linux/topology.h>
 #include <linux/slab.h>
 #include <linux/hrtimer.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/kernel.h>
 #include <linux/bsearch.h>
@@ -452,6 +454,22 @@ static unsigned int max_blc_cur;
 static struct fpsgo_loading max_blc_dep[MAX_DEP_NUM];
 static int max_blc_dep_num;
 static int boosted_group;
+/* FBT-side equivalent of the 6.1 sugov FPSGO boost hook. */
+static int fbt_fpsgo_is_boost;
+/* FBT_TOUCH per-task boost state, serialized by fbt_touch_lock. */
+#define FBT_TOUCH_BOOST_MIN_NS		(1ULL * NSEC_PER_MSEC)
+#define FBT_TOUCH_BOOST_DEFAULT_NS	(100ULL * NSEC_PER_MSEC)
+#define FBT_TOUCH_BOOST_MAX_NS		(1000ULL * NSEC_PER_MSEC)
+#define FBT_TOUCH_BOOST_BLC		100
+static DEFINE_MUTEX(fbt_touch_lock);
+static struct task_struct *fbt_touch_task;
+static int fbt_touch_pid;
+static unsigned int fbt_touch_saved_min, fbt_touch_saved_max;
+static unsigned int fbt_touch_applied_min, fbt_touch_applied_max;
+static unsigned long long fbt_touch_expire_ns;
+static bool fbt_touch_active;
+static void fbt_touch_boost_workfn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(fbt_touch_boost_work, fbt_touch_boost_workfn);
 
 static unsigned int *clus_obv;
 static unsigned int *clus_status;
@@ -5963,6 +5981,142 @@ void fbt_reset_boost(struct render_info *thr)
 
 }
 
+void fpsgo_ctrl2fbt_is_boost(int enable)
+{
+	enable = !!enable;
+	mutex_lock(&fbt_mlock);
+	if (fbt_fpsgo_is_boost != enable) {
+		fbt_fpsgo_is_boost = enable;
+		fpsgo_systrace_c_fbt_debug(-100, 0, enable,
+				"fpsgo_is_boost_fbt");
+	}
+	mutex_unlock(&fbt_mlock);
+}
+
+static void fbt_touch_restore_locked(void)
+{
+	struct task_struct *p = fbt_touch_task;
+	unsigned int cur_min = 0, cur_max = 1024;
+
+	if (p) {
+		fbt_get_task_util_clamp(p, &cur_min, &cur_max);
+		if (cur_min == fbt_touch_applied_min &&
+		    cur_max == fbt_touch_applied_max)
+			fbt_set_task_util_clamp(p, fbt_touch_saved_min,
+					fbt_touch_saved_max);
+		put_task_struct(p);
+	}
+	fbt_touch_task = NULL;
+	fbt_touch_pid = 0;
+	fbt_touch_active = false;
+}
+
+static void fbt_touch_boost_workfn(struct work_struct *work)
+{
+	unsigned long long now;
+	unsigned long delay;
+
+	mutex_lock(&fbt_touch_lock);
+	now = ktime_get_ns();
+	if (fbt_touch_active && now < fbt_touch_expire_ns) {
+		delay = nsecs_to_jiffies(fbt_touch_expire_ns - now);
+		if (!delay)
+			delay = 1;
+		mod_delayed_work(system_wq, &fbt_touch_boost_work, delay);
+	} else if (fbt_touch_active) {
+		fpsgo_systrace_c_fbt_debug(fbt_touch_pid, 0, 0,
+				"touch_boost_expire");
+		fbt_touch_restore_locked();
+	}
+	mutex_unlock(&fbt_touch_lock);
+}
+
+/*
+ * FPSGO_TOUCH ioctl -> FBT per-task cap.
+ * tid (pid) is the target task, start!=0 arms/refreshes the boost and
+ * start==0 releases it early. frame_time is used as the boost duration
+ * when it is a sane nanosecond interval, otherwise the 100ms factory
+ * touch window is kept. The clamp is restored on expiry only if FBT
+ * itself has not installed a newer cap in the meantime.
+ */
+void fpsgo_ctrl2fbt_touch_boost(int pid, int start,
+			unsigned long long frame_time)
+{
+	unsigned long long duration_ns = frame_time;
+	unsigned long long now;
+	struct task_struct *p = NULL;
+	unsigned int cur_min = 0, cur_max = 1024, min_util;
+	unsigned long delay;
+	bool restore_first = false;
+
+	if (duration_ns < FBT_TOUCH_BOOST_MIN_NS ||
+	    duration_ns > FBT_TOUCH_BOOST_MAX_NS)
+		duration_ns = FBT_TOUCH_BOOST_DEFAULT_NS;
+	delay = nsecs_to_jiffies(duration_ns);
+	if (!delay)
+		delay = 1;
+
+	if (pid > 0) {
+		rcu_read_lock();
+		p = find_task_by_vpid(pid);
+		if (p)
+			get_task_struct(p);
+		rcu_read_unlock();
+	}
+
+	mutex_lock(&fbt_touch_lock);
+	if (!start) {
+		if (fbt_touch_active)
+			fbt_touch_restore_locked();
+		mutex_unlock(&fbt_touch_lock);
+		if (p)
+			put_task_struct(p);
+		return;
+	}
+
+	if (!p) {
+		mutex_unlock(&fbt_touch_lock);
+		fpsgo_systrace_c_fbt_debug(pid, 0, -ESRCH, "touch_boost");
+		return;
+	}
+
+	now = ktime_get_ns();
+	if (fbt_touch_active && fbt_touch_task == p) {
+		/* Same task refreshed: reuse saved clamp, just extend timer. */
+		put_task_struct(p);
+		fbt_touch_expire_ns = now + duration_ns;
+		mod_delayed_work(system_wq, &fbt_touch_boost_work, delay);
+		fpsgo_systrace_c_fbt_debug(pid, 0, 1, "touch_boost_refresh");
+		mutex_unlock(&fbt_touch_lock);
+		return;
+	}
+
+	if (fbt_touch_active)
+		restore_first = true;
+	if (restore_first)
+		fbt_touch_restore_locked();
+
+	fbt_get_task_util_clamp(p, &cur_min, &cur_max);
+	min_util = (FBT_TOUCH_BOOST_BLC << 10) / 100U;
+	min_util = (min_util << 10) / 1280U;
+	if (min_util > cur_max)
+		min_util = cur_max;
+	fbt_set_task_util_clamp(p, min_util, cur_max);
+
+	fbt_touch_task = p;
+	fbt_touch_pid = pid;
+	fbt_touch_saved_min = cur_min;
+	fbt_touch_saved_max = cur_max;
+	fbt_touch_applied_min = min_util;
+	fbt_touch_applied_max = cur_max;
+	fbt_touch_active = true;
+	fbt_touch_expire_ns = now + duration_ns;
+	mod_delayed_work(system_wq, &fbt_touch_boost_work, delay);
+	fpsgo_systrace_c_fbt(pid, 0, min_util, "touch_min_cap");
+	fpsgo_systrace_c_fbt_debug(pid, 0, 1, "touch_boost");
+	mutex_unlock(&fbt_touch_lock);
+}
+
 static void fbt_frame_start(struct render_info *thr, unsigned long long ts)
 {
 	struct fbt_boost_info *boost;
@@ -9604,6 +9758,12 @@ void fbt_delete_cpu_loading_info(void)
 void __exit fbt_cpu_exit(void)
 {
 	int i = 0;
+
+	cancel_delayed_work_sync(&fbt_touch_boost_work);
+	mutex_lock(&fbt_touch_lock);
+	if (fbt_touch_active)
+		fbt_touch_restore_locked();
+	mutex_unlock(&fbt_touch_lock);
 
 	minitop_exit();
 
