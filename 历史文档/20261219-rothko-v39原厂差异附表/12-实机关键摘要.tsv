@@ -1,0 +1,22 @@
+字段	只读值	判断
+Mali SLC mode	15	策略初始化
+slbc_enable	1	系统SLC开启
+SLC final hitrate	0	本次轻载无命中样本
+EMI rank	2; 8GiB+16GiB	动态DT
+Mali devfreq governor	dummy	官方热限频桥
+GPUFreq工作档	43	实机工作表
+GPU最高工作频率	1352MHz	GPU working OPP
+Stack最高工作频率	1300MHz	Stack working OPP
+GPU当前低负载频率	260MHz	采样瞬间
+DCS	开启，12/12	当前核心数
+GPU温度	31.584–31.931°C	三路有效
+虚拟皮温	7项ref_num=0	当前无输入
+policy0/4/7 governor	sugov_ext	扩展调速器
+CPU7驻留前三	600MHz 34.01%; 2GHz 21.04%; 900MHz 17.29%	全开机统计
+usb online	1	当前ADB线
+ac online	0	ADB对端PD=no
+primary_chg online	2	当前非PD数据
+cp master/slave	0/0	当前无双泵
+fastchg mode	0	默认慢/原厂策略
+GED power state	last_ts=0, off/idle/on=0	未建立累计通知证据
+当前运行Build ID	888b960ce5e0acf10ddef4e5a55bbe0c6d372fe3	与v39 dist一致

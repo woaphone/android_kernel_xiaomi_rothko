@@ -1,0 +1,68 @@
+温区	传感器phandle与参数	轮询ms	被动轮询ms	阈值名	类型	温度毫摄氏度	迟滞毫摄氏度	含cooling-maps
+camera3	1105	0	0	camera3-crit	passive	120000	2000	-
+camera2	1104	0	0	camera2-crit	passive	120000	2000	-
+camera1	1103	0	0	camera1-crit	passive	120000	2000	-
+camera0	1102	0	0	camera0-crit	passive	120000	2000	-
+X7_therm	902	0	0	X7-therm-crit	passive	119000	2000	-
+ScreenPmic_therm	903	0	0	ScreenPmic-therm-crit	passive	119000	2000	-
+flash_therm	901	0	0	flash-therm-crit	passive	119000	2000	-
+wifi_therm	900	0	0	wifi-therm-crit	passive	119000	2000	-
+charger1_therm	898	0	0	charger1-therm-crit	passive	119000	2000	-
+quiet_therm	897	0	0	quiet-therm-crit	passive	119000	2000	-
+soc_max	427 0	0	0	so-max-crit	critical	118400	2000	-
+cpu-little-core0	427 1	0	0	cpu-little-core0-crit	passive	118400	2000	-
+cpu-little-core1	427 2	0	0	cpu-little-core1-crit	passive	118400	2000	-
+cpu-little-core2	427 3	0	0	cpu-little-core2-crit	passive	118400	2000	-
+cpu-little-core3	427 4	0	0	cpu-little-core3-crit	passive	118400	2000	-
+cpu-medium-core4-0	427 5	0	0	cpu-medium-core4-0-crit	passive	118400	2000	-
+cpu-medium-core4-1	427 6	0	0	cpu-medium-core4-1-crit	passive	118400	2000	-
+cpu-medium-core5-0	427 7	0	0	cpu-medium-core5-0-crit	passive	118400	2000	-
+cpu-medium-core5-1	427 8	0	0	cpu-medium-core5-1-crit	passive	118400	2000	-
+cpu-medium-core6-0	427 9	0	0	cpu-medium-core4-0-crit	passive	118400	2000	-
+cpu-medium-core6-1	427 10	0	0	cpu-medium-core6-1-crit	passive	118400	2000	-
+cpu-big-core7-0	427 11	0	0	cpu-big-core7-0-crit	passive	118400	2000	-
+cpu-big-core7-1	427 12	0	0	cpu-big-core7-1-crit	passive	118400	2000	-
+cpu-dsu0	427 13	0	0	cpu-dsu0-crit	passive	118400	2000	-
+cpu-dsu1	427 14	0	0	cpu-dsu1-crit	passive	118400	2000	-
+cpu-dsu2	427 15	0	0	cpu-dsu2-crit	passive	118400	2000	-
+cpu-dsu3	427 16	0	0	cpu-dsu3-crit	passive	118400	2000	-
+apu-a0	427 17	0	0	apu-a0-crit	passive	118400	2000	-
+apu-a1	427 18	0	0	apu-a1-crit	passive	118400	2000	-
+apu-a2	427 19	0	0	apu-a2-crit	passive	118400	2000	-
+apu-a3	427 20	0	0	apu-a3-crit	passive	118400	2000	-
+apu-b0	427 21	0	0	apu-b0-crit	passive	118400	2000	-
+gpu0	427 22	0	0	gpu0-crit	passive	118400	2000	-
+gpu1	427 23	0	0	gpu1-crit	passive	118400	2000	-
+gpu2	427 24	0	0	gpu2-crit	passive	118400	2000	-
+soc-top0	427 25	0	0	soc-top0-crit	passive	118400	2000	-
+soc-top1	427 26	0	0	soc-top1-crit	passive	118400	2000	-
+soc-top2	427 27	0	0	soc-top2-crit	passive	118400	2000	-
+soc-top3	427 28	0	0	soc-top3-crit	passive	118400	2000	-
+soc-bot0	427 29	0	0	soc-bot0-crit	passive	118400	2000	-
+soc-bot1	427 30	0	0	soc-bot1-crit	passive	118400	2000	-
+soc-bot2	427 31	0	0	soc-bot2-crit	passive	118400	2000	-
+soc-bot3	427 32	0	0	soc-bot3-crit	passive	118400	2000	-
+mtktsAP	428	0	0	mtktsAP-crit	passive	118400	2000	-
+mtktsbtsmdpa	429	0	0	mtktsbtsmdpa-crit	passive	118400	2000	-
+mtktsbtsnrpa	430	0	0	mtktsbtsnrpa-crit	passive	118400	2000	-
+tsx-ntc	431	0	0	tsx-ntc-crit	passive	118400	2000	-
+wifi-adie-0	432 0	0	0	wifi-adie-0-crit	critical	118400	2000	-
+wifi-ddie-0	432 1	0	0	wifi-ddie-0-crit	critical	118400	2000	-
+wifi-ddie-1	432 2	0	0	wifi-ddie-1-crit	critical	118400	2000	-
+wifi-ddie-2	432 3	0	0	wifi-ddie-2-crit	critical	118400	2000	-
+wifi-ddie-3	432 4	0	0	wifi-ddie-3-crit	critical	118400	2000	-
+pmic6363-vio18	433 0	0	0	pmic6363-vio18-crit	passive	118400	2000	-
+pmic6363-vs1-vs3	433 1	0	0	pmic6363-vs1-vs3-crit	passive	118400	2000	-
+pmic6363-bk3-bk7	433 2	0	0	pmic6363-bk3-bk7-crit	passive	118400	2000	-
+pmic6363-vs2	433 3	0	0	pmic6363-vs2-crit	passive	118400	2000	-
+pmic6373-bk0	434 0	0	0	pmic6373-bk0-crit	critical	118400	2000	-
+pmic6373-ldo	434 1	0	0	pmic6373-ldo-crit	critical	118400	2000	-
+pmic6373-bk3-bk7	434 2	0	0	pmic6373-bk3-bk7-crit	critical	118400	2000	-
+pmic6373-bk4-bk8	434 3	0	0	pmic6373-bk4-bk8-crit	critical	118400	2000	-
+vtskin-max	435 0	0	0	vtskin-max-crit	passive	118400	2000	-
+vtskin1	435 1	0	0	vtskin1-crit	passive	118400	2000	-
+vtskin2	435 2	0	0	vtskin2-crit	passive	118400	2000	-
+vtskin3	435 3	0	0	vtskin3-crit	passive	118400	2000	-
+vtskin4	435 4	0	0	vtskin4-crit	passive	118400	2000	-
+vtskin5	435 5	0	0	vtskin5-crit	passive	118400	2000	-
+vtskin6	435 6	0	0	vtskin6-crit	passive	118400	2000	-

@@ -1,0 +1,112 @@
+合并DTS行号	节点	属性名	原厂值（十进制）	v39的rothko_pd_cp.c出现同名字符串的行号
+4804	pd_cp_manager	pdm_ibus_gap	600	-
+4805	pd_cp_manager	switch2_1_exit	7500	-
+4806	pd_cp_manager	switch2_1_enter	6000	-
+4807	pd_cp_manager	switch1_1_exit	3500	-
+4808	pd_cp_manager	switch1_1_enter	2500	-
+4809	pd_cp_manager	switch1_1_single_exit	1500	-
+4810	pd_cp_manager	switch1_1_single_enter	1200	-
+4812	pd_cp_manager	mt6375_control_gpio	115 215 0	2025
+4813	pd_cp_manager	max_pdo_vbus	21000	-
+4814	pd_cp_manager	min_pdo_vbus	8000	-
+4815	pd_cp_manager	cv_ibat	1200	-
+4816	pd_cp_manager	cv_vbat_ffc	4510	-
+4817	pd_cp_manager	cv_vbat	4480	-
+4818	pd_cp_manager	low_fcc	2000	-
+4819	pd_cp_manager	high_soc	95	1928
+4820	pd_cp_manager	high_vbat	4400	-
+4821	pd_cp_manager	high_tbat	480	-
+4822	pd_cp_manager	low_tbat	100	-
+4823	pd_cp_manager	fcc_high_hyst	10	-
+4824	pd_cp_manager	fcc_low_hyst	150	-
+4825	pd_cp_manager	max_ibus	6000	1924
+4826	pd_cp_manager	max_vbus	20000	-
+4827	pd_cp_manager	max_fcc	21700	1922
+4828	pd_cp_manager	fv_ffc	4542	1926
+4829	pd_cp_manager	fv	4490	-
+15901	charger	thermal_limit_pd	21800 16000 12000 9000 8000 7000 6000 5000 4000 3500 3000 2400 2000 1500 1200 1000	1944
+15902	charger	thermal_limit_qc35	2500 2500 2500 2500 2500 2500 2400 2300 2200 2100 1500 1000 800 700 600 500	-
+15903	charger	thermal_limit_qc3_27w	2500 2500 2500 2500 2500 2500 2400 2300 2200 2100 1500 1000 800 700 600 500	-
+15904	charger	thermal_limit_qc3_18w	2500 2500 2500 2500 2500 2500 2400 2300 2200 2100 1500 1000 800 700 600 500	-
+15905	charger	thermal_limit_qc2	2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2000 1500 1500 1000 500	-
+15906	charger	thermal_limit_dcp	1900 1900 1900 1900 1900 1900 1900 1900 1900 1900 1900 1900 1500 1400 1200 1000	-
+15907	charger	iterm_ffc_hot_1200_cycle	7249	-
+15908	charger	iterm_ffc_warm_1200_cycle	5948	-
+15909	charger	iterm_ffc_little_warm_1200_cycle	4756	-
+15910	charger	iterm_ffc_1200_cycle	2765	-
+15911	charger	step_chg_cfg_1200_cycle	3000 4120 17300 4121 4220 12500 4221 4430 10500 4431 4550 8340	-
+15912	charger	iterm_ffc_hot_1100_cycle	7249	-
+15913	charger	iterm_ffc_warm_1100_cycle	5638	-
+15914	charger	iterm_ffc_little_warm_1100_cycle	4356	-
+15915	charger	iterm_ffc_1100_cycle	2844	-
+15916	charger	step_chg_cfg_1100_cycle	3000 4120 17300 4121 4220 12500 4221 4430 10500 4431 4550 8340	-
+15917	charger	iterm_ffc_hot_1000_cycle	7249	-
+15918	charger	iterm_ffc_warm_1000_cycle	5341	-
+15919	charger	iterm_ffc_little_warm_1000_cycle	3872	-
+15920	charger	iterm_ffc_1000_cycle	2118	-
+15921	charger	step_chg_cfg_1000_cycle	3000 4120 17300 4121 4220 12500 4221 4430 10500 4431 4550 8340	-
+15922	charger	iterm_ffc_hot_900_cycle	6259	-
+15923	charger	iterm_ffc_warm_900_cycle	5104	-
+15924	charger	iterm_ffc_little_warm_900_cycle	3509	-
+15925	charger	iterm_ffc_900_cycle	1634	-
+15926	charger	step_chg_cfg_900_cycle	3000 4120 17300 4121 4220 12500 4221 4430 10500 4431 4550 8340	-
+15927	charger	iterm_ffc_hot_800_cycle	6369	-
+15928	charger	iterm_ffc_warm_800_cycle	4989	-
+15929	charger	iterm_ffc_little_warm_800_cycle	3388	-
+15930	charger	iterm_ffc_800_cycle	1815	-
+15931	charger	step_chg_cfg_800_cycle	3000 4120 17300 4121 4220 12500 4221 4430 10500 4431 4550 8340	1980
+15932	charger	iterm_ffc_hot_700_cycle	6479	-
+15933	charger	iterm_ffc_warm_700_cycle	4813	-
+15934	charger	iterm_ffc_little_warm_700_cycle	3146	-
+15935	charger	iterm_ffc_700_cycle	2057	-
+15936	charger	step_chg_cfg_700_cycle	3000 4120 21800 4121 4220 15700 4221 4430 13200 4431 4550 10500	-
+15937	charger	iterm_ffc_hot_600_cycle	6589	-
+15938	charger	iterm_ffc_warm_600_cycle	4989	-
+15939	charger	iterm_ffc_little_warm_600_cycle	3388	-
+15940	charger	iterm_ffc_600_cycle	2118	-
+15941	charger	step_chg_cfg_600_cycle	3000 4120 21800 4121 4220 15700 4221 4430 13200 4431 4550 10500	-
+15942	charger	iterm_ffc_hot_500_cycle	6699	-
+15943	charger	iterm_ffc_warm_500_cycle	5104	-
+15944	charger	iterm_ffc_little_warm_500_cycle	3509	-
+15945	charger	iterm_ffc_500_cycle	2360	-
+15946	charger	step_chg_cfg_500_cycle	3000 4120 21800 4121 4220 15700 4221 4430 13200 4431 4550 10500	-
+15947	charger	iterm_ffc_hot_400_cycle	6809	-
+15948	charger	iterm_ffc_warm_400_cycle	5341	-
+15949	charger	iterm_ffc_little_warm_400_cycle	3872	-
+15950	charger	iterm_ffc_400_cycle	2541	-
+15951	charger	step_chg_cfg_400_cycle	3000 4120 21800 4121 4220 15700 4221 4430 13200 4431 4550 10500	-
+15952	charger	iterm_ffc_hot_300_cycle	6919	-
+15953	charger	iterm_ffc_warm_300_cycle	5638	-
+15954	charger	iterm_ffc_little_warm_300_cycle	4356	-
+15955	charger	iterm_ffc_300_cycle	2844	-
+15956	charger	step_chg_cfg_300_cycle	3000 4120 21800 4121 4220 15700 4221 4430 13200 4431 4550 10500	-
+15957	charger	iterm_ffc_hot_200_cycle	7029	-
+15958	charger	iterm_ffc_warm_200_cycle	5753	-
+15959	charger	iterm_ffc_little_warm_200_cycle	4477	-
+15960	charger	iterm_ffc_200_cycle	3025	-
+15961	charger	step_chg_cfg_200_cycle	3000 4120 21800 4121 4220 15700 4221 4430 13200 4431 4550 10500	-
+15962	charger	iterm_ffc_hot_100_cycle	7139	-
+15963	charger	iterm_ffc_warm_100_cycle	5948	-
+15964	charger	iterm_ffc_little_warm_100_cycle	4756	-
+15965	charger	iterm_ffc_100_cycle	3509	-
+15966	charger	step_chg_cfg_100_cycle	3000 4120 21800 4121 4220 15700 4221 4430 13200 4431 4550 10500	1973
+15967	charger	iterm_ffc_hot_1_cycle	6149	-
+15968	charger	iterm_ffc_warm_1_cycle	4785	-
+15969	charger	iterm_ffc_little_warm_1_cycle	3951	-
+15970	charger	iterm_ffc_1_cycle	2435	-
+15971	charger	step_chg_cfg_1_cycle	3000 4150 21800 4150 4250 15700 4251 4450 13200 4451 4550 10500	1966
+15972	charger	jeita_fv_cfg	-100 0 4500 1 50 4500 51 100 4500 101 150 4500 151 470 4550 471 600 4100	1959
+15973	charger	jeita_fcc_cfg	-100 0 4150 800 500 1 50 4150 2700 1600 51 100 4150 5100 3480 101 150 4150 7900 6180 151 470 4150 21800 21800 471 600 4100 2500 2500	1949
+15984	charger	jeita_forward_hyst	10	-
+15985	charger	jeita_fallback_hyst	10	-
+15986	charger	step_forward_hyst	5	1941
+15987	charger	step_fallback_hyst	25	1939
+15988	charger	ffc_high_soc	95	1935
+15989	charger	ffc_high_tbat	480	-
+15990	charger	ffc_little_high_tbat	400	-
+15991	charger	ffc_warm_tbat	350	-
+15992	charger	ffc_medium_tbat	300	-
+15993	charger	ffc_low_tbat	150	1937
+15998	charger	iterm_warm	280	-
+16000	charger	fv_ffc	4550	1926
+16001	charger	fv_normal	4480	-
