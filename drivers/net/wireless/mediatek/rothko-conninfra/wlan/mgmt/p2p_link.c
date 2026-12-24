@@ -544,10 +544,20 @@ struct BSS_INFO *p2pGetLinkBssInfo(
 		(struct P2P_ROLE_FSM_INFO *) NULL;
 	uint8_t ucLinkMax;
 
-	ucLinkMax = prAdapter->rWifiVar.ucP2pMldLinkMax;
-
-	if (!prP2pRoleFsmInfo)
+	if (!prAdapter || !prP2pRoleFsmInfo)
 		return NULL;
+
+	/*
+	 * The MLO link-to-role mapping is only valid when this P2P role
+	 * actually owns multiple links.  A single-link connection must use
+	 * the role's own BSS, otherwise its channel grant is routed to a
+	 * different role FSM and rejected by the token check.
+	 */
+	if (p2pGetLinkNum(prP2pRoleFsmInfo) <= 1)
+		return GET_BSS_INFO_BY_INDEX(prAdapter,
+			prP2pRoleFsmInfo->ucBssIndex);
+
+	ucLinkMax = prAdapter->rWifiVar.ucP2pMldLinkMax;
 
 	if (ucLinkIdx >= ucLinkMax)
 		ucLinkIdx = P2P_MAIN_LINK_INDEX;
@@ -661,8 +671,12 @@ struct P2P_CONNECTION_REQ_INFO *p2pGetConnReqInfo(
 	struct P2P_ROLE_FSM_INFO *fsm =
 		(struct P2P_ROLE_FSM_INFO *) NULL;
 
-	if (!prAdapter || ucLinkIdx >= MLD_LINK_MAX)
+	if (!prAdapter || !prP2pRoleFsmInfo || ucLinkIdx >= MLD_LINK_MAX)
 		return NULL;
+
+	/* Keep the pre-MLO behavior for single-link connections. */
+	if (p2pGetLinkNum(prP2pRoleFsmInfo) <= 1)
+		return &(prP2pRoleFsmInfo->rConnReqInfo);
 
 	fsm = P2P_ROLE_INDEX_2_ROLE_FSM_INFO(prAdapter,
 		ucLinkIdx);
@@ -689,8 +703,12 @@ struct P2P_CHNL_REQ_INFO *p2pGetChnlReqInfo(
 	struct P2P_ROLE_FSM_INFO *fsm =
 		(struct P2P_ROLE_FSM_INFO *) NULL;
 
-	if (!prAdapter || ucLinkIdx >= MLD_LINK_MAX)
+	if (!prAdapter || !prP2pRoleFsmInfo || ucLinkIdx >= MLD_LINK_MAX)
 		return NULL;
+
+	/* Keep the pre-MLO behavior for single-link connections. */
+	if (p2pGetLinkNum(prP2pRoleFsmInfo) <= 1)
+		return &(prP2pRoleFsmInfo->rChnlReqInfo);
 
 	fsm = P2P_ROLE_INDEX_2_ROLE_FSM_INFO(prAdapter,
 		ucLinkIdx);

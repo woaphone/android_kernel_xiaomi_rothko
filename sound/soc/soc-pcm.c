@@ -2510,6 +2510,20 @@ static int dpcm_fe_dai_prepare(struct snd_pcm_substream *substream)
 
 	dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_FE);
 
+	/*
+	 * Restore Linux 6.1 DPCM semantics: check for empty BEs at prepare()
+	 * rather than open(). MediaTek AudioHAL (AudioALSASpeechPhoneCallController
+	 * modemPcmOpen) opens Hostless_Speech (device 36) Playback before enabling
+	 * ADDA_UL_TO_MD1 / MD1_TO_I2S1 DAPM mixer routes and calling pcm_start().
+	 */
+	if (list_empty(&fe->dpcm[stream].be_clients)) {
+		dev_err_once(fe->dev, "ASoC: no backend DAIs enabled for %s, possibly missing ALSA mixer-based routing or UCM profile\n",
+			     fe->dai_link->name);
+		dev_dbg(fe->dev, "ASoC: no backend DAIs enabled for %s\n", fe->dai_link->name);
+		ret = -EINVAL;
+		goto out;
+	}
+
 	ret = dpcm_be_dai_prepare(fe, stream);
 	if (ret < 0)
 		goto out;
@@ -2765,23 +2779,15 @@ static int dpcm_fe_dai_open(struct snd_pcm_substream *fe_substream)
 	/* calculate valid and active FE <-> BE dpcms */
 	dpcm_add_paths(fe, stream, &list);
 
-	/* There is no point starting up this FE if there are no BEs. */
-	if (list_empty(&fe->dpcm[stream].be_clients)) {
-		/* dev_err_once() for visibility, dev_dbg() for debugging UCM profiles. */
-		dev_err_once(fe->dev, "ASoC: no backend DAIs enabled for %s, possibly missing ALSA mixer-based routing or UCM profile\n",
-			     fe->dai_link->name);
-		dev_dbg(fe->dev, "ASoC: no backend DAIs enabled for %s\n", fe->dai_link->name);
-
-		ret = -EINVAL;
-		goto put_path;
-	}
-
+	/*
+	 * Allow opening a dynamic FE before DAPM mixer routes are enabled
+	 * (Linux 6.1 behavior; empty BEs are rejected in dpcm_fe_dai_prepare()).
+	 */
 	ret = dpcm_fe_dai_startup(fe_substream);
 	if (ret < 0)
 		dpcm_fe_dai_cleanup(fe_substream);
 
 	dpcm_clear_pending_state(fe, stream);
-put_path:
 	dpcm_path_put(&list);
 open_end:
 	snd_soc_dpcm_mutex_unlock(fe);

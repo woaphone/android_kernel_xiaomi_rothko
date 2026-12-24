@@ -7,6 +7,7 @@ CFLAGS_mtk_drm_ddp.o += -I$(srctree)/sound/soc/mediatek/rothko-mt6989/common
 
 mediatek-drm-y := mtk_drm_drv.o \
 			  rothko_fod.o \
+			  rothko_mi_display.o \
 		  mtk_disp_tdshp.o \
 		  mtk_disp_color.o \
 		  mtk_disp_ccorr.o \

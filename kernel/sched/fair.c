@@ -8926,34 +8926,62 @@ static int metis_select_cpu(struct task_struct *p, int prev_cpu)
 	if (!critical && !prefer && !(hints & (METIS_VIP | METIS_LS)))
 		return -1;
 
-	/* Prefer idle fitting CPUs for latency-sensitive work. When the
-	 * selected cluster is saturated, let fair choose outside it.
+	/*
+	 * For non-critical, non-game, non-prefer VIP/LS wakeups (e.g. binder,
+	 * lock, or lightweight UI/Render tokens), keep EAS in charge whenever
+	 * the task is light enough to fit on a little/medium core, avoiding
+	 * bouncing every small wakeup onto prime CPU7 (3.0 GHz + IPI1 storm).
 	 */
-	for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
-		unsigned long cap = capacity_of(cpu);
-		unsigned long load, spare;
+	if (!critical && !prefer && !game)
+		return -1;
 
-		if (rothko_cpu_paused(cpu))
-			continue;
-		if (prefer && !(prefer & BIT(cpu)))
-			continue;
-		if (!critical && !task_fits_cpu(p, cpu))
-			continue;
-		load = cpu_util_without(cpu, p) + cpu_util_rt(cpu_rq(cpu));
-		if (load >= cap)
-			continue;
-		spare = cap - load;
-		if (spare < util && !critical)
-			continue;
-		if (critical || (hints & METIS_VIP)) {
-			if (available_idle_cpu(cpu))
-				spare += SCHED_CAPACITY_SCALE;
-		} else if (!available_idle_cpu(cpu) && !prefer) {
-			continue;
-		}
-		if (spare > best_spare || (spare == best_spare && cpu == prev_cpu)) {
-			best_spare = spare;
-			best = cpu;
+	/* Prefer idle fitting CPUs for critical/game/prefer work. For non-critical
+	 * tasks, prefer the smallest capacity cluster that comfortably fits the
+	 * task (energy-aware) instead of always picking prime CPU7 by max spare.
+	 */
+	{
+		unsigned long best_cap = critical ? 0 : ULONG_MAX;
+
+		for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
+			unsigned long cap = capacity_of(cpu);
+			unsigned long load, spare;
+			bool is_idle;
+
+			if (rothko_cpu_paused(cpu))
+				continue;
+			if (prefer && !(prefer & BIT(cpu)))
+				continue;
+			if (!critical && !task_fits_cpu(p, cpu))
+				continue;
+			load = cpu_util_without(cpu, p) + cpu_util_rt(cpu_rq(cpu));
+			if (load >= cap)
+				continue;
+			spare = cap - load;
+			if (spare < util && !critical)
+				continue;
+			is_idle = available_idle_cpu(cpu);
+			if (critical || (hints & METIS_VIP)) {
+				if (is_idle)
+					spare += SCHED_CAPACITY_SCALE;
+			} else if (!is_idle && !prefer) {
+				continue;
+			}
+			if (critical) {
+				if (spare > best_spare ||
+				    (spare == best_spare && cpu == prev_cpu)) {
+					best_spare = spare;
+					best = cpu;
+				}
+			} else {
+				if (cap < best_cap ||
+				    (cap == best_cap &&
+				     (spare > best_spare ||
+				      (spare == best_spare && cpu == prev_cpu)))) {
+					best_cap = cap;
+					best_spare = spare;
+					best = cpu;
+				}
+			}
 		}
 	}
 	return best;

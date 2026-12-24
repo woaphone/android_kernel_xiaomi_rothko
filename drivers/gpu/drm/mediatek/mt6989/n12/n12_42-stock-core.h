@@ -269,7 +269,7 @@ static void n12_36_set_refresh(struct n12_42 *ctx, unsigned int refresh)
 static unsigned int n12_ddic_refresh(unsigned int refresh)
 {
 	if (IS_ENABLED(CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST) &&
-	    (refresh == 165 || refresh == 185))
+	    (refresh == 165 || refresh == 185 || refresh == 240))
 		return 144;
 	return refresh;
 }

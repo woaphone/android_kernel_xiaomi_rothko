@@ -187,7 +187,7 @@ static int mmqos_vcp_notifier_callback(struct notifier_block *nb, unsigned long 
 {
 	switch (action) {
 	case VCP_EVENT_READY:
-		MMQOS_DBG("receive VCP_EVENT_READY IPI_SYNC_FUNC=%#x IPI_SYNC_DATA=%#x",
+		pr_debug("[mmqos] receive VCP_EVENT_READY IPI_SYNC_FUNC=%#x IPI_SYNC_DATA=%#x\n",
 			readl(MEM_IPI_SYNC_FUNC), readl(MEM_IPI_SYNC_DATA));
 		mmqos_vcp_ipi_send(FUNC_MMQOS_INIT, 0, NULL);
 		mmqos_vcp_cb_ready = true;

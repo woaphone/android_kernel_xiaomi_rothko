@@ -600,32 +600,50 @@ static void probe_select_task_rq_fair(void *ignore, struct task_struct *p,
 	if (cpumask_empty(&allowed))
 		return;
 
-	/* Prefer the highest capacity cluster, then idle / least loaded CPU. */
-	for_each_cpu(cpu, &allowed) {
-		unsigned long cap = rothko_sched_cpu_capacity_orig(cpu);
-		unsigned int pct;
-		unsigned long spare;
+	/*
+	 * Avoid funneling every turbo/binder-inherited task onto the sole prime
+	 * core (CPU7). Use all non-little big/medium cores (cap > min_cap),
+	 * preferring an idle medium core (or prev_cpu if already in the big tier)
+	 * and only spilling onto prime CPU7 when medium cores are busy.
+	 */
+	{
+		unsigned long min_cap = ULONG_MAX;
+		unsigned long best_idle_cap = ULONG_MAX;
 
-		if (!cap)
-			cap = 1;
-		pct = rothko_sched_cpu_util_pct(cpu, false);
-		if (pct > 100)
-			pct = 100;
-		spare = div64_u64(cap * (100 - pct), 100);
-		if (cap > best_cap) {
-			best_cap = cap;
-			best_idle = -1;
-			best = -1;
-			best_spare = 0;
+		for_each_cpu(cpu, &allowed) {
+			unsigned long cap = rothko_sched_cpu_capacity_orig(cpu);
+
+			if (cap && cap < min_cap)
+				min_cap = cap;
 		}
-		if (cap != best_cap)
-			continue;
-		if (available_idle_cpu(cpu)) {
-			if (best_idle < 0)
-				best_idle = cpu;
-		} else if (spare > best_spare) {
-			best_spare = spare;
-			best = cpu;
+		if (min_cap == ULONG_MAX)
+			min_cap = 0;
+
+		for_each_cpu(cpu, &allowed) {
+			unsigned long cap = rothko_sched_cpu_capacity_orig(cpu);
+			unsigned int pct;
+			unsigned long spare;
+
+			if (!cap)
+				cap = 1;
+			if (cap <= min_cap && cpumask_weight(&allowed) > 1)
+				continue;
+			pct = rothko_sched_cpu_util_pct(cpu, false);
+			if (pct > 100)
+				pct = 100;
+			spare = div64_u64(cap * (100 - pct), 100);
+			if (available_idle_cpu(cpu)) {
+				if (cap < best_idle_cap ||
+				    (cap == best_idle_cap && cpu == prev_cpu)) {
+					best_idle_cap = cap;
+					best_idle = cpu;
+				}
+			} else if (spare > best_spare ||
+				   (spare == best_spare && cpu == prev_cpu)) {
+				best_spare = spare;
+				best_cap = cap;
+				best = cpu;
+			}
 		}
 	}
 	if (best_idle >= 0)

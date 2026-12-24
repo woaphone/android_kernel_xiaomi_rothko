@@ -507,7 +507,7 @@ static DEFINE_MUTEX(metis_fboost_lock);
 static struct delayed_work metis_fboost_work;
 static bool metis_fboost_corectl_on;
 static unsigned int min_cluster_freqs[METIS_FBOOST_CLUSTERS] = {
-	1324800, 1785600, 1708800,
+	800000, 1000000, 900000,
 };
 module_param_array(min_cluster_freqs, uint, NULL, 0664);
 
@@ -639,7 +639,7 @@ static int metis_fboost_start(int cluster, unsigned int duration_ms)
 		fc->until = jiffies + msecs_to_jiffies(duration_ms);
 		mod_delayed_work(system_wq, &metis_fboost_work,
 				 msecs_to_jiffies(duration_ms));
-		if (!metis_fboost_corectl_on) {
+		if (!metis_fboost_corectl_on && READ_ONCE(in_perf_mod)) {
 			metis_fboost_corectl_on = true;
 			enable_corectl = true;
 		}

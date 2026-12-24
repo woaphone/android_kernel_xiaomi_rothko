@@ -44,6 +44,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sched.h>
 #include <linux/sizes.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
@@ -51,6 +52,11 @@
 #include "goodix_berlin.h"
 #include "rothko/ft3683/xiaomi_touch_common.h"
 #include <linux/rothko_hwid.h>
+
+#if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+extern void rothko_touch_boost_game_mode(bool game_mode);
+extern void rothko_touch_boost_irq_enter(void);
+#endif
 
 #define GOODIX_BERLIN_MAX_TOUCH			10
 
@@ -239,7 +245,7 @@ static const struct goodix_berlin_game goodix_rothko_game_default = {
 	.tolerance = 2,
 	.aim = 2,
 	.tap = 2,
-	.edge = 2,
+	.edge = 0,
 };
 
 struct goodix_berlin_core {
@@ -304,6 +310,7 @@ struct goodix_berlin_core {
 	bool pending_game_apply;
 	bool pending_rate_apply;
 	bool pending_palm_apply;
+	bool irq_rt_set;
 
 	/* Trusted-UI exclusive ownership: mirrors vendor goodix_tui_flag @0x52d4
 	 * and the waitqueue head at core+0x820 woken by complete_all(). */
@@ -757,6 +764,24 @@ static int goodix_berlin_restore_reporting(struct goodix_berlin_core *cd)
 			dev_warn(cd->dev, "failed to restore game settings: %d\n", error);
 		else
 			cd->pending_game_apply = false;
+	} else {
+		/*
+		 * Direct-report mode runs the IC's built-in touch algorithm without
+		 * userspace THP edge suppression. Explicitly clear the IC's hardware
+		 * edge-filter level to 0 on boot/reset so corner keys (IME backspace/
+		 * enter) are not truncated to single-frame touches by firmware.
+		 */
+		const u8 direct_edge_off[2] = {
+			goodix_rothko_game_default.up |
+				(goodix_rothko_game_default.tolerance << 3),
+			goodix_rothko_game_default.tap |
+				(goodix_rothko_game_default.aim << 3),
+		};
+
+		error = goodix_berlin_send_game(cd, false, direct_edge_off);
+		if (error)
+			dev_warn(cd->dev, "failed to clear direct-mode edge filter: %d\n",
+				 error);
 	}
 
 	if (cd->glove_set) {
@@ -1028,11 +1053,13 @@ static bool goodix_berlin_report_state(struct goodix_berlin_core *cd, int n,
 	for (i = 0; i < n; i++) {
 		t = &touch_data[i];
 
-		type = FIELD_GET(GOODIX_BERLIN_POINT_TYPE_MASK, t->status);
-		if (type == GOODIX_BERLIN_POINT_TYPE_STYLUS ||
-		    type == GOODIX_BERLIN_POINT_TYPE_STYLUS_HOVER) {
-			dev_warn_once(cd->dev, "Stylus event type not handled\n");
-			continue;
+		if (report_major) {
+			type = FIELD_GET(GOODIX_BERLIN_POINT_TYPE_MASK, t->status);
+			if (type == GOODIX_BERLIN_POINT_TYPE_STYLUS ||
+			    type == GOODIX_BERLIN_POINT_TYPE_STYLUS_HOVER) {
+				dev_warn_once(cd->dev, "Stylus event type not handled\n");
+				continue;
+			}
 		}
 
 		id = FIELD_GET(GOODIX_BERLIN_TOUCH_ID_MASK, t->status);
@@ -1044,10 +1071,16 @@ static bool goodix_berlin_report_state(struct goodix_berlin_core *cd, int n,
 		input_mt_slot(cd->input_dev, id);
 		input_mt_report_slot_state(cd->input_dev, MT_TOOL_FINGER, true);
 
-		touchscreen_report_pos(cd->input_dev, &cd->props,
-				       __le16_to_cpu(t->x) * cd->resolution_factor,
-				       __le16_to_cpu(t->y) * cd->resolution_factor,
-				       true);
+		{
+			u32 x = (u32)__le16_to_cpu(t->x) * cd->resolution_factor;
+			u32 y = (u32)__le16_to_cpu(t->y) * cd->resolution_factor;
+
+			if (cd->props.max_x && x > cd->props.max_x)
+				x = cd->props.max_x;
+			if (cd->props.max_y && y > cd->props.max_y)
+				y = cd->props.max_y;
+			touchscreen_report_pos(cd->input_dev, &cd->props, x, y, true);
+		}
 		/* Rothko direct mode does not supply a 0..255 touch major. */
 		if (report_major)
 			input_report_abs(cd->input_dev, ABS_MT_TOUCH_MAJOR,
@@ -1157,8 +1190,10 @@ static void goodix_berlin_apply_pending_modes(struct goodix_berlin_core *cd)
 
 static int goodix_berlin_charger_online(bool *online)
 {
-	static const char * const names[] = { "usb", "primary_chg" };
+	static const char * const names[] = { "ac", "usb", "primary_chg" };
 	union power_supply_propval prop;
+	bool found = false;
+	bool any_online = false;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
@@ -1167,13 +1202,16 @@ static int goodix_berlin_charger_online(bool *online)
 		if (!psy)
 			continue;
 		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &prop)) {
-			*online = prop.intval != 0;
-			power_supply_put(psy);
-			return 0;
+			found = true;
+			if (prop.intval != 0)
+				any_online = true;
 		}
 		power_supply_put(psy);
 	}
-	return -ENODEV;
+	if (!found)
+		return -ENODEV;
+	*online = any_online;
+	return 0;
 }
 
 static void goodix_berlin_charger_work(struct work_struct *work)
@@ -1299,6 +1337,15 @@ static int goodix_berlin_set_game(struct goodix_berlin_core *cd, u16 mode, s32 v
 		effective.aim = preset[2];
 		effective.tap = preset[3];
 	}
+	/*
+	 * Outside game mode, keep the IC's hardware edge filter disabled (0).
+	 * HyperOS routinely sends mode 8 (panel orientation) on boot/resume/rotate;
+	 * letting a non-zero edge level leak into 0x18 (GAME_OFF) makes the GT9916
+	 * firmware suppress bottom-corner IME keys (backspace/enter) after 1 frame.
+	 */
+	if (!effective.enabled)
+		effective.edge = 0;
+
 	data[0] = effective.up | (effective.tolerance << 3) |
 		  orientation[effective.orientation];
 	data[1] = effective.tap | (effective.aim << 3) | (effective.edge << 6);
@@ -1323,6 +1370,10 @@ static int goodix_berlin_set_game(struct goodix_berlin_core *cd, u16 mode, s32 v
 	cd->game_configured = true;
 	cd->pending_expert = 0;
 	cd->pending_game_apply = false;
+#if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+	if (device_is_compatible(cd->dev, "xiaomi,touch-spi"))
+		rothko_touch_boost_game_mode(next.enabled != 0);
+#endif
 	return 0;
 }
 
@@ -1625,25 +1676,61 @@ static void goodix_berlin_restore_palm(struct goodix_berlin_core *cd)
 		cd->pending_palm_apply = false;
 }
 
-/* A split read may straddle two updates. Never splice a retry into a frame. */
-static bool goodix_berlin_retry_contacts(struct goodix_berlin_core *cd, int len)
+/*
+ * A split read may straddle two firmware frame updates. Re-read a complete
+ * self-consistent frame (header + payload matching the re-read header's count)
+ * so we neither splice across frames nor silently drop a valid updated frame.
+ */
+static bool goodix_berlin_retry_contacts(struct goodix_berlin_core *cd,
+					 u8 *touch_num_out)
 {
 	struct goodix_berlin_event retry;
-	int error;
+	u8 retry_num;
+	int read_len, payload_len, error;
 
-	error = regmap_raw_read(cd->regmap, cd->touch_data_addr, &retry,
-				GOODIX_BERLIN_HEADER_SIZE + len);
+	read_len = GOODIX_BERLIN_HEADER_SIZE +
+		   max_t(int, *touch_num_out, 2) * GOODIX_BERLIN_TOUCH_SIZE +
+		   GOODIX_BERLIN_CHECKSUM_SIZE;
+	error = regmap_raw_read(cd->regmap, cd->touch_data_addr, &retry, read_len);
 	if (error) {
 		dev_warn_ratelimited(cd->dev, "touch frame reread failed: %d\n", error);
 		return false;
 	}
 
-	/* Only accept the same validated header and a valid full payload. */
-	if (memcmp(&retry.hdr, &cd->event.hdr, sizeof(retry.hdr)) ||
-	    !goodix_berlin_checksum_valid(retry.data, len))
+	if (!(retry.hdr.status & GOODIX_BERLIN_TOUCH_EVENT) ||
+	    !goodix_berlin_checksum_valid((const u8 *)&retry.hdr,
+					  GOODIX_BERLIN_HEADER_SIZE))
 		return false;
 
-	memcpy(cd->event.data, retry.data, len);
+	retry_num = FIELD_GET(GOODIX_BERLIN_TOUCH_COUNT_MASK,
+			      retry.hdr.request_type);
+	if (retry_num > GOODIX_BERLIN_MAX_TOUCH)
+		return false;
+
+	if (retry_num) {
+		payload_len = retry_num * GOODIX_BERLIN_TOUCH_SIZE +
+			      GOODIX_BERLIN_CHECKSUM_SIZE;
+		if (GOODIX_BERLIN_HEADER_SIZE + payload_len > read_len) {
+			error = regmap_raw_read(cd->regmap, cd->touch_data_addr,
+						&retry,
+						GOODIX_BERLIN_HEADER_SIZE + payload_len);
+			if (error)
+				return false;
+			if (!(retry.hdr.status & GOODIX_BERLIN_TOUCH_EVENT) ||
+			    !goodix_berlin_checksum_valid((const u8 *)&retry.hdr,
+							  GOODIX_BERLIN_HEADER_SIZE))
+				return false;
+			if (FIELD_GET(GOODIX_BERLIN_TOUCH_COUNT_MASK,
+				      retry.hdr.request_type) != retry_num)
+				return false;
+		}
+		if (!goodix_berlin_checksum_valid(retry.data, payload_len))
+			return false;
+		memcpy(cd->event.data, retry.data, payload_len);
+	}
+
+	cd->event.hdr = retry.hdr;
+	*touch_num_out = retry_num;
 	return true;
 }
 
@@ -1668,7 +1755,7 @@ static bool goodix_berlin_touch_handler(struct goodix_berlin_core *cd)
 		error = touch_num > 2 ?
 			goodix_berlin_get_remaining_contacts(cd, touch_num) : 0;
 		if ((error || !goodix_berlin_checksum_valid(cd->event.data, len)) &&
-		    !(rothko && goodix_berlin_retry_contacts(cd, len))) {
+		    !(rothko && goodix_berlin_retry_contacts(cd, &touch_num))) {
 			dev_err(cd->dev, "touch data checksum error: %*ph\n",
 				len, cd->event.data);
 			return false;
@@ -1845,8 +1932,14 @@ static int goodix_berlin_panel_blank(void *data, bool blank)
 		}
 	} else {
 		error = goodix_berlin_update_gesture(cd);
-		if (!error)
+		if (!error) {
 			goodix_berlin_apply_pending_modes(cd);
+#if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+			if (device_is_compatible(cd->dev, "xiaomi,touch-spi"))
+				rothko_touch_boost_game_mode(cd->game_configured &&
+							     cd->game.enabled != 0);
+#endif
+		}
 	}
 out_unlock:
 	mutex_unlock(&cd->cmd_lock);
@@ -1949,9 +2042,19 @@ rearm:
 static irqreturn_t goodix_berlin_irq(int irq, void *data)
 {
 	struct goodix_berlin_core *cd = data;
+	struct sched_param sp = { .sched_priority = MAX_RT_PRIO - 1 };
 	bool palm_changed = false;
 	bool retried = false;
 	int error;
+
+	if (device_is_compatible(cd->dev, "xiaomi,touch-spi")) {
+#if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
+		rothko_touch_boost_irq_enter();
+#endif
+		if (!READ_ONCE(cd->irq_rt_set) &&
+		    !sched_setscheduler_nocheck(current, SCHED_FIFO, &sp))
+			WRITE_ONCE(cd->irq_rt_set, true);
+	}
 
 	mutex_lock(&cd->cmd_lock);
 	if (cd->powered_off || cd->panel_sleeping || READ_ONCE(cd->tui_active))
@@ -2102,8 +2205,8 @@ static int goodix_berlin_input_dev_config(struct goodix_berlin_core *cd,
 		input_set_capability(input_dev, EV_KEY, KEY_WAKEUP);
 		input_set_capability(input_dev, EV_KEY, KEY_GOTO);
 		input_set_capability(input_dev, EV_KEY, BTN_TOOL_FINGER);
-		input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, 0, 255, 0, 0);
-		input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR, 0, 255, 0, 0);
+		input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, 0, 100, 0, 0);
+		input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR, 0, 100, 0, 0);
 		error = device_property_read_u32(cd->dev, "goodix,panel-max-x", &max_x);
 		if (error)
 			return error;

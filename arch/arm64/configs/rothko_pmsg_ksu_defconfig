@@ -1,2 +1,2 @@
-# Keep only the authenticated KernelSU manager/root functionality.
-CONFIG_KSU_DISABLE_SELINUX_HIDE=y
+# KernelSU built-in with SELinux hiding feature enabled (upstream dc48a9d7 / 32776).
+CONFIG_KSU=y

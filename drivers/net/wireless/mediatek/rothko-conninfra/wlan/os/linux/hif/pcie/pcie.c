@@ -44,6 +44,7 @@
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/msi.h>
+#include <linux/suspend.h>
 #include <linux/soc/mediatek/mtk-pcie.h>
 
 #if CFG_SUPPORT_RX_PAGE_POOL
@@ -630,14 +631,21 @@ irqreturn_t mtk_md_dummy_pci_interrupt(int irq, void *dev_instance)
 static u_int8_t pcie_check_status_is_linked(struct pci_dev *pdev)
 {
 	uint16_t vnd_id = 0;
+	int retry;
 
-	if (pci_read_config_word(pdev, PCI_VENDOR_ID, &vnd_id) ||
-	    vnd_id != pdev->vendor) {
-		DBGLOG(HAL, WARN, "PCIE link down\n");
-		return FALSE;
+	for (retry = 0; retry < 5; retry++) {
+		vnd_id = 0;
+		if (!pci_read_config_word(pdev, PCI_VENDOR_ID, &vnd_id) &&
+		    vnd_id == pdev->vendor) {
+			DBGLOG_LIMITED(HAL, INFO, "PCI_VENDOR_ID: 0x%X (try=%d)\n",
+				       vnd_id, retry + 1);
+			return TRUE;
+		}
+		if (retry < 4)
+			usleep_range(2000, 3000);
 	}
-	DBGLOG_LIMITED(HAL, INFO, "PCI_VENDOR_ID: 0x%X\n", vnd_id);
-	return TRUE;
+	DBGLOG(HAL, WARN, "PCIE link down (vnd_id=0x%X)\n", vnd_id);
+	return FALSE;
 }
 
 #if CFG_MTK_WIFI_AER_RESET
@@ -698,7 +706,8 @@ static pci_ers_result_t mtk_pci_error_detected(struct pci_dev *pdev,
 	pci_ers_result_t res = PCI_ERS_RESULT_NONE;
 	uint32_t dump = 0;
 	u_int8_t fgNeedReset = FALSE;
-	bool cpl_timeout, axi_read_err = false, linked = false;
+	bool cpl_timeout, dl_up = false, fatal_link_err = false;
+	bool lone_cpl_timeout = false, linked = false;
 	bool fw_own_window = false;
 
 	DBGLOG(HAL, INFO,
@@ -739,24 +748,37 @@ static pci_ers_result_t mtk_pci_error_detected(struct pci_dev *pdev,
 #endif
 
 	/*
-	 * BIT(6) latches an AXI read error on the host side: endpoint MMIO no
-	 * longer returns valid data, so it can never be deferred to a SER that
-	 * itself depends on those reads.  Only the Root Port completion-timeout
-	 * status is a candidate for the FW-own window below.
+	 * BIT(5) indicates DL_UP on the Root Port.
+	 * BIT(6) latches an AXI read error on the host side; BIT(7)/BIT(8)/BIT(10)
+	 * report RxErr/MalfTLP/SDES.  Those fatal errors always require reset.
+	 * By contrast, a lone Root Port CmpltTO (BIT(11)) while DL_UP is still
+	 * high in the FW-own/suspend window must NOT probe PCI_VENDOR_ID into a
+	 * sleeping EP or call glPcieDisableDataTrans() (which locks LTSSM and
+	 * forces aer_root_reset -25 + whole-chip reset).  Match stock 6.1 driver
+	 * behavior and return CAN_RECOVER; real EP hangs are still caught by
+	 * Driver-own timeout / SER once the HIF resumes.
 	 */
-	axi_read_err = dump & BIT(6);
+	dl_up = !!(dump & BIT(5));
+	fatal_link_err = !!(dump & (BIT(6) | BIT(7) | BIT(8) | BIT(10)));
+	lone_cpl_timeout = (dump & MTK_PCIE_LINK_AER_CPL_TIMEOUT) &&
+			   !fatal_link_err;
 	cpl_timeout = dump & (BIT(6) | MTK_PCIE_LINK_AER_CPL_TIMEOUT);
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
 	fw_own_window = prGlueInfo &&
 		(READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending) ||
 		 (prGlueInfo->prAdapter && prGlueInfo->prAdapter->fgIsFwOwn));
 #endif
+	if (state == pci_channel_io_normal && lone_cpl_timeout &&
+	    fw_own_window && dl_up && !fgIsBusAccessFailed &&
+	    !fgIsPcieDataTransDisabled && !g_AERRstTriggered) {
+		DBGLOG(HAL, WARN,
+		       "AER lone CmpltTO in FW-own/suspend window with DL_UP (0x%x), deferring recovery\n",
+		       dump);
+		res = PCI_ERS_RESULT_CAN_RECOVER;
+		goto exit;
+	}
+
 	if (state == pci_channel_io_normal && cpl_timeout) {
-		/*
-		 * Do not defer CmpltTO to SER in the FW-own/suspend window:
-		 * SER itself depends on EP MMIO reads, which is exactly
-		 * what timed out. Fall through to reset handling below.
-		 */
 		if (fw_own_window)
 			DBGLOG(HAL, WARN,
 			       "AER CmpltTO in FW-own/suspend window (0x%x), checking link for recovery\n",
@@ -782,14 +804,11 @@ static pci_ers_result_t mtk_pci_error_detected(struct pci_dev *pdev,
 
 	if (state == pci_channel_io_normal) {
 		/*
-		 * A lone AER CmpltTO with a live EP (PCI_VENDOR_ID ok, no AXI/RxErr)
-		 * can recover via async driver SER even in the s2idle/FW-own window,
-		 * avoiding destructive Root Port link reset + whole-chip reset.
+		 * A lone AER CmpltTO with a live EP (PCI_VENDOR_ID ok, no fatal bits)
+		 * can recover via async driver SER without destructive Root Port reset.
 		 */
 		if (linked && !fgIsBusAccessFailed &&
-		    !fgIsPcieDataTransDisabled &&
-		    (dump & MTK_PCIE_LINK_AER_CPL_TIMEOUT) &&
-		    !(dump & (BIT(6) | BIT(7) | BIT(8) | BIT(10)))) {
+		    !fgIsPcieDataTransDisabled && lone_cpl_timeout) {
 			res = PCI_ERS_RESULT_CAN_RECOVER;
 			goto exit;
 		}
@@ -1670,9 +1689,42 @@ static int mtk_pci_pm_suspend_late(struct device *dev)
 	return ret;
 }
 
+static int mtk_pci_pm_suspend_noirq(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+
+	/*
+	 * Under s2idle, MT6639 stays in PCI D0 under MTK HW-PM and is already
+	 * in FW-own after mtk_pci_pm_suspend_late().  Mark state_saved=true
+	 * here so pci_pm_suspend_noirq() skips pci_save_state() on the FW-own
+	 * EP; mtk_pci_pm_resume_noirq() clears it before pci_pm_resume().
+	 */
+	if (pm_suspend_no_platform()) {
+		pdev->skip_bus_pm = true;
+		pdev->state_saved = true;
+	}
+	return 0;
+}
+
+static int mtk_pci_pm_resume_noirq(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+
+	/*
+	 * Under s2idle with skip_bus_pm, pci_pm_resume_noirq() intentionally
+	 * skips pci_pm_default_resume_early() because the EP remained in D0.
+	 * Clear state_saved here so pci_pm_resume() does not treat the flag as
+	 * a suspend error path and hammer the FW-own EP with
+	 * pci_restore_standard_config(), which trips Root Port 4ms CmpltTO AER.
+	 */
+	if (pdev->skip_bus_pm && pm_suspend_no_platform())
+		pdev->state_saved = false;
+	return 0;
+}
+
 static int mtk_pci_pm_resume_early(struct device *dev)
 {
-	/* s2idle/skip_bus_pm defers PCI config and MSI restore to pci_pm_resume. */
+	/* Under s2idle/skip_bus_pm, state_saved is cleared in resume_noirq. */
 	DBGLOG(HAL, INFO, "OWN-PM early: HIF held, pci_state_saved=%u\n",
 		to_pci_dev(dev)->state_saved);
 	return 0;
@@ -1682,7 +1734,7 @@ static int mtk_pci_pm_resume(struct device *dev)
 {
 	int ret = mtk_pci_resume(to_pci_dev(dev));
 
-	/* The PCI core has restored config/MSI before invoking this callback. */
+	/* Under s2idle, EP stays in D0/HW-PM without config space restore. */
 	DBGLOG(HAL, INFO, "OWN-PM resume: pci_state_saved=%u ret=%d\n",
 		to_pci_dev(dev)->state_saved, ret);
 	if (!ret)
@@ -1700,6 +1752,8 @@ static const struct dev_pm_ops mtk_pci_pm_ops = {
 	.prepare = mtk_pci_pm_prepare,
 	.suspend = mtk_pci_pm_suspend,
 	.suspend_late = mtk_pci_pm_suspend_late,
+	.suspend_noirq = mtk_pci_pm_suspend_noirq,
+	.resume_noirq = mtk_pci_pm_resume_noirq,
 	.resume_early = mtk_pci_pm_resume_early,
 	.resume = mtk_pci_pm_resume,
 	.complete = mtk_pci_pm_complete,

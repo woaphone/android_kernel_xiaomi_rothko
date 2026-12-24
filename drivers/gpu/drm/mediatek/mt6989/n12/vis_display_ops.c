@@ -1124,7 +1124,8 @@ bool vis_dsi_is_panel_fps_match(struct vis_ctx *ctx, u32 fps_enum)
 	    (fps_enum == 4 && fps == 120) ||
 	    (fps_enum == 5 && fps == 144) ||
 	    (fps_enum == 6 && fps == 165) ||
-	    (fps_enum == 7 && (fps == 180 || fps == 185)))
+	    (fps_enum == 7 && (fps == 180 || fps == 185)) ||
+	    (fps_enum == 9 && fps == 240))
 		return true;
 	return false;
 }

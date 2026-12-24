@@ -2,7 +2,8 @@ menu "KernelSU"
 
 config KSU
 	tristate "KernelSU function support"
-	depends on KPROBES && EXT4_FS && SECURITY_SELINUX
+	depends on KPROBES && EXT4_FS
+	default y
 	help
 	  Enable kernel-level root privileges on Android System.
 	  Requires CONFIG_KPROBES for kernel hooking support.
@@ -33,13 +34,6 @@ config KSU_DISABLE_POLICY
 	  Disable per-app root/non-root profile customization.
 	  Escalation will always use the default full root profile, and
 	  non-root handling will follow the global umount policy only.
-
-config KSU_DISABLE_SELINUX_HIDE
-	bool "Exclude the optional KernelSU SELinux hiding feature"
-	depends on KSU
-	help
-	  Leave KernelSU and manager authorization available without building
-	  or registering the optional SELinux hiding feature.
 
 config KSU_X86_PATCH_SYSCALL_DISPATCHER
 	bool "Dynamically patch x64's hardened syscall dispatcher to support syscall hooks"

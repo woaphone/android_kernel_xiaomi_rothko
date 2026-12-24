@@ -87,8 +87,12 @@ CONFIG_MTK_ROTHKO_LPM=y
 CONFIG_MEMCG_V1=y
 
 # The stock PerfInit service expects zram0 on the single-boot test image.
+# Enable LZ4HC backend (fast decompression + higher ratio for multi-comp) and
+# ZSMALLOC_CHAIN_SIZE=16 (reduces 4K zspage internal fragmentation from 5.7%/1.4% to 0.46%).
 CONFIG_ZRAM=y
 CONFIG_ZRAM_DEF_COMP_LZ4=y
+CONFIG_ZRAM_BACKEND_LZ4HC=y
+CONFIG_ZSMALLOC_CHAIN_SIZE=16
 
 # Rebuilt peripheral and native GT9916 touch input paths.
 CONFIG_SPI_MT65XX=y

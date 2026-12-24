@@ -126,6 +126,13 @@ static ssize_t fod_press_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(fod_press_status);
 
+static ssize_t abnormal_event_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "0\n");
+}
+static DEVICE_ATTR_RO(abnormal_event);
+
 /* Stock xiaomi_touch_common.ko exposes enable_touch_raw / touch_thp_ic_cmd /
  * touch_thp_ic_cmd_data as the controller-backed raw-data channel. Every
  * indirect ops call is NULL-guarded before the CFI-checked branch. */
@@ -278,6 +285,7 @@ static struct attribute *xiaomi_touch_attrs[] = {
 	&dev_attr_resolution_factor.attr,
 	&dev_attr_palm_sensor.attr,
 	&dev_attr_fod_press_status.attr,
+	&dev_attr_abnormal_event.attr,
 	&dev_attr_enable_touch_raw.attr,
 	&dev_attr_touch_thp_ic_cmd.attr,
 	&dev_attr_touch_thp_ic_cmd_data.attr,
@@ -320,7 +328,7 @@ static void xiaomi_touch_init_modes(struct xiaomi_touch_backend *backend)
 		[XIAOMI_TOUCH_MODE_AIM_SENSITIVITY]    = { 2, 2, 0, 4 },
 		[XIAOMI_TOUCH_MODE_TAP_STABILITY]      = { 2, 2, 0, 4 },
 		[XIAOMI_TOUCH_MODE_EXPERT_MODE]        = { 1, 1, 1, 3 },
-		[XIAOMI_TOUCH_MODE_EDGE_FILTER]        = { 2, 2, 0, 3 },
+		[XIAOMI_TOUCH_MODE_EDGE_FILTER]        = { 0, 0, 0, 3 },
 		[XIAOMI_TOUCH_MODE_PANEL_ORIENTATION]  = { 0, 0, 0, 3 },
 		[XIAOMI_TOUCH_MODE_REPORT_RATE_LEGACY] = { 0, 0, 0, 1 },
 		[XIAOMI_TOUCH_MODE_FOD_ENABLE]         = { 0, 0, 0, 3 },

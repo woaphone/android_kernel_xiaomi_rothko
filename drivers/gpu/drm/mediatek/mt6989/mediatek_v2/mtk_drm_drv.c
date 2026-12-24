@@ -62,6 +62,7 @@
 #include "mtk_drm_graphics_base.h"
 #include "mtk_panel_ext.h"
 #include "rothko_fod.h"
+#include "rothko_mi_display.h"
 #include <linux/clk.h>
 #include "mtk_disp_pmqos.h"
 #include "mtk_disp_recovery.h"
@@ -8378,6 +8379,7 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	mtk_drm_debugfs_init(drm, private);
 #endif
 	disp_dbg_init(drm);
+	rothko_mi_display_set_drm(drm);
 	PanelMaster_Init(drm);
 
 #ifdef OPLUS_FEATURE_DISPLAY_ADFR
@@ -8442,6 +8444,7 @@ static void mtk_drm_kms_deinit(struct drm_device *drm)
 {
 	struct mtk_drm_private *private = drm->dev_private;
 
+	rothko_mi_display_set_drm(NULL);
 	drm_kms_helper_poll_fini(drm);
 
 	if (private->dma_parms_allocated)
@@ -8887,6 +8890,7 @@ static void mtk_drm_unbind(struct device *dev)
 {
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
 
+	rothko_mi_display_set_drm(NULL);
 #if IS_ENABLED(CONFIG_DRM_ROTHKO_N12)
 	nvt_drm_unregister_callbacks();
 #endif
@@ -9758,6 +9762,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 	bool mml_found = false;
 
 	disp_dbg_probe();
+	rothko_mi_display_probe();
 	PanelMaster_probe();
 	DDPINFO("%s+\n", __func__);
 

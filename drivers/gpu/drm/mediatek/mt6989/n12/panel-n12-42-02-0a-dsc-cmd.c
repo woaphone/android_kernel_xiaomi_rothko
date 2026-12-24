@@ -20,6 +20,7 @@
 #include "n12_42-stock-core.h"
 #include "n12_42-stock-dsc.h"
 #include "vis_display.h"
+#include "../mediatek_v2/rothko_mi_display.h"
 #include <linux/rothko_hwid.h>
 
 static char build_id[16];
@@ -235,6 +236,9 @@ static struct attribute *n12_42_info_attrs[] = {
 	&dev_attr_sn_info.attr,
 	&dev_attr_disp_count.attr,
 	&dev_attr_wp_info.attr,
+	&rothko_dev_attr_mipi_rw.attr,
+	&rothko_dev_attr_mi_status.attr,
+	&rothko_dev_attr_te_stat.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(n12_42_info);
@@ -276,6 +280,7 @@ static void n12_42_unregister_panel_info(struct n12_42 *ctx)
 }
 static const struct drm_display_mode n12_mode_165 = N12_HIGH_REFRESH_MODE(165);
 static const struct drm_display_mode n12_mode_185 = N12_HIGH_REFRESH_MODE(185);
+static const struct drm_display_mode n12_mode_240 = N12_HIGH_REFRESH_MODE(240);
 #endif
 
 static const struct drm_display_mode * const n12_42_modes[] = {
@@ -283,7 +288,7 @@ static const struct drm_display_mode * const n12_42_modes[] = {
 	&n12_42_performence_mode,
 	&n12_42_performence_mode_144,
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
-	&n12_mode_165, &n12_mode_185,
+	&n12_mode_165, &n12_mode_185, &n12_mode_240,
 #endif
 };
 
@@ -306,7 +311,9 @@ static struct mtk_panel_params n12_42_params[] = {
 	N12_42_PARAMS(6944, 0, 560),
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	/* Scale the stock link rate by fps, rounding PLL MHz up. */
-	N12_42_PARAMS(6061, 0, 642), N12_42_PARAMS(5405, 0, 720),
+	N12_42_PARAMS(6061, 0, 642), N12_42_PARAMS(5408, 0, 720),
+	/* 240Hz test mode: same 144Hz DDIC table via Host rate 1868 Mbps/lane. */
+	N12_42_PARAMS(4167, 0, 934),
 #endif
 };
 
@@ -339,6 +346,7 @@ static int n12_42_param_index(struct drm_display_mode *mode)
 #ifdef CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST
 	case 165: return 4;
 	case 185: return 5;
+	case 240: return 6;
 #endif
 	default: return -EINVAL;
 	}

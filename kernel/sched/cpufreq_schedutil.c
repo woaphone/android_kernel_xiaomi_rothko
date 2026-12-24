@@ -497,19 +497,22 @@ static inline unsigned long sugov_ext_apply_margin(struct sugov_policy *sg_polic
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int gear = sugov_ext_gear_id(policy->cpu);
 	unsigned long tp_freq = READ_ONCE(sugov_ext_turn_point_freq[gear]);
-	unsigned int m_high = READ_ONCE(sugov_ext_target_margin[gear]);
+	unsigned int am = sg_policy->am_margin;
+	unsigned int m_high = min_t(unsigned int, am,
+				    READ_ONCE(sugov_ext_target_margin[gear]));
 
 	/*
-	 * Match stock MT6989 6.1 nonlinear_opp_cap.c: scale util by 1.25x
-	 * (1280 >> 10) before comparing against turn_point_util, then apply
-	 * the zone margin to the original util and clamp at turn_point_util.
+	 * Respect adaptive margin (am_margin: 1.0x when idle/light, 1.25x under
+	 * active load) even when userspace sets sched_turn_point_freq, so light
+	 * UI/monitor wakeups do not suffer permanent +25% frequency inflation.
 	 */
 	if (tp_freq && policy->cpuinfo.max_freq) {
 		unsigned long max_cap = arch_scale_cpu_capacity(policy->cpu);
 		unsigned long tp_util = div_u64((u64)tp_freq * max_cap,
 						policy->cpuinfo.max_freq);
-		unsigned long scaled_util = (util * 1280) >> SCHED_CAPACITY_SHIFT;
-		unsigned int m_low = READ_ONCE(sugov_ext_target_margin_low[gear]);
+		unsigned long scaled_util = (util * am) >> SCHED_CAPACITY_SHIFT;
+		unsigned int m_low = min_t(unsigned int, am,
+					   READ_ONCE(sugov_ext_target_margin_low[gear]));
 
 		if (scaled_util > tp_util)
 			return max(tp_util, (util * m_high) >> SCHED_CAPACITY_SHIFT);
@@ -518,7 +521,6 @@ static inline unsigned long sugov_ext_apply_margin(struct sugov_policy *sg_polic
 		return tp_util;
 	}
 
-	m_high = min_t(unsigned int, sg_policy->am_margin, m_high);
 	return (util * m_high) >> SCHED_CAPACITY_SHIFT;
 }
 #endif

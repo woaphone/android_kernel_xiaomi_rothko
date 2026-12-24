@@ -36,6 +36,7 @@ endif
 kernelsu-objs += policy/allowlist.o
 kernelsu-objs += policy/app_profile.o
 kernelsu-objs += policy/feature.o
+kernelsu-objs += policy/uid_policy.o
 
 kernelsu-objs += runtime/boot_event.o
 kernelsu-objs += runtime/ksud_integration.o
@@ -55,9 +56,7 @@ kernelsu-objs += supercall/supercall.o
 
 kernelsu-objs += feature/adb_root.o
 
-ifneq ($(CONFIG_KSU_DISABLE_SELINUX_HIDE),y)
 kernelsu-objs += feature/selinux_hide.o
-endif
 kernelsu-objs += feature/shell_su_adb_only.o
 
 ifdef KBUILD_EXTMOD
@@ -119,21 +118,18 @@ KSU_RUNNER_CFLAGS := $(CLANG_FLAGS) -std=gnu11 -Os -Wall \
 KSU_RUNNER_LDFLAGS := -static -nostdlib -e _start --gc-sections -s \
 	-z max-page-size=0x10000 -z noseparate-code
 
-quiet_cmd_ksu_runner_cc = RUNNERCC $@
-      cmd_ksu_runner_cc = $(CC) $(KSU_RUNNER_CFLAGS) -c -o $@ $<
 quiet_cmd_ksu_runner = RUNNER  $@
-      cmd_ksu_runner = $(LD) $(KSU_RUNNER_LDFLAGS) -o $@ $<
+      cmd_ksu_runner = $(CC) $(KSU_RUNNER_CFLAGS) -c -o $@.o $< && \
+		$(LD) $(KSU_RUNNER_LDFLAGS) -o $@ $@.o && \
+		rm -f $@.o
 
-$(obj)/preinit/runner-user.o: $(KSU_KERNEL_DIR)/preinit/runner/runner.c \
+$(obj)/preinit/runner.elf: $(KSU_KERNEL_DIR)/preinit/runner/runner.c \
 		$(wildcard $(KSU_KERNEL_DIR)/preinit/runner/nolibc/*.h \
 			   $(KSU_KERNEL_DIR)/preinit/runner/nolibc/sys/*.h \
 			   $(KSU_KERNEL_DIR)/include/uapi/*.h) FORCE
-	$(call if_changed,ksu_runner_cc)
-
-$(obj)/preinit/runner.elf: $(obj)/preinit/runner-user.o FORCE
 	$(call if_changed,ksu_runner)
 
-targets += preinit/runner-user.o preinit/runner.elf
+targets += preinit/runner.elf
 $(obj)/preinit/blob.o: $(obj)/preinit/runner.elf
 asflags-y += -DKSU_PREINIT_RUNNER_BIN=\"$(obj)/preinit/runner.elf\"
 else
@@ -174,7 +170,7 @@ $(eval KSU_VERSION=$(shell expr 30000 + $(KSU_GIT_VERSION)))
 $(info -- KernelSU version: $(KSU_VERSION))
 ccflags-y += -DKSU_VERSION=$(KSU_VERSION)
 else
-KSU_VERSION := 32741
+KSU_VERSION := 32776
 $(info -- KernelSU version: $(KSU_VERSION))
 ccflags-y += -DKSU_VERSION=$(KSU_VERSION)
 endif

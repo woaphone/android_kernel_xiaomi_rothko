@@ -1131,8 +1131,14 @@ void __init swap_setup(void)
 {
 	unsigned long megs = PAGES_TO_MB(totalram_pages());
 
-	/* Use a smaller cluster for small-memory machines */
-	if (megs < 16)
+	/*
+	 * Default page_cluster=0 when ZRAM is built in (matching stock MT6989
+	 * vm/page-cluster=0): avoids speculative multi-page swap readahead and
+	 * redundant decompression on zero-seek RAM-backed swap.
+	 */
+	if (IS_BUILTIN(CONFIG_ZRAM))
+		page_cluster = 0;
+	else if (megs < 16)
 		page_cluster = 2;
 	else
 		page_cluster = 3;
