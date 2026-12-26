@@ -1,0 +1,30 @@
+
+name: Download Android Build Tools
+
+on:
+  workflow_dispatch:
+
+jobs:
+  download:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download
+        run: |
+          set -eux
+          curl -fL --retry 5 --retry-all-errors \
+            'https://android.googlesource.com/platform/prebuilts/build-tools/+archive/refs/heads/main.tar.gz' \
+            -o build-tools-main.tar.gz
+
+          ls -lh build-tools-main.tar.gz
+          sha256sum build-tools-main.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-tools-main
+          path: |
+            build-tools-main.tar.gz
+            SHA256SUMS
+          retention-days: 30
