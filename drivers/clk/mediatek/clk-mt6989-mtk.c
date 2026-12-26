@@ -27,7 +27,6 @@
 #define MTK_POLL_HWV_VOTE_US		2
 #define MTK_POLL_DELAY_US		10
 #define MTK_POLL_300MS_TIMEOUT		(300 * USEC_PER_MSEC)
-#define MTK_POLL_1S_TIMEOUT		(5000 * USEC_PER_MSEC)
 
 #define MMINFRA_DONE_STA		BIT(0)
 #define VCP_READY_STA			BIT(1)
@@ -35,6 +34,8 @@
 #define VCP_VOTE_READY_STA		BIT(3)
 
 static DEFINE_SPINLOCK(mminfra_vote_lock);
+static unsigned int mminfra_clk_users;
+static bool vcp_ready_timed_out;
 static ATOMIC_NOTIFIER_HEAD(mtk_clk_notifier_list);
 static struct ipi_callbacks *g_clk_cb;
 static struct mtk_hwv_domain mminfra_hwv_domain;
@@ -145,16 +146,44 @@ static int __mminfra_hwv_power_ctrl(struct mtk_hwv_domain *hwvd,
 	int ret = 0;
 	int tmp = 0;
 	int i = 0;
+	bool shared = vote_msk == BIT(hwvd->data->en_shift);
 
 	spin_lock_irqsave(&mminfra_vote_lock, flags);
 
-	/* wait until VCP_READY_ACK = 1 */
+	/*
+	 * CCF serializes gate operations and rate changes with different
+	 * locks. Both use the same AP vote across their HWV transactions.
+	 * Consume the last put even on timeout: callers cannot retry it.
+	 */
+	if (shared && !onoff) {
+		if (WARN_ON_ONCE(!mminfra_clk_users)) {
+			spin_unlock_irqrestore(&mminfra_vote_lock, flags);
+			return -EINVAL;
+		}
+		if (--mminfra_clk_users)
+			goto out;
+	}
+
+	/* One READY wait per outage, even when several CCF users arrive. */
+	if (vcp_ready_timed_out && !mtk_vcp_is_ready(hwvd)) {
+		spin_unlock_irqrestore(&mminfra_vote_lock, flags);
+		return -ETIMEDOUT;
+	}
 	ret = readx_poll_timeout_atomic(mtk_vcp_is_ready, hwvd, tmp, tmp > 0,
-			MTK_POLL_DELAY_US, MTK_POLL_1S_TIMEOUT);
+			MTK_POLL_DELAY_US, MTK_POLL_300MS_TIMEOUT);
+	vcp_ready_timed_out = ret < 0;
 	if (ret < 0)
 		goto err_hwv_prepare;
 
 	en_ofs = hwvd->data->en_ofs;
+	if (shared && onoff && mminfra_clk_users) {
+		/* Recheck the hardware in case VCP reset between requests. */
+		regmap_read(hwvd->regmap, en_ofs, &val);
+		if ((val & vote_msk) && mtk_mminfra_hwv_is_enable_done(hwvd)) {
+			mminfra_clk_users++;
+			goto out;
+		}
+	}
 	if (onoff) {
 		vote_ofs = hwvd->data->set_ofs;
 		vote_ack = vote_msk;
@@ -185,8 +214,11 @@ static int __mminfra_hwv_power_ctrl(struct mtk_hwv_domain *hwvd,
 				MTK_POLL_DELAY_US, MTK_POLL_300MS_TIMEOUT);
 		if (ret < 0)
 			goto err_hwv_done;
+		if (shared)
+			mminfra_clk_users++;
 	}
 
+out:
 	spin_unlock_irqrestore(&mminfra_vote_lock, flags);
 
 	return 0;

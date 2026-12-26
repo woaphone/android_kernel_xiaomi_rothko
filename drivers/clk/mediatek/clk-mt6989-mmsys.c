@@ -70,6 +70,16 @@ static const struct mtk_gate_regs mm11_cg_regs = {
 		.ops = &mt6989_clk_gate_ops_setclr,	\
 	}
 
+#define GATE_MM11_FLAGS(_id, _name, _parent, _shift, _flags) {	\
+		.id = _id,				\
+		.name = _name,				\
+		.parent_name = _parent,			\
+		.regs = &mm11_cg_regs,			\
+		.shift = _shift,			\
+		.flags = _flags,				\
+		.ops = &mt6989_clk_gate_ops_setclr,	\
+	}
+
 static const struct mtk_gate mm1_clks[] = {
 	/* MM10 */
 	GATE_MM10(CLK_MM1_DISPSYS1_CONFIG, "mm1_dispsys1_config",
@@ -139,8 +149,8 @@ static const struct mtk_gate mm1_clks[] = {
 			"disp_ck"/* parent */, 6),
 	GATE_MM11(CLK_MM1_SUBSYS, "mm1_subsys_ck",
 			"disp_ck"/* parent */, 7),
-	GATE_MM11(CLK_MM1_DSI0, "mm1_dsi0_ck",
-			"disp_ck"/* parent */, 8),
+	GATE_MM11_FLAGS(CLK_MM1_DSI0, "mm1_dsi0_ck",
+			"disp_ck"/* parent */, 8, CLK_IGNORE_UNUSED),
 	GATE_MM11(CLK_MM1_DSI1, "mm1_dsi1_ck",
 			"disp_ck"/* parent */, 9),
 	GATE_MM11(CLK_MM1_DSI2, "mm1_dsi2_ck",

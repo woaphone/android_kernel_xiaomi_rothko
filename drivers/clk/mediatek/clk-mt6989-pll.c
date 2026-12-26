@@ -985,12 +985,15 @@ static int mtk_hwv_pll_setclr_prepare(struct clk_hw *hw)
 	int i = 0;
 	int ret = 0;
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT);
+	if (pll->data->flags & CLK_EN_MM_INFRA_PWR) {
+		ret = mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT);
+		if (ret)
+			return ret;
+	}
 
 	ret = mtk_hwv_pll_res_prepare(pll);
 	if (ret)
-		return ret;
+		goto out_power;
 
 	regmap_write(pll->hwv_regmap, pll->data->hwv_set_ofs, pll->en_msk);
 
@@ -1039,10 +1042,11 @@ static int mtk_hwv_pll_setclr_prepare(struct clk_hw *hw)
 		}
 	}
 
+out_power:
 	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
 		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
 
-	return 0;
+	return ret;
 hwv_rstb_done_fail:
 	val = readl(pll->rstb_addr);
 	regmap_read(pll->hwv_regmap, pll->data->hwv_sta_ofs + (PLL_RSTB_TYPE * 0x4), &val2);
@@ -1073,8 +1077,13 @@ static void mtk_hwv_pll_setclr_unprepare(struct clk_hw *hw)
 	u32 val = 0, val2 = 0;
 	int i = 0;
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT);
+	if (pll->data->flags & CLK_EN_MM_INFRA_PWR) {
+		if (mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT))
+			return;
+		/* A running PLL may be owned by the VCP alone. */
+		if (!mtk_hwv_pll_setclr_is_prepared(pll, pll->en_msk, PLL_EN_TYPE))
+			goto out_power;
+	}
 
 	if (pll->data->flags & HAVE_RST_BAR) {
 		regmap_write(pll->hwv_regmap, pll->data->hwv_clr_ofs + (PLL_RSTB_TYPE * 0x8),
@@ -1122,6 +1131,7 @@ static void mtk_hwv_pll_setclr_unprepare(struct clk_hw *hw)
 	}
 
 	mtk_hwv_pll_res_unprepare(pll);
+out_power:
 	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
 		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
 

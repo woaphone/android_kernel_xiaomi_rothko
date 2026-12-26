@@ -74,6 +74,50 @@ static struct kernel_param_ops vcodec_vcp_prop_param_ops = {
 };
 module_param_cb(mtk_vdec_property, &vcodec_vcp_prop_param_ops, &mtk_vdec_property, 0644);
 
+#if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
+static int mtk_vdec_vcp_get(struct mtk_vcodec_ctx *ctx)
+{
+	int ret, err;
+
+	if (!mtk_vcodec_is_vcp(MTK_INST_DECODER))
+		return 0;
+
+	ret = vcp_register_feature(VDEC_FEATURE_ID);
+	if (ret) {
+		mtk_v4l2_err("VDEC feature registration failed: %d", ret);
+		return ret < 0 ? ret : -EIO;
+	}
+	ret = mtk_mmdvfs_enable_vcp(true, VCP_PWR_USR_VDEC);
+	if (ret) {
+		mtk_v4l2_err("VDEC MMDVFS vote failed: %d", ret);
+		err = vcp_deregister_feature(VDEC_FEATURE_ID);
+		if (err)
+			mtk_v4l2_err("VDEC feature rollback failed: %d", err);
+		return ret < 0 ? ret : -EIO;
+	}
+	/* The module parameter selecting VCP can change while the fd is open. */
+	ctx->vdec_vcp_acquired = true;
+	return 0;
+}
+
+static int mtk_vdec_vcp_put(struct mtk_vcodec_ctx *ctx)
+{
+	int ret, err;
+
+	if (!ctx->vdec_vcp_acquired)
+		return 0;
+
+	ret = mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_VDEC);
+	err = vcp_deregister_feature(VDEC_FEATURE_ID);
+	/* -EBUSY leaves the MMDVFS vote intact. VDEC release waits for PM. */
+	if (ret == -EBUSY)
+		ret = mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_VDEC);
+	if (ret || err)
+		mtk_v4l2_err("VDEC release failed: MMDVFS %d, feature %d", ret, err);
+	return ret ?: err;
+}
+#endif
+
 static int fops_vcodec_open(struct file *file)
 {
 	struct mtk_vcodec_dev *dev = video_drvdata(file);
@@ -98,18 +142,12 @@ static int fops_vcodec_open(struct file *file)
 	}
 
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-	if (mtk_vcodec_is_vcp(MTK_INST_DECODER)) {
-		ret = vcp_register_feature(VDEC_FEATURE_ID);
-		if (ret) {
-			mtk_v4l2_err("Failed to vcp_register_feature");
-			kfree(ctx);
-			kfree(mtk_buf);
-			ctx = NULL;
-			mtk_buf = NULL;
-			vcodec_trace_end();
-			return -EPERM;
-		}
-		mtk_mmdvfs_enable_vcp(true, VCP_PWR_USR_VDEC);
+	ret = mtk_vdec_vcp_get(ctx);
+	if (ret) {
+		kfree(mtk_buf);
+		kfree(ctx);
+		vcodec_trace_end();
+		return ret;
 	}
 #endif
 
@@ -235,14 +273,11 @@ err_ctrls_setup:
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx->dec_flush_buf);
-	kfree(ctx);
 	mutex_unlock(&dev->dev_mutex);
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-	if (mtk_vcodec_is_vcp(MTK_INST_DECODER)) {
-		mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_VDEC);
-		vcp_deregister_feature(VDEC_FEATURE_ID);
-	}
+	mtk_vdec_vcp_put(ctx);
 #endif
+	kfree(ctx);
 	vcodec_trace_end();
 	return ret;
 }
@@ -251,9 +286,7 @@ static int fops_vcodec_release(struct file *file)
 {
 	struct mtk_vcodec_dev *dev = video_drvdata(file);
 	struct mtk_vcodec_ctx *ctx = fh_to_ctx(file->private_data);
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-	int ret;
-#endif
+	int ret = 0;
 
 	vcodec_trace_begin_func();
 
@@ -291,24 +324,15 @@ static int fops_vcodec_release(struct file *file)
 #endif
 
 	kfree(ctx->dec_flush_buf);
-	kfree(ctx);
 	if (dev->dec_cnt > 0)
 		dev->dec_cnt--;
 	mutex_unlock(&dev->dev_mutex);
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-	if (mtk_vcodec_is_vcp(MTK_INST_DECODER)) {
-		ret = vcp_deregister_feature(VDEC_FEATURE_ID);
-		if (ret) {
-			mtk_v4l2_err("Failed to vcp_deregister_feature");
-			vcodec_trace_end();
-			return -EPERM;
-		}
-		mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_VDEC);
-	}
+	ret = mtk_vdec_vcp_put(ctx);
 #endif
-
+	kfree(ctx);
 	vcodec_trace_end();
-	return 0;
+	return ret;
 }
 
 static const struct v4l2_file_operations mtk_vcodec_fops = {

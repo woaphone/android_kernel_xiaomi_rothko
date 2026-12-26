@@ -199,6 +199,9 @@ static void mtk_clk_hwv_mux_disable(struct clk_hw *hw)
 
 		if (ret)
 			return;
+		/* The shared mux state does not imply an AP vote. */
+		if (!mtk_clk_hwv_mux_is_enabled(hw))
+			goto out_power;
 	}
 
 	regmap_write(mux->hwv_regmap, mux->data->hwv_clr_ofs,
@@ -222,6 +225,7 @@ static void mtk_clk_hwv_mux_disable(struct clk_hw *hw)
 		i++;
 	}
 
+out_power:
 	if (mux->flags & CLK_EN_MM_INFRA_PWR)
 		mt6989_clk_mminfra_hwv_power_ctrl(false);
 

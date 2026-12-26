@@ -83,7 +83,6 @@ apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/rv/mdw_rv_cmd.o
 apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/rv/mdw_rv_cmd_v3.o
 apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/rv/mdw_rv_cmd_v4.o
 apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/rv/mdw_rv_dev.o
-apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/rv/mdw_rv_tag.o
 apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/rv/mdw_rv_pb.o
 apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/ext/mdw_ext.o
 apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/ext/mdw_ext_ioctl.o
@@ -148,6 +147,7 @@ apusys-objs += mnoc/$(APUSYS_VERSION_MNOC)/utilities/mnoc_util.o
 
 # debug
 ifeq ($(CONFIG_MTK_APUSYS_DEBUG),y)
+apusys-objs += midware/$(APUSYS_VERSION_MIDWARE)/rv/mdw_rv_tag.o
 apusys-objs += debug/apu_tags.o
 apusys-objs += debug/apu_tp.o
 apusys-objs += debug/$(APUSYS_VERSION_DEBUG)/common/debug_drv.o

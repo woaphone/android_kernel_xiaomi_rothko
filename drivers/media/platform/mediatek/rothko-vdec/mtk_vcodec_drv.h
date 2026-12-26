@@ -734,6 +734,7 @@ struct mtk_vcodec_ctx {
 	bool resched;
 	struct mutex resched_lock;
 	unsigned char is_active;
+	bool vdec_vcp_acquired;
 	int cpu_hint;
 };
 

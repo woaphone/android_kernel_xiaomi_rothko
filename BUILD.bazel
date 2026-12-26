@@ -524,6 +524,7 @@ write_file(
 
 kernel_build(
     name = "kernel_aarch64_microdroid_16k",
+    pahole = ":pahole",
     srcs = [":kernel_aarch64_sources"],
     outs = [
         "Image",
@@ -561,6 +562,7 @@ pkg_install(
 #  configs to reduce the size. Hence, not using mixed build.
 kernel_build(
     name = "kernel_x86_64_microdroid",
+    pahole = ":pahole",
     srcs = [":kernel_x86_64_sources"],
     outs = X86_64_OUTS,
     arch = "x86_64",
@@ -588,6 +590,7 @@ pkg_install(
 
 kernel_build(
     name = "kernel_aarch64_crashdump",
+    pahole = ":pahole",
     srcs = [":kernel_aarch64_sources"],
     outs = [
         "Image",
@@ -617,6 +620,7 @@ pkg_install(
 
 kernel_build(
     name = "kernel_x86_64_crashdump",
+    pahole = ":pahole",
     srcs = [":kernel_x86_64_sources"],
     outs = X86_64_OUTS,
     arch = "x86_64",
@@ -644,6 +648,7 @@ pkg_install(
 
 kernel_build(
     name = "wonder_aarch64",
+    pahole = ":pahole",
     outs = [],
     base_kernel = ":kernel_aarch64",
     collect_unstripped_modules = True,
@@ -957,6 +962,7 @@ _DB845C_WATCHDOG_MODULE_OUTS = [
 
 kernel_build(
     name = "db845c",
+    pahole = ":pahole",
     srcs = [":kernel_aarch64_sources"],
     outs = [
         "arch/arm64/boot/dts/qcom/qcs6490-rb3gen2.dtb",
@@ -1104,6 +1110,7 @@ _ROCKPI4_WATCHDOG_MODULE_OUTS = [
 # TODO(b/258259749): Convert rockpi4 to mixed build
 kernel_build(
     name = "rockpi4",
+    pahole = ":pahole",
     srcs = [":kernel_aarch64_sources"],
     outs = [
         "Image",
@@ -1285,6 +1292,7 @@ _AMLOGIC_WATCHDOG_MODULE_OUTS = [
 
 kernel_build(
     name = "yukawa",
+    pahole = ":pahole",
     srcs = [":kernel_aarch64_sources"],
     outs = [
         "Image",
@@ -1350,6 +1358,7 @@ pkg_install(
 
 kernel_build(
     name = "fips140",
+    pahole = ":pahole",
     outs = [],
     base_kernel = ":kernel_aarch64",
     defconfig = "arch/arm64/configs/gki_defconfig",
@@ -1389,6 +1398,7 @@ pkg_install(
 # tools/bazel build --allow_undeclared_modules //common:kernel_aarch64_allmodconfig
 kernel_build(
     name = "kernel_aarch64_allmodconfig",
+    pahole = ":pahole",
     srcs = [":kernel_aarch64_sources"],
     # Hack to actually check the build.
     # Otherwise, Bazel thinks that there are no output files, and skip building.
@@ -1407,6 +1417,7 @@ kernel_build(
 # tools/bazel build --allow_undeclared_modules //common:kernel_x86_64_allmodconfig
 kernel_build(
     name = "kernel_x86_64_allmodconfig",
+    pahole = ":pahole",
     srcs = [":kernel_x86_64_sources"],
     # Hack to actually check the build.
     # Otherwise, Bazel thinks that there are no output files, and skip building.
@@ -1434,6 +1445,7 @@ modinfo_summary_report(
 # tools/bazel build --allow_undeclared_modules //common:kernel_arm_allmodconfig
 kernel_build(
     name = "kernel_arm_allmodconfig",
+    pahole = ":pahole",
     # We don't have an arm-specific source list, so use the common one.
     srcs = [":common_kernel_sources"],
     # Hack to actually check the build.
@@ -3829,6 +3841,7 @@ write_file(
 
 kernel_build(
     name = "rothko_aarch64",
+    pahole = ":pahole",
     srcs = [
         ":kernel_aarch64_sources",
         "//common/drivers/net/wireless/mediatek/rothko-conninfra/bt:rothko_builtin_sources",

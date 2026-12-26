@@ -186,6 +186,7 @@ obj-$(CONFIG_COMMON_CLK_MT6989_MMSYS) += clk-mt6989-mmsys.o
 obj-$(CONFIG_COMMON_CLK_MT6989_PERI) += clk-mt6989-peri.o
 obj-$(CONFIG_COMMON_CLK_MT6989_VCODEC) += clk-mt6989-vcodec.o
 obj-$(CONFIG_COMMON_CLK_MT6989_VLP) += clk-mt6989-vlp.o
+obj-$(CONFIG_COMMON_CLK_MT6989) += clk-mt6989-bringup.o
 obj-$(CONFIG_COMMON_CLK_MT6685_335) += mt6685-335clk.o
 
 obj-$(CONFIG_COMMON_CLK_MT6989) += mt6989-fmeter/

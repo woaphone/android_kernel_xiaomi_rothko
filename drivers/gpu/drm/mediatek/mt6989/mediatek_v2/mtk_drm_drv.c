@@ -148,7 +148,10 @@ void disp_dbg_init(struct drm_device *dev);
 
 static atomic_t top_isr_ref; /* irq power status protection */
 static atomic_t top_clk_ref; /* top clk status protection*/
-static spinlock_t top_clk_lock; /* power status protection*/
+/* Serialize sleepable CCF/PM transitions separately from IRQ admission. */
+static DEFINE_MUTEX(top_clk_mutex);
+static DEFINE_SPINLOCK(top_clk_lock);
+static DECLARE_WAIT_QUEUE_HEAD(top_isr_wait);
 
 struct device *g_dpc_dev; /* mminfra power control */
 static void __iomem *g_mminfra_dummy; /* mminfra dummy register for access check */
@@ -6455,15 +6458,24 @@ int mtk_drm_pm_ctrl(struct mtk_drm_private *priv, enum disp_pm_action action)
 			}
 		}
 
-		pm_runtime_get_sync(priv->mmsys_dev);
-
-		if (priv->side_mmsys_dev)
-			pm_runtime_get_sync(priv->side_mmsys_dev);
-		if (priv->ovlsys_dev)
-			pm_runtime_get_sync(priv->ovlsys_dev);
-		if (priv->side_ovlsys_dev)
-			pm_runtime_get_sync(priv->side_ovlsys_dev);
-
+		ret = pm_runtime_resume_and_get(priv->mmsys_dev);
+		if (ret)
+			goto err_mmsys;
+		if (priv->side_mmsys_dev) {
+			ret = pm_runtime_resume_and_get(priv->side_mmsys_dev);
+			if (ret)
+				goto err_side_mmsys;
+		}
+		if (priv->ovlsys_dev) {
+			ret = pm_runtime_resume_and_get(priv->ovlsys_dev);
+			if (ret)
+				goto err_ovlsys;
+		}
+		if (priv->side_ovlsys_dev) {
+			ret = pm_runtime_resume_and_get(priv->side_ovlsys_dev);
+			if (ret)
+				goto err_side_ovlsys;
+		}
 		break;
 	case DISP_PM_PUT:
 		if (priv->side_ovlsys_dev)
@@ -6506,182 +6518,178 @@ err_side_mmsys:
 err_mmsys:
 	if (priv->dpc_dev)
 		pm_runtime_put(priv->dpc_dev);
-	return -1;
+	return ret ?: -1;
 }
 
-static void mtk_drm_get_top_clk(struct mtk_drm_private *priv)
+static void mtk_drm_put_top_clks(void *data)
+{
+	struct mtk_drm_private *priv = data;
+	unsigned int i;
+
+	for (i = 0; i < priv->top_clk_num; i++)
+		clk_put(priv->top_clk[i]);
+}
+
+static void mtk_drm_top_clk_vidle(struct mtk_drm_private *priv, bool on)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(priv->crtc[0]);
+
+	CRTC_MMP_MARK(0, leave_vidle, U32_MAX, on);
+	if (mtk_crtc &&
+	    mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_VIDLE_DECOUPLE_MODE))
+		mtk_crtc->is_mml_dc = false;
+	mtk_vidle_config_ff(false);
+	mtk_vidle_enable(on && mtk_vidle_is_ff_enabled(), priv);
+}
+
+/* Probe holds one reference until KMS has taken over the LK display. */
+static int mtk_drm_top_clk_get(struct mtk_drm_private *priv, bool boot)
+{
+	unsigned long flags;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&top_clk_mutex);
+	if (atomic_read(&top_clk_ref)) {
+		atomic_inc(&top_clk_ref);
+		return 0;
+	}
+
+	ret = mtk_drm_pm_ctrl(priv, DISP_PM_GET);
+	if (ret)
+		return ret;
+
+	if (!boot)
+		mtk_drm_top_clk_vidle(priv, true);
+
+	for (i = 0; i < priv->top_clk_num; i++) {
+		ret = clk_prepare_enable(priv->top_clk[i]);
+		if (ret) {
+			dev_err_ratelimited(priv->mmsys_dev, "top clock %u failed: %d\n", i, ret);
+			while (i)
+				clk_disable_unprepare(priv->top_clk[--i]);
+			if (!boot)
+				mtk_drm_top_clk_vidle(priv, false);
+			mtk_drm_pm_ctrl(priv, DISP_PM_PUT);
+			return ret;
+		}
+	}
+
+	/* Publish only a complete clock set to the interrupt handlers. */
+	spin_lock_irqsave(&top_clk_lock, flags);
+	priv->power_state = true;
+	atomic_set(&top_clk_ref, 1);
+	spin_unlock_irqrestore(&top_clk_lock, flags);
+	return 0;
+}
+
+static int mtk_drm_get_top_clk(struct mtk_drm_private *priv)
 {
 	struct device *dev = priv->mmsys_dev;
 	struct device_node *node = dev->of_node;
-	struct clk *clk;
-	int ret, i;
+	unsigned int i, count;
+	int ret;
 
-	if (disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL) {
-		spin_lock_init(&top_clk_lock);
-		/* TODO: check display enable from lk */
-		atomic_set(&top_isr_ref, 0);
-		atomic_set(&top_clk_ref, 1);
-		priv->power_state = true;
+	if (of_property_read_u32(node, "clock-num", &count) || !count) {
+		if (disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL)
+			priv->power_state = true;
+		return 0;
 	}
 
-	if (of_property_read_u32(node, "clock-num", &priv->top_clk_num)) {
-		priv->top_clk_num = -1;
-		priv->top_clk = NULL;
-		DDPINFO("%s, no clock-num\n", __func__);
-		return;
-	}
+	priv->top_clk = devm_kmalloc_array(dev, count, sizeof(*priv->top_clk), GFP_KERNEL);
+	if (!priv->top_clk)
+		return -ENOMEM;
 
-	priv->top_clk = devm_kmalloc_array(dev, priv->top_clk_num,
-					   sizeof(*priv->top_clk), GFP_KERNEL);
-
-	mtk_drm_pm_ctrl(priv, DISP_PM_GET);
-
-	for (i = 0; i < priv->top_clk_num; i++) {
-		clk = of_clk_get(node, i);
+	for (i = 0; i < count; i++) {
+		struct clk *clk = of_clk_get(node, i);
 
 		if (IS_ERR(clk)) {
-			DDPPR_ERR("%s get %d clk failed\n", __func__, i);
-			priv->top_clk_num = -1;
-			return;
+			while (i)
+				clk_put(priv->top_clk[--i]);
+			return PTR_ERR(clk);
 		}
-
 		priv->top_clk[i] = clk;
-		/* TODO: check display enable from lk */
-		/* Because of align lk hw power status,
-		 * we power on mtcmos at the beginning of
-		 * the display initialization.
-		 * We will power off mtcmos at the end of
-		 * the display initialization.
-		 */
-		ret = clk_prepare_enable(priv->top_clk[i]);
-		if (ret)
-			DDPPR_ERR("top clk prepare enable failed:%d\n", i);
 	}
+	priv->top_clk_num = count;
+	ret = devm_add_action_or_reset(dev, mtk_drm_put_top_clks, priv);
+	if (ret)
+		return ret;
 
-	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
-		spin_lock_init(&top_clk_lock);
-		/* TODO: check display enable from lk */
-		atomic_set(&top_isr_ref, 0);
-		atomic_set(&top_clk_ref, 1);
-		priv->power_state = true;
-	}
+	mutex_lock(&top_clk_mutex);
+	ret = mtk_drm_top_clk_get(priv, true);
+	mutex_unlock(&top_clk_mutex);
+	return ret;
 }
-static unsigned int clk_unprepare_trigger = 0;
 
 void mtk_drm_top_clk_prepare_enable(struct drm_device *drm)
 {
 	struct mtk_drm_private *priv = drm->dev_private;
-	int i;
-	bool en = 1;
-	int ret, clk_ref_cnt = 0;
-	unsigned long flags = 0;
-	struct mtk_drm_crtc *mtk_crtc = NULL;
+	bool en = true;
+	int ret;
 
-	if (priv->top_clk_num <= 0)
+	if (!priv->top_clk_num)
 		return;
 
-	//set_swpm_disp_active(true);
-
-	DDPDBG("DDDDDR %s+\n", __func__);
-
-	mtk_drm_pm_ctrl(priv, DISP_PM_GET);
-
-	CRTC_MMP_MARK(0, leave_vidle, U32_MAX, 1);
-	mtk_crtc = to_mtk_crtc(priv->crtc[0]);
-	if (mtk_crtc &&
-		mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_VIDLE_DECOUPLE_MODE))
-		mtk_crtc->is_mml_dc = false;
-	mtk_vidle_config_ff(false);
-	mtk_vidle_enable(mtk_vidle_is_ff_enabled(), priv);
-
-	for (i = 0; i < priv->top_clk_num; i++) {
-		if (IS_ERR(priv->top_clk[i])) {
-			DDPPR_ERR("%s invalid %d clk\n", __func__, i);
-			return;
-		}
-		ret = clk_prepare_enable(priv->top_clk[i]);
-		if (ret)
-			DDPPR_ERR("top clk prepare enable failed:%d\n", i);
+	mutex_lock(&top_clk_mutex);
+	ret = mtk_drm_top_clk_get(priv, false);
+	if (ret) {
+		dev_err_ratelimited(drm->dev, "display power-up failed: %d\n", ret);
+		goto out;
 	}
 
-	/* check clk prepare enable success or not, force enable all CG if prepare enable fail */
-	/* check only one topclk status */
-	if ((priv->data->mmsys_id == MMSYS_MT6989) &&
-			 ((readl_relaxed(priv->config_regs + 0x100) & 0x1) == 0x1))
+	if (priv->data->mmsys_id == MMSYS_MT6989 &&
+	    (readl_relaxed(priv->config_regs + 0x100) & BIT(0)))
 		mtk_force_enable_cg_mt6989(priv);
 
-	spin_lock_irqsave(&top_clk_lock, flags);
-	atomic_inc(&top_clk_ref);
-	clk_ref_cnt = atomic_read(&top_clk_ref);
-	if (clk_ref_cnt == 1) {
-
-		DDPFENCE("%s:%d power_state = true\n", __func__, __LINE__);
-		priv->power_state = true;
-	} else if ((clk_ref_cnt > 1 ) && (++clk_unprepare_trigger == 2)) {
-			dump_stack();
-			DDPAEE_FATAL("%s clk enable too much time %d \n ", __func__, clk_ref_cnt);
-	}
-
-	spin_unlock_irqrestore(&top_clk_lock, flags);
-
-	DRM_MMP_MARK(top_clk, atomic_read(&top_clk_ref),
-			atomic_read(&top_isr_ref));
+	DRM_MMP_MARK(top_clk, atomic_read(&top_clk_ref), atomic_read(&top_isr_ref));
 	if (priv->data->sodi_config)
 		priv->data->sodi_config(drm, DDP_COMPONENT_ID_MAX, NULL, &en);
-
 	if (priv->data->disable_merge_irq)
 		priv->data->disable_merge_irq(drm);
+out:
+	mutex_unlock(&top_clk_mutex);
+}
+
+static void mtk_drm_top_clk_put(struct mtk_drm_private *priv, bool teardown)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	if (!priv->top_clk_num)
+		return;
+
+	mutex_lock(&top_clk_mutex);
+	if (!atomic_read(&top_clk_ref)) {
+		if (!teardown)
+			dev_warn_ratelimited(priv->mmsys_dev, "unmatched top clock release\n");
+		goto out;
+	}
+
+	/* Stop admitting new IRQs, but let existing users return their votes. */
+	spin_lock_irqsave(&top_clk_lock, flags);
+	if (teardown)
+		atomic_set(&top_clk_ref, 0);
+	else
+		atomic_dec(&top_clk_ref);
+	spin_unlock_irqrestore(&top_clk_lock, flags);
+	if (atomic_read(&top_clk_ref))
+		goto out;
+
+	wait_event(top_isr_wait, !atomic_read(&top_isr_ref));
+	priv->power_state = false;
+	for (i = priv->top_clk_num; i; i--)
+		clk_disable_unprepare(priv->top_clk[i - 1]);
+	if (!teardown)
+		mtk_drm_top_clk_vidle(priv, false);
+	mtk_drm_pm_ctrl(priv, DISP_PM_PUT);
+out:
+	DRM_MMP_MARK(top_clk, atomic_read(&top_clk_ref), atomic_read(&top_isr_ref));
+	mutex_unlock(&top_clk_mutex);
 }
 
 void mtk_drm_top_clk_disable_unprepare(struct drm_device *drm)
 {
-	struct mtk_drm_private *priv = drm->dev_private;
-	int i = 0, cnt = 0;
-	unsigned long flags = 0;
-	struct mtk_drm_crtc *mtk_crtc = NULL;
-
-	if (priv->top_clk_num <= 0)
-		return;
-
-	//set_swpm_disp_active(false);
-	spin_lock_irqsave(&top_clk_lock, flags);
-	atomic_dec(&top_clk_ref);
-	if (atomic_read(&top_clk_ref) == 0) {
-		while (atomic_read(&top_isr_ref) > 0 &&
-		       cnt++ < 10) {
-			spin_unlock_irqrestore(&top_clk_lock, flags);
-			pr_notice("%s waiting for isr job, %d\n",
-				  __func__, cnt);
-			usleep_range(20, 40);
-			spin_lock_irqsave(&top_clk_lock, flags);
-		}
-		priv->power_state = false;
-	}
-	spin_unlock_irqrestore(&top_clk_lock, flags);
-
-	for (i = priv->top_clk_num - 1; i >= 0; i--) {
-		if (IS_ERR(priv->top_clk[i])) {
-			DDPPR_ERR("%s invalid %d clk\n", __func__, i);
-			return;
-		}
-		clk_disable_unprepare(priv->top_clk[i]);
-	}
-
-	CRTC_MMP_MARK(0, leave_vidle, U32_MAX, 0);
-	mtk_crtc = to_mtk_crtc(priv->crtc[0]);
-	if (mtk_crtc &&
-		mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_VIDLE_DECOUPLE_MODE))
-		mtk_crtc->is_mml_dc = false;
-	mtk_vidle_config_ff(false);
-	mtk_vidle_enable(false, priv);
-
-
-	DDPDBG("DDDDDR %s+\n", __func__);
-
-	mtk_drm_pm_ctrl(priv, DISP_PM_PUT);
-
-	DRM_MMP_MARK(top_clk, atomic_read(&top_clk_ref),
-			atomic_read(&top_isr_ref));
+	mtk_drm_top_clk_put(drm->dev_private, false);
 }
 
 bool mtk_drm_top_clk_isr_get(char *master)
@@ -6697,17 +6705,17 @@ bool mtk_drm_top_clk_isr_get(char *master)
 			spin_unlock_irqrestore(&top_clk_lock, flags);
 			return false;
 		}
-		atomic_inc(&top_isr_ref);
 		if (g_dpc_dev) {
 			ret = pm_runtime_resume_and_get(g_dpc_dev);
 			if (unlikely(ret)) {
 				DDPMSG("%s pm_runtime_resume_and_get fail\n", __func__);
 				spin_unlock_irqrestore(&top_clk_lock, flags);
-				return ret;
+				return false;
 			}
 			if (likely(g_mminfra_dummy))
 				(void)readl(g_mminfra_dummy);
 		}
+		atomic_inc(&top_isr_ref);
 		spin_unlock_irqrestore(&top_clk_lock, flags);
 	}
 	return true;
@@ -6721,16 +6729,14 @@ void mtk_drm_top_clk_isr_put(char *master)
 
 		spin_lock_irqsave(&top_clk_lock, flags);
 
-		/* when timeout of polling isr ref in unpreare top clk*/
-		if (atomic_read(&top_clk_ref) <= 0) {
-			DDPPR_ERR("%s, top clk off at %s\n",
-				  __func__, master ? master : "NULL");
+		if (WARN_ON_ONCE(!atomic_read(&top_isr_ref))) {
 			spin_unlock_irqrestore(&top_clk_lock, flags);
 			return;
 		}
-		atomic_dec(&top_isr_ref);
 		if (g_dpc_dev)
 			pm_runtime_put(g_dpc_dev);
+		if (atomic_dec_and_test(&top_isr_ref) && !atomic_read(&top_clk_ref))
+			wake_up(&top_isr_wait);
 		spin_unlock_irqrestore(&top_clk_lock, flags);
 	}
 }
@@ -9968,7 +9974,11 @@ SKIP_OVLSYS_CONFIG:
 	mtk_drm_pm_ctrl(private, DISP_PM_ENABLE);
 
 	/* Get and enable top clk align to HW */
-	mtk_drm_get_top_clk(private);
+	ret = mtk_drm_get_top_clk(private);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to acquire display top clocks\n");
+		goto err_power;
+	}
 
 	/* Get AOD-SCP config */
 	aod_scp_node = of_find_node_by_name(NULL, "AOD-SCP-ON");
@@ -10002,7 +10012,7 @@ SKIP_OVLSYS_CONFIG:
 		ret = sysfs_create_bin_file(&pdev->dev.kobj, &disp_plat_dbg_buf_attr);
 		if (ret) {
 			dev_err(&pdev->dev, "Failed to create disp_plat_dbg buf file\n");
-			return ret;
+			goto err_clocks;
 		}
 	}
 
@@ -10177,7 +10187,7 @@ SKIP_OVLSYS_CONFIG:
 	ret = component_master_add_with_match(dev, &mtk_drm_ops, match);
 	DDPINFO("%s- ret:%d\n", __func__, ret);
 	if (ret)
-		goto err_pm;
+		goto err_node;
 
 	private->boot_mode = mtk_drm_get_boot_mode_from_dts();
 
@@ -10220,16 +10230,18 @@ SKIP_OVLSYS_CONFIG:
 
 	return 0;
 
-err_pm:
-	mtk_drm_pm_ctrl(private, DISP_PM_DISABLE);
-
 err_node:
 	of_node_put(private->mutex_node);
 	for (i = 0; i < DDP_COMPONENT_ID_MAX; i++)
 		of_node_put(private->comp_node[i]);
 
-	sysfs_remove_bin_file(&pdev->dev.kobj, &disp_plat_dbg_buf_attr);
-
+	if (disp_plat_dbg_buf_attr.size)
+		sysfs_remove_bin_file(&pdev->dev.kobj, &disp_plat_dbg_buf_attr);
+err_clocks:
+	mtk_drm_top_clk_put(private, true);
+err_power:
+	mtk_drm_pm_ctrl(private, DISP_PM_DISABLE);
+	unregister_pm_notifier(&private->kernel_pm.nb);
 	return ret;
 }
 
@@ -10242,7 +10254,10 @@ static void mtk_drm_shutdown(struct platform_device *pdev)
 		/* skip all next atomic commit */
 		atomic_set(&private->kernel_pm.status, KERNEL_SHUTDOWN);
 		DDPMSG("%s status(%d)\n", __func__, atomic_read(&private->kernel_pm.status));
-		mtk_drm_pm_ctrl(private, DISP_PM_GET);
+		if (mtk_drm_pm_ctrl(private, DISP_PM_GET)) {
+			dev_err(&pdev->dev, "cannot power display for shutdown\n");
+			return;
+		}
 		drm_atomic_helper_shutdown(drm);
 		mtk_drm_pm_ctrl(private, DISP_PM_PUT);
 	}
@@ -10261,7 +10276,9 @@ static void mtk_drm_remove(struct platform_device *pdev)
 
 	component_master_del(&pdev->dev, &mtk_drm_ops);
 
+	mtk_drm_top_clk_put(private, true);
 	mtk_drm_pm_ctrl(private, DISP_PM_DISABLE);
+	unregister_pm_notifier(&private->kernel_pm.nb);
 
 	of_node_put(private->mutex_node);
 	for (i = 0; i < DDP_COMPONENT_ID_MAX; i++)

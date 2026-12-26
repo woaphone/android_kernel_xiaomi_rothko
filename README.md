@@ -1,14 +1,37 @@
-# Redmi K70 Ultra（rothko / MT6989 / 天玑 9300+）Linux 6.18.66 完整单内核移植
+# Redmi K70 至尊版 · Linux 6.18.66 × Android 17
 
-> **从零开始、跨五个大版本（6.1 → 6.18）、零官方 6.18 源码、历经 30 天 / 278 个构建交付 / 150 个 AK3 实机包 / 49 轮 v1→v49 系统级打磨**
-> 把一台原厂死锁在 **Linux 6.1 + 530 个闭源 vendor 模块** 的联发科旗舰芯片（天玑 9300+ / MT6989），从最初的“黑屏无日志 TF-A 崩死”，一步步硬生生推到 **Android 17（HyperOS 4.0）+ Linux 6.18.66 单内核主力日用**。
+**Redmi K70 Ultra / `rothko` / 天玑 9300+（MT6989）** · 从原厂 Linux 6.1 到 Android Common Kernel 6.18.66 的单内核移植。
 
-- **最终收官版本**：**v49**（2026-12-21）
-- **标准内核发布串**：`6.18.66-android17-6-g841e14e62023-ab17127459-woaphone-4k`
-- **最终 ELF Build ID**：`29c7103da6ba7647ccb9f8c0b4cdb8475c8bc4a5`（短号 `29c7103d`）
-- **上游基线**：[Android Common Kernel `android17-6.18-lts`（6.18.66）](https://android.googlesource.com/kernel/common/+/841e14e620234600bd125d0a860a7a8039446620)（`841e14e620234600bd125d0a860a7a8039446620`）
-- **实机验证系统**：官方 HyperOS 4.0 / Android 17（`OS4.0.2.0.XNNCNXM`）与 HyperOS 3 / Android 16，**SELinux `Enforcing` 完整生效**
-- **交付形态**：**单包 AnyKernel3**（内置全套平台驱动，无需刷写 `vendor_boot` / `vendor_dlkm`），`Module.symvers`（22,245 项）ABI 稳定兼容外置模块
+## v65 · 拿掉全局 `clk_ignore_unused`，第二屏正常点亮
+
+**2026-12-27 实机通过。** 在 HyperOS 4.0 上，内核正常清理闲置时钟，手机顺利进入桌面，SurfaceFlinger 报告 **1220 × 2712、120 Hz**。此前一到第二屏就花屏的同一台设备，v65 启动后近 5 分钟内四次采样，显示中断持续增长，**VCP 看门狗一次都没触发**。
+
+| 实机指标 | v64 · 第二屏花屏 | v65 · 恢复显示 |
+|---|---:|---:|
+| VCP 固件断言 / 看门狗 | 1 / 1 | **0 / 0** |
+| VCP 就绪超时 | 11 | **0** |
+| 时钟重复关闭 / 重复取消准备 | 390 / 390 | **0 / 0** |
+| DSI0 欠载 / DRM 上电失败 | 1 / 1 | **0 / 0** |
+| CMDQ 超时 / Mali 栅栏超时 | 21 / 2 | **0 / 0** |
+| SurfaceFlinger 状态查询 | 5 秒超时 | **正常响应** |
+
+内核日志分别覆盖开机后 6.55–69.47 秒和 0–226.32 秒。v65 在第 102.81 到 290.92 秒之间，DSI0 中断从 **10,424 增至 29,068**，主 CMDQ 中断从 **8,478 增至 25,040**。画面恢复后，显示控制器还在持续提交新帧。
+
+### 追了三个版本，最后锁定同一个寄存器位
+
+v58、v59、v64 都在显示驱动归还 7 个启动引用后约 **103 ms** 触发 VCP 看门狗。三次故障的前 32 对固件分支记录完全一致，v64 更抓到了原厂 VCP 固件 `hwccf_handler.c:231` 的断言。
+
+对照原厂 ARM64 驱动、RISC-V 固件和合并 DTBO 后的设备树，关键差异落在 **MML1 的 SMI0 时钟**：MDPSYS1 的 2 号和 47 号时钟实际控制同一个 `CG0 bit 2`。原厂闲置清理只遍历 0–46，Linux 6.18 却能从 47 号这条独立路径提前关掉 VCP 还要用的时钟。
+
+[v65 的核心改动](drivers/clk/mediatek/clk-mt6989-mdpsys.c)只动这一个驱动：在匹配的 HWV 设备树上，保留 47 号的名字和编号，让它以 1:1 从时钟复用 2 号的控制路径。**不改原厂固件，不常开七个电源域，不靠延时绕过交接。** 实机启动仍记录了 267 次闲置清理，原来那条重复关门路径消失了。
+
+### 当前实机基线
+
+- **版本**：v65 · `rothko-android17-6.18.66`，基于 [ACK `android17-6.18-lts`](https://android.googlesource.com/kernel/common/+/841e14e620234600bd125d0a860a7a8039446620)
+- **内核发布串**：`6.18.66-android17-6-g841e14e62023-ab17127459-woaphone-4k`
+- **实机 ELF Build ID**：`4a9aaad49814cd71a7e0487bacb355c4c1bfb938`，手机 `/sys/kernel/notes` 与构建产物一致，`/proc/config.gz` 与构建配置逐字节一致。
+- **交付形态**：单包 AnyKernel3，平台驱动内置，无需刷写 `vendor_boot` 或 `vendor_dlkm`。v64 → v65 的 `Module.symvers` 22,246 项、内置模块清单均保持一致。
+- **下一轮**：优先修复 CPU7 暂停迁移的队列时钟告警，继续复测多次冷启动、亮灭屏、165/185 Hz 模式、相机视频与深度待机。
 
 > **文档导航**：
 > - **[最终收官文档-rothko-6.18.66-v49.md](最终收官文档-rothko-6.18.66-v49.md)** —— 全周期移植总结、红线铁律、编译验收规范
@@ -64,9 +87,9 @@
 
 ---
 
-## 完整历史里程碑 Build ID 演进墙（2026-11-22 → 2026-12-21）
+## 从首次盲启到 v65 · Build ID 里程碑（2026-11-22 → 2026-12-27）
 
-> 项目从第一天盲启起累计产出 **278 个构建交付目录、150 个 AK3 实机包**（部分最早期镜像已本地清理，全部 Build ID 均溯源核验自早期交付目录、交接档案与 Git 历史）：
+> 截至 v49，项目已累计产出 **278 个构建交付目录、150 个 AK3 实机包**。下表按阶段保留关键构建，短号取自各版 ELF Build ID。
 
 ### 阶段零：6.18.33 从零盲启、点亮第二屏与全外设打通（2026-11-22 ~ 11-25）
 | 日期 | 里程碑版本 | Build ID | 核心突破 |
@@ -124,20 +147,34 @@
 | v41 – v44 | `96cc06d3` / `f03958d7` / `d0fb0ee3` / `332cc59c` | PSCI 诊断、GPU MGMM/SWPM/PMU/LTR 与 Metis/FPSGO/core_ctl 原厂全对齐 |
 | v45 – v46 | `67e5e51c` → `a8ac65cd` | 1:1 移植原厂 `lpm-gov-MHSP`、pstore 实锤修复 CPU0 硬锁死、PowerHAL/PSCI/WLAN 静音 |
 | v47 – v48 | `e0deedfd` → `3478aec1` | `sugov_ext` 实机反证与精准收口、DRM/VCP/MMDVFS 11 处高频刷屏日志降噪 |
-| **v49（最终版）** | **`29c7103d`** | **`uclamp_fork` 后台残留 614 精准清零（250→0）、P4/P7 地板 99%/98.2%、全机终极体检 0 严重缺陷** |
+| **v49** | **`29c7103d`** | **`uclamp_fork` 后台残留 614 清零（250→0）、P4/P7 最低档驻留 99%/98.2%** |
+
+### 阶段六：v53 → v65 · 触控底角、亮息屏与时钟交接（2026-12-24 ~ 12-27）
+
+| 版本 | Build ID 前缀 | 关键进展 |
+|---|---|---|
+| v53 | `525e164b` | 息屏 Wi-Fi 保活、P2P 场景互联、ZRAM 与触控优化 |
+| v54 | `5e8a4701` | Goodix GT9916K 竖屏底角点按修复，校正内核构建日期 |
+| v56 | `dc0e20d3` | 整理面板休眠与手势唤醒、SCP/VCP 邮箱唤醒、VDEC 与 MMDVFS 投票；拆分 FPSGO 帧救援和峰值 DDR 投票 |
+| v58 → v59 | `1f19f608` → `ab8f44eb` | 保护 GPUEB 启动时钟；[启动时钟驱动](drivers/clk/mediatek/clk-mt6989-bringup.c)接管设备树指定的四路固件时钟 |
+| v60 → v62 | `7efa1503` → `49eeaeb5` → `447104d5` | 区分硬件状态与 AP 投票，修正 VCP 就绪等待与复位时序，防止 DSI 切换模式时在零引用上反复下电 |
+| v63 | `67c59073` | 搬迁后的 Linux 环境打通 Kleaf 构建与 AK3 验包 |
+| v64 | `8926e54c` | 平衡共享 MMINFRA 投票、DRM 顶层时钟和中断引用；抓到 VCP 固件断言，保留为故障对照 |
+| **v65** | **`4a9aaad4`** | **统一 MML1 SMI0 物理门的控制路径，正常清钟、实机进入桌面，恢复 120 Hz 显示** |
 
 ---
 
-## 构建方法
+## 构建 v65
 
-在配套的 Android ACK / Kleaf 工作区将本分支检出为 `common/`（需配套 `build/kernel`、`external`、`prebuilts`、`tools/bazel`；构建验证环境为 Bazel 8.7.0、Clang `r596125`、Kleaf `cdaf8a663270411b6864193b32c30f0166756677`），按 `CONFIG_EXTRA_FIRMWARE` 在 `common/firmware/rothko/` 放置本地设备固件输入，随后在工作区根目录执行：
+将本分支检出为配套 Android ACK / Kleaf 工作区中的 `common/`。工作区需提供 `build/kernel`、`external`、`prebuilts` 和 `tools/bazel`。v65 使用 Clang `r596125`，GBL 由 Kleaf 自带的开发模块提供。按下方清单准备 `CONFIG_EXTRA_FIRMWARE` 需要的本机文件，然后在**工作区根目录**执行：
 
 ```bash
-tools/bazel run --config=fast --jobs=8 --lto=none \
-  --override_module=gbl="$PWD/build/kernel/kleaf/bzlmod/dev_fake_modules/gbl" \
+tools/bazel run --config=fast --jobs=16 --lto=none \
   --defconfig_fragment=//common:rothko_pmsg_ksu_v33_defconfigs \
-  //common:rothko_dist -- --destdir="$PWD/out/rothko/dist-6.18.66-v49"
+  //common:rothko_dist -- --destdir="$PWD/out/v65-dist"
 ```
+
+`v33_defconfigs` 是沿用的配置组合名，不是发布版本号。构建完成后用 `readelf -n out/v65-dist/vmlinux` 查看本次 Build ID，用 `common/scripts/extract-ikconfig out/v65-dist/Image` 核对内嵌配置。
 
 > 公开源码树按开源规范不包含 7 个闭源专有二进制固件（`*.bin` 已被 `.gitignore` 忽略，仓库仅保留 `wifi.cfg` / `txpowerctrl.cfg` / `lib3a.ccu_dummy` / `remoteproc_scp` 4 个配置）。如需从零编译，请从本机 `/vendor/firmware/`（或官方线刷包 `vendor.img`）提取以下 7 个文件放入 `common/firmware/rothko/`（合计约 3.1 MB）：
 > - `mali_csffw.bin`（Mali GPU CSF 固件）
@@ -153,5 +190,6 @@ tools/bazel run --config=fast --jobs=8 --lto=none \
 ## 已知说明与免责声明
 
 - HyperOS 4.0 的 `iorapd` 依赖原厂 6.1 闭源 `lb.ko` 创建的 `/dev/iorap_dev`，未移植该闭源模块不影响日用。
-- 详细轻微瑕疵（如 `clk_ignore_unused` 命令行项、拔线 `s2idle` 复验建议、与原厂 6.1 的架构取舍）见 [v49 终极体检报告](历史文档/20261221-rothko-6.18.66-v49终极体检与v45至v49功耗优化实锤报告.md)。
+- v65 已从两份启动配置中移除全局 `clk_ignore_unused`。SCP、GPUEB 和 DSI0 的局部时钟保护仍保留。早期架构与功耗测试见 [v49 体检报告](历史文档/20261221-rothko-6.18.66-v49终极体检与v45至v49功耗优化实锤报告.md)。
+- 后续跟踪：CPU7 暂停迁移时的 `assert_clock_updated()`、部分 Android 内存分组写入、相机温度节点及启动阶段的 Gamma LUT 配置。
 - 刷机存在风险，请务必提前备份原厂 `boot` 分区；本仓库源码与全部技术文档仅供学习、研究与开源交流使用。

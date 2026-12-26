@@ -5,6 +5,7 @@
 
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -748,6 +749,7 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 	int ret;
 	struct device *dev = &pdev->dev;
 	struct resource *res;
+	unsigned long irqflags = IRQF_TRIGGER_NONE;
 
 	minfo = &(mbdev->info_table[mbox]);
 
@@ -810,9 +812,16 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 		minfo->mbdev = mbdev;
 		spin_lock_init(&minfo->mbox_lock);
 
-		ret = request_irq(minfo->irq_num, mtk_mbox_isr,
-				(mbox == 1) ? IRQF_TRIGGER_NONE : (IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE),
-				mbdev->name, (void *) minfo);
+		/*
+		 * SCP and VCP mark every mailbox as a wake source. Let genirq
+		 * arm them and deliver pending messages on resume. NO_SUSPEND
+		 * would bypass IRQD_WAKEUP_ARMED in suspend_device_irq().
+		 */
+		if (mbox != 1 && !device_is_compatible(dev, "mediatek,scp") &&
+		    !device_is_compatible(dev, "mediatek,vcp"))
+			irqflags |= IRQF_NO_SUSPEND;
+		ret = request_irq(minfo->irq_num, mtk_mbox_isr, irqflags,
+				  mbdev->name, minfo);
 		if (ret) {
 			pr_err("MBOX %d request irq Failed\n", mbox);
 			goto mtk_mbox_probe_fail;

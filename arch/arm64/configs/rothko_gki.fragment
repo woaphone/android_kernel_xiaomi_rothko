@@ -292,12 +292,11 @@ CONFIG_MEDIATEK_WATCHDOG=y
 CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y
 CONFIG_WATCHDOG_OPEN_TIMEOUT=0
 
-# Keep LK clocks until the rebuilt board consumers take ownership.
-CONFIG_CMDLINE="console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan.stacktrace=off kvm-arm.mode=protected bootconfig clk_ignore_unused" # nocheck: The dedicated NoGZ VHE fragment replaces this value.
+CONFIG_CMDLINE="console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan.stacktrace=off kvm-arm.mode=protected bootconfig" # nocheck: The dedicated NoGZ VHE fragment replaces this value.
 
 CONFIG_REGULATOR_ROTHKO_WL2868C=y
 CONFIG_MTK_APUSYS_SUPPORT=y
-CONFIG_MTK_APUSYS_DEBUG=y
+# CONFIG_MTK_APUSYS_DEBUG is not set
 CONFIG_MTK_APUSYS_MDLA_SUPPORT=y
 CONFIG_MTK_APUSYS_EDMA_SUPPORT=y
 

@@ -4,6 +4,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/iopoll.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
@@ -709,35 +710,45 @@ MODULE_PARM_DESC(rst_clk_rate, "set rst clk rate");
 
 static int mmdvfs_set_ccu_ipi(const char *val, const struct kernel_param *kp)
 {
-	int freq = 0, ret = 0, retry = 0;
+	u32 freq;
+	int ret, err;
+	bool ready;
 
 	ret = kstrtou32(val, 0, &freq);
 	if (ret) {
-		MMDVFS_ERR("failed:%d freq:%d", ret, freq);
+		MMDVFS_ERR("invalid CCU frequency: %d", ret);
 		return ret;
 	}
 
 	if (!ccu_pdev)
 		return 0;
 
-	mtk_mmdvfs_enable_vcp(true, VCP_PWR_USR_MMDVFS_CCU);
-	while (!is_vcp_ready_ex(VCP_A_ID)) {
-		if (++retry > VCP_SYNC_TIMEOUT_MS) {
-			MMDVFS_ERR("VCP_A_ID:%d not ready", VCP_A_ID);
-			return -ETIMEDOUT;
-		}
-		mdelay(1);
+	ret = mtk_mmdvfs_enable_vcp(true, VCP_PWR_USR_MMDVFS_CCU);
+	if (ret)
+		return ret;
+	ret = read_poll_timeout(is_vcp_ready_ex, ready, ready, 1000,
+				VCP_SYNC_TIMEOUT_MS * 1000, false, VCP_A_ID);
+	if (ret) {
+		MMDVFS_ERR("VCP_A_ID:%d not ready", VCP_A_ID);
+		goto put_vcp;
 	}
 
-	mtk_mmdvfs_enable_ccu(true, CCU_PWR_USR_MMDVFS);
+	ret = mtk_mmdvfs_enable_ccu(true, CCU_PWR_USR_MMDVFS);
+	if (ret)
+		goto put_vcp;
 	if (call_ccu_fp)
 		ret = call_ccu_fp(ccu_pdev, MTK_CCU_FEATURE_ISPDVFS, /* DVFS_IMG_CLK */ 4,
 			(void *)&freq, sizeof(freq));
-	mtk_mmdvfs_enable_ccu(false, CCU_PWR_USR_MMDVFS);
-	mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_MMDVFS_CCU);
+	err = mtk_mmdvfs_enable_ccu(false, CCU_PWR_USR_MMDVFS);
+	if (!ret)
+		ret = err;
+put_vcp:
+	err = mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_MMDVFS_CCU);
+	if (!ret)
+		ret = err;
 
 	if (ret || log_level & (1 << log_adb))
-		MMDVFS_DBG("ret:%d freq:%d", ret, freq);
+		MMDVFS_DBG("ret:%d freq:%u", ret, freq);
 	return ret;
 }
 

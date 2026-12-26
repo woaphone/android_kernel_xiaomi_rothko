@@ -21,12 +21,12 @@ config MTK_FPSGO_NATIVE_XGF
 	  pipeline from scheduler events captured by the 6.18 kernel.
 
 config MTK_FPSGO_DDR_RESCUE_DEFAULT
-	bool "Enable DDR bandwidth votes for eligible frame rescue by default"
+	bool "Enable first-stage frame rescue and optional DDR voting"
 	depends on MTK_FPSGO_V3 && INTERCONNECT
 	help
-	  Enable first-stage frame rescue and its DDR vote by default. FBT requests peak
-	  memory bandwidth during an eligible frame rescue and releases it
-	  when the rescue ends. Userspace can change the flag in sysfs.
+	  Enable first-stage rescue by default and include the UX DDR rescue
+	  path. Peak DDR votes default to off and can be enabled through
+	  the ultra_rescue sysfs attribute.
 
 config ROTHKO_TOUCH_BOOST
 	bool "MediaTek touch_boost and touch IRQ boost (rothko 6.18 port)"

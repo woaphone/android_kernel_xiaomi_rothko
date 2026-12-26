@@ -11315,7 +11315,9 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 
 	/* Power off DSI */
 	clk_cnt  = dsi->clk_refcnt;
-	while (dsi->clk_refcnt != 1)
+	/* A stale zero refcount can be observed after late unused-clock gating.
+	 * Never call poweroff at zero during mode switching. */
+	while (dsi->clk_refcnt > 1)
 		mtk_dsi_ddp_unprepare(&dsi->ddp_comp);
 	mtk_dsi_enter_idle(dsi, 1, false);
 
@@ -11331,7 +11333,7 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 
 	/* Power on DSI */
 	mtk_dsi_leave_idle(dsi, 1, false);
-	while (dsi->clk_refcnt != clk_cnt)
+	while (dsi->clk_refcnt < clk_cnt)
 		mtk_dsi_ddp_prepare(&dsi->ddp_comp);
 
 	mtk_dsi_set_mode(dsi);

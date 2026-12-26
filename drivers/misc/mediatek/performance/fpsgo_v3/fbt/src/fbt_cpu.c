@@ -411,7 +411,8 @@ static int suppress_ceiling;
 static int boost_ta;
 static int down_throttle_ns;
 static int fbt_down_throttle_enable;
-static int ultra_rescue = IS_ENABLED(CONFIG_MTK_FPSGO_DDR_RESCUE_DEFAULT);
+/* Keep first-stage rescue independent of the optional peak DDR vote. */
+static int ultra_rescue;
 static int loading_policy;
 static int llf_task_policy;
 static int enable_ceiling;

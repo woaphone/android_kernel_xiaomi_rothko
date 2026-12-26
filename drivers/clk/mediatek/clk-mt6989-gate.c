@@ -267,6 +267,10 @@ static void mtk_cg_disable_hwv(struct clk_hw *hw)
 	/* dummy read to clr idle signal of hw voter bus */
 	regmap_read(cg->hwv_regmap, cg->hwv_clr_ofs, &val);
 
+	/* The physical gate can be on solely because of another voter. */
+	if ((cg->flags & CLK_EN_MM_INFRA_PWR) && !mtk_cg_is_set_hwv(hw))
+		goto out_power;
+
 	regmap_write(cg->hwv_regmap, cg->hwv_clr_ofs, BIT(cg->bit));
 
 	while (mtk_cg_is_set_hwv(hw)) {
@@ -293,6 +297,7 @@ static void mtk_cg_disable_hwv(struct clk_hw *hw)
 
 	mt6989_clk_notify(NULL, NULL, clk_hw_get_name(hw), 0, 0, 0, CLK_EVT_CLK_TRACE);
 
+out_power:
 	if (cg->flags & CLK_EN_MM_INFRA_PWR)
 		mt6989_clk_mminfra_hwv_power_ctrl(false);
 
@@ -319,6 +324,11 @@ static void mtk_cg_disable_unused_hwv(struct clk_hw *hw)
 	const char *c_n = clk_hw_get_name(hw);
 
 	pr_notice("disable_unused - %s\n", c_n);
+	/* MM HWCCF needs the same power vote and acknowledgment at boot. */
+	if (cg->flags & CLK_EN_MM_INFRA_PWR) {
+		mtk_cg_disable_hwv(hw);
+		return;
+	}
 	regmap_write(cg->hwv_regmap, cg->hwv_clr_ofs, BIT(cg->bit));
 }
 

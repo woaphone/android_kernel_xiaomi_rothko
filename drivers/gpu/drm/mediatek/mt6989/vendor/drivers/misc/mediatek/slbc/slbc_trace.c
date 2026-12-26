@@ -348,9 +348,9 @@ int slbc_trace_init(void *ptr)
 	/* dump */
 	slbc_trace->dump_num = 50;
 	/* init enable setting */
-	slbc_trace->log_enable = 1;
-	slbc_trace->rec_enable = 1;
-	slbc_trace->enable = 1;
+	slbc_trace->log_enable = 0;
+	slbc_trace->rec_enable = 0;
+	slbc_trace->enable = 0;
 
 	SLBC_TRACE_REC(LVL_QOS, TYPE_N, 0, 0,
 			"sizeof(struct slbc_trace): 0x%lx bytes", sizeof(struct slbc_trace));

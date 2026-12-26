@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
 
 #include "clk-mt6989-mtk.h"
 #include "clk-mt6989-gate.h"
@@ -363,6 +364,76 @@ static const struct of_device_id of_match_clk_mt6989_mdpsys[] = {
 	}
 };
 
+/* The software SCPSYS variant, unlike HWV, drives mdp1-0 itself. */
+static bool mdp1_smi_owned_by_vcp(struct device_node *node)
+{
+	struct device_node *scpsys __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "mediatek,mt6989-scpsys-hwv");
+	struct of_phandle_args spec;
+	bool match;
+	int index;
+
+	if (!scpsys || !of_device_is_available(scpsys))
+		return false;
+
+	index = of_property_match_string(scpsys, "clock-names", "mdp1-0");
+	if (index < 0 || of_parse_phandle_with_args(scpsys, "clocks",
+						   "#clock-cells", index, &spec))
+		return false;
+
+	match = spec.np == node && spec.args_count == 1 &&
+		spec.args[0] == CLK_MDP1_SMI0_PDCK;
+	of_node_put(spec.np);
+	return match;
+}
+
+static int mdp1_register_hwv_clks(struct device *dev)
+{
+	struct clk_onecell_data *data;
+	struct clk *pdck;
+	int i, ret;
+
+	data = mt6989_alloc_clk_data(CLK_MDP1_NR_CLK);
+	if (!data)
+		return -ENOMEM;
+
+	/*
+	 * Both IDs address CG0 bit 2. VCP owns its shutdown via pdsck_mml1.
+	 * Keep the PDCK name and DT ID, but route its users through the SMI
+	 * clock so CCF cannot gate a live firmware clock via a second core.
+	 * mt6989_clk_register_gates() skips slots already populated here.
+	 */
+	pdck = clk_register_fixed_factor(NULL, "mdp1_smi0_pdck", "mdp1_smi0",
+					 CLK_SET_RATE_PARENT, 1, 1);
+	if (IS_ERR(pdck)) {
+		ret = PTR_ERR(pdck);
+		goto free_data;
+	}
+	data->clks[CLK_MDP1_SMI0_PDCK] = pdck;
+
+	ret = mt6989_clk_register_gates(dev->of_node, mdp1_clks,
+					ARRAY_SIZE(mdp1_clks), data);
+	if (!ret)
+		ret = of_clk_add_provider(dev->of_node, of_clk_src_onecell_get, data);
+	if (!ret) {
+		dev_info(dev, "MML1 HWV: SMI0 PDCK follows mdp1_smi0\n");
+		return 0;
+	}
+
+	clk_unregister_fixed_factor(pdck);
+	for (i = data->clk_num - 1; i >= 0; i--) {
+		struct mtk_clk_gate *cg;
+
+		if (i == CLK_MDP1_SMI0_PDCK || IS_ERR_OR_NULL(data->clks[i]))
+			continue;
+		cg = to_mtk_clk_gate(__clk_get_hw(data->clks[i]));
+		clk_unregister(data->clks[i]);
+		kfree(cg);
+	}
+free_data:
+	mt6989_free_clk_data(data);
+	return ret;
+}
 
 static int clk_mt6989_mdpsys_grp_probe(struct platform_device *pdev)
 {
@@ -372,7 +443,11 @@ static int clk_mt6989_mdpsys_grp_probe(struct platform_device *pdev)
 	pr_notice("%s: %s init begin\n", __func__, pdev->name);
 #endif
 
-	r = mt6989_clk_simple_probe(pdev);
+	if (device_get_match_data(&pdev->dev) == &mdp1_mcd &&
+	    mdp1_smi_owned_by_vcp(pdev->dev.of_node))
+		r = mdp1_register_hwv_clks(&pdev->dev);
+	else
+		r = mt6989_clk_simple_probe(pdev);
 	if (r)
 		dev_err(&pdev->dev,
 			"could not register clock provider: %s: %d\n",

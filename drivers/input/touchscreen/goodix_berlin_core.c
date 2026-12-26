@@ -759,28 +759,34 @@ static int goodix_berlin_restore_reporting(struct goodix_berlin_core *cd)
 	}
 
 	if (cd->game_configured) {
-		error = goodix_berlin_send_game(cd, cd->game.enabled, cd->game_data);
+		/*
+		 * Always keep GT9916 Direct Mode on 0x17 (GAME_ON) with non-portrait
+		 * orientation when edge suppression is off; 0x18 (GAME_OFF) re-enables
+		 * the firmware's hardcoded portrait bottom-corner hold (y >= 2382),
+		 * delaying normal taps by ~90ms and emitting 7ms pulses on release.
+		 */
+		error = goodix_berlin_send_game(cd, true, cd->game_data);
 		if (error)
 			dev_warn(cd->dev, "failed to restore game settings: %d\n", error);
 		else
 			cd->pending_game_apply = false;
 	} else {
 		/*
-		 * Direct-report mode runs the IC's built-in touch algorithm without
-		 * userspace THP edge suppression. Explicitly clear the IC's hardware
-		 * edge-filter level to 0 on boot/reset so corner keys (IME backspace/
-		 * enter) are not truncated to single-frame touches by firmware.
+		 * Verified on rothko GT9916K (N12HTC cfg 0x6653f916): 0x17 with
+		 * orient=3 (0x80) and edge=0 eliminates the portrait bottom-corner
+		 * hold zone (x <= 152 || x >= 1068, y >= 2382) without rotating or
+		 * shifting coordinates (16/16 full-duration taps on IME backspace/enter).
 		 */
-		const u8 direct_edge_off[2] = {
+		const u8 direct_corner_free[2] = {
 			goodix_rothko_game_default.up |
-				(goodix_rothko_game_default.tolerance << 3),
+				(goodix_rothko_game_default.tolerance << 3) | 0x80,
 			goodix_rothko_game_default.tap |
 				(goodix_rothko_game_default.aim << 3),
 		};
 
-		error = goodix_berlin_send_game(cd, false, direct_edge_off);
+		error = goodix_berlin_send_game(cd, true, direct_corner_free);
 		if (error)
-			dev_warn(cd->dev, "failed to clear direct-mode edge filter: %d\n",
+			dev_warn(cd->dev, "failed to apply direct-mode corner bypass: %d\n",
 				 error);
 	}
 
@@ -1158,7 +1164,10 @@ static void goodix_berlin_apply_pending_modes(struct goodix_berlin_core *cd)
 			cd->pending_rate_apply = false;
 	}
 	if (cd->pending_game_apply && cd->game_configured) {
-		error = goodix_berlin_send_game(cd, cd->game.enabled, cd->game_data);
+		bool hw_enable = device_is_compatible(cd->dev, "xiaomi,touch-spi") ?
+				 true : cd->game.enabled;
+
+		error = goodix_berlin_send_game(cd, hw_enable, cd->game_data);
 		if (error)
 			dev_warn(cd->dev, "failed to apply deferred game settings: %d\n", error);
 		else
@@ -1337,17 +1346,26 @@ static int goodix_berlin_set_game(struct goodix_berlin_core *cd, u16 mode, s32 v
 		effective.aim = preset[2];
 		effective.tap = preset[3];
 	}
+	bool rothko = device_is_compatible(cd->dev, "xiaomi,touch-spi");
+	bool hw_enable = rothko ? true : (next.enabled != 0);
+	u8 orient_bits;
+
 	/*
-	 * Outside game mode, keep the IC's hardware edge filter disabled (0).
-	 * HyperOS routinely sends mode 8 (panel orientation) on boot/resume/rotate;
-	 * letting a non-zero edge level leak into 0x18 (GAME_OFF) makes the GT9916
-	 * firmware suppress bottom-corner IME keys (backspace/enter) after 1 frame.
+	 * On rothko GT9916K Direct Mode, both 0x18 (GAME_OFF) and 0x17 with
+	 * portrait orientation (0x00) enforce a firmware ~90ms hold on the
+	 * bottom corners (y >= 2382), breaking IME backspace/enter taps and
+	 * pointer location visibility. Keep the IC on 0x17 with orient=3 (0x80)
+	 * and edge=0 outside game mode (and in portrait game mode when edge==0),
+	 * while still reporting real game state to userspace and touch_boost.
 	 */
 	if (!effective.enabled)
 		effective.edge = 0;
 
-	data[0] = effective.up | (effective.tolerance << 3) |
-		  orientation[effective.orientation];
+	orient_bits = orientation[effective.orientation];
+	if (rothko && orient_bits == 0 && (!effective.enabled || effective.edge == 0))
+		orient_bits = 0x80;
+
+	data[0] = effective.up | (effective.tolerance << 3) | orient_bits;
 	data[1] = effective.tap | (effective.aim << 3) | (effective.edge << 6);
 
 	if (goodix_berlin_is_inactive(cd)) {
@@ -1360,7 +1378,7 @@ static int goodix_berlin_set_game(struct goodix_berlin_core *cd, u16 mode, s32 v
 		return 0;
 	}
 
-	ret = goodix_berlin_send_game(cd, next.enabled, data);
+	ret = goodix_berlin_send_game(cd, hw_enable, data);
 	if (ret)
 		return ret;
 
@@ -1834,14 +1852,25 @@ static int goodix_berlin_arm_gesture(struct goodix_berlin_core *cd, u8 mask)
 					  6, d0, d1);
 }
 
-static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd)
+/* cmd_lock serializes system PM, display notifications and gesture requests. */
+static int goodix_berlin_wake_panel(struct goodix_berlin_core *cd)
 {
-	u8 mask = goodix_berlin_wants_gesture_mask(cd);
 	int error;
 
-	if (cd->system_suspended || cd->powered_off || cd->tui_active)
-		return 0;
-	if (cd->panel_sleeping && (mask || !cd->panel_blank)) {
+	if (cd->powered_off) {
+		error = goodix_berlin_power_on(cd);
+		if (error) {
+			goodix_berlin_select_suspend_pinctrl(cd);
+			return error;
+		}
+		error = goodix_berlin_restore_reporting(cd);
+		if (error) {
+			goodix_berlin_power_off(cd);
+			return error;
+		}
+		goodix_berlin_restore_palm(cd);
+		cd->powered_off = false;
+	} else {
 		error = goodix_berlin_select_active_pinctrl(cd);
 		if (!error)
 			error = goodix_berlin_request_handle_reset(cd);
@@ -1849,10 +1878,31 @@ static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd)
 			goodix_berlin_select_suspend_pinctrl(cd);
 			return error;
 		}
-		cd->panel_sleeping = false;
-		enable_irq(cd->irq);
 	}
-	if (!!mask == cd->gesture_armed && mask == cd->gesture_mask_armed)
+
+	/* Panel sleep and system suspend share one IRQ disable. */
+	cd->panel_sleeping = false;
+	enable_irq(cd->irq);
+	return 0;
+}
+
+static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd)
+{
+	u8 mask = goodix_berlin_wants_gesture_mask(cd);
+	int error = 0;
+
+	if (cd->system_suspended || cd->tui_active)
+		return 0;
+
+	if (cd->powered_off || cd->panel_sleeping) {
+		/* A background wake need not boot the IC for a blank display. */
+		if (cd->panel_blank && !mask)
+			return 0;
+		error = goodix_berlin_wake_panel(cd);
+		if (error)
+			return error;
+	}
+	if (mask && cd->gesture_armed && mask == cd->gesture_mask_armed)
 		return 0;
 
 	if (mask) {
@@ -1885,63 +1935,55 @@ static int goodix_berlin_update_gesture(struct goodix_berlin_core *cd)
 		cd->gesture_mask_armed = mask;
 		return 0;
 	}
-	/* Like stock, allow a real up to finish an outstanding blank press. */
-	if (cd->panel_blank && cd->gesture_slot_active)
+	if (cd->gesture_armed) {
+		/* Leave an outstanding FOD press armed until the real up. */
+		if (cd->panel_blank && cd->gesture_slot_active)
+			return 0;
+		goodix_berlin_release_gesture_slot(cd);
+		disable_irq_wake(cd->irq);
+		cd->gesture_armed = false;
+		cd->gesture_mask_armed = 0;
+		error = goodix_berlin_request_handle_reset(cd);
+		if (error)
+			return error;
+	}
+	if (!cd->panel_blank)
 		return 0;
 
-	goodix_berlin_release_gesture_slot(cd);
-	disable_irq_wake(cd->irq);
-	cd->gesture_armed = false;
-	cd->gesture_mask_armed = 0;
-	return goodix_berlin_request_handle_reset(cd);
+	/* This also covers disabling the last gesture after panel blank. */
+	if (cd->cmd_addr) {
+		error = goodix_berlin_send_cmd_buf(cd, GOODIX_BERLIN_CMD_SLEEP, 4, NULL, 0);
+		if (error)
+			dev_warn(cd->dev, "failed to enter sleep 0x84: %d\n", error);
+	}
+	disable_irq_nosync(cd->irq);
+	cd->panel_sleeping = true;
+	input_mt_sync_frame(cd->input_dev);
+	if (cd->fod_pressed)
+		goodix_berlin_set_fod_pressed(cd, false);
+	else
+		input_sync(cd->input_dev);
+	WRITE_ONCE(cd->palm, 0);
+	goodix_berlin_select_suspend_pinctrl(cd);
+	return error;
 }
 
 static int goodix_berlin_panel_blank(void *data, bool blank)
 {
 	struct goodix_berlin_core *cd = data;
-	int error = 0;
+	int error;
 
 	mutex_lock(&cd->cmd_lock);
 	cd->panel_blank = blank;
-	if (blank) {
-		u8 mask = goodix_berlin_wants_gesture_mask(cd);
-
-		if (mask) {
-			error = goodix_berlin_update_gesture(cd);
-		} else if (!cd->panel_sleeping && !cd->tui_active &&
-			   !cd->system_suspended && !cd->powered_off) {
-			if (cd->gesture_armed) {
-				error = goodix_berlin_update_gesture(cd);
-				if (error || cd->gesture_armed)
-					goto out_unlock;
-			}
-			if (cd->cmd_addr) {
-				error = goodix_berlin_send_cmd_buf(cd, GOODIX_BERLIN_CMD_SLEEP, 4, NULL, 0);
-				if (error)
-					dev_warn(cd->dev, "failed to enter sleep 0x84: %d\n", error);
-			}
-			disable_irq_nosync(cd->irq);
-			cd->panel_sleeping = true;
-			input_mt_sync_frame(cd->input_dev);
-			if (cd->fod_pressed)
-				goodix_berlin_set_fod_pressed(cd, false);
-			else
-				input_sync(cd->input_dev);
-			WRITE_ONCE(cd->palm, 0);
-			goodix_berlin_select_suspend_pinctrl(cd);
-		}
-	} else {
-		error = goodix_berlin_update_gesture(cd);
-		if (!error) {
-			goodix_berlin_apply_pending_modes(cd);
+	error = goodix_berlin_update_gesture(cd);
+	if (!error && !blank) {
+		goodix_berlin_apply_pending_modes(cd);
 #if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
-			if (device_is_compatible(cd->dev, "xiaomi,touch-spi"))
-				rothko_touch_boost_game_mode(cd->game_configured &&
-							     cd->game.enabled != 0);
+		if (device_is_compatible(cd->dev, "xiaomi,touch-spi"))
+			rothko_touch_boost_game_mode(cd->game_configured &&
+						     cd->game.enabled != 0);
 #endif
-		}
 	}
-out_unlock:
 	mutex_unlock(&cd->cmd_lock);
 	return error;
 }
@@ -2262,30 +2304,6 @@ static int goodix_berlin_resume(struct device *dev)
 	 * reporting; do not race them with a power cycle here. */
 	if (cd->tui_active)
 		goto out_unlock;
-	if (cd->powered_off) {
-		error = goodix_berlin_power_on(cd);
-		if (error)
-			goto out_unlock;
-
-		error = goodix_berlin_restore_reporting(cd);
-		if (error) {
-			goodix_berlin_power_off(cd);
-			goto out_unlock;
-		}
-		goodix_berlin_restore_palm(cd);
-		cd->powered_off = false;
-		if (cd->panel_sleeping && cd->panel_blank &&
-		    !goodix_berlin_wants_gesture_mask(cd)) {
-			if (cd->cmd_addr)
-				error = goodix_berlin_send_cmd_buf(cd, GOODIX_BERLIN_CMD_SLEEP, 4, NULL, 0);
-			goodix_berlin_select_suspend_pinctrl(cd);
-			if (error)
-				goto out_unlock;
-		} else {
-			cd->panel_sleeping = false;
-			enable_irq(cd->irq);
-		}
-	}
 	if (cd->gesture_irq_pending) {
 		cd->gesture_irq_pending = false;
 		if (cd->gesture_armed && cd->panel_blank)
@@ -2331,7 +2349,12 @@ static ssize_t registers_read(struct file *filp, struct kobject *kobj,
 	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
 	int error;
 
-	error = regmap_raw_read(cd->regmap, off, buf, count);
+	mutex_lock(&cd->cmd_lock);
+	if (cd->powered_off || cd->system_suspended || cd->tui_active)
+		error = -EBUSY;
+	else
+		error = regmap_raw_read(cd->regmap, off, buf, count);
+	mutex_unlock(&cd->cmd_lock);
 
 	return error ? error : count;
 }
@@ -2344,7 +2367,12 @@ static ssize_t registers_write(struct file *filp, struct kobject *kobj,
 	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
 	int error;
 
-	error = regmap_raw_write(cd->regmap, off, buf, count);
+	mutex_lock(&cd->cmd_lock);
+	if (cd->powered_off || cd->system_suspended || cd->tui_active)
+		error = -EBUSY;
+	else
+		error = regmap_raw_write(cd->regmap, off, buf, count);
+	mutex_unlock(&cd->cmd_lock);
 
 	return error ? error : count;
 }

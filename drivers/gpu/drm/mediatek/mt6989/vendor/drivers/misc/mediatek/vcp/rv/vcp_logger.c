@@ -1111,6 +1111,14 @@ static void vcp_crash_log_move_to_buf(enum vcp_core_id vcp_id)
 	}
 
 	if (ret != 0) {
+		const char *assertion = strnstr(vcp_last_logger, "[ASSERT]", ret);
+
+		if (assertion) {
+			int len = min_t(size_t, strcspn(assertion, "\r\n"), 160);
+
+			pr_err("[VCP] %.*s\n", len, assertion);
+		}
+
 		/* get buffer w pos */
 		w_pos = VCP_A_buf_info->w_pos;
 
