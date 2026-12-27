@@ -3705,6 +3705,18 @@ filegroup(
     ],
 )
 
+# Full Android17 board profile without built-in KernelSU.
+filegroup(
+    name = "rothko_noksu_android17_defconfigs",
+    srcs = [
+        "arch/arm64/configs/rothko_nogz_hcrx_test_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_n12_power_defconfig",
+        "arch/arm64/configs/rothko_165_rekernel_android17_defconfig",
+        "arch/arm64/configs/rothko_noksu_android17_defconfig",
+    ],
+)
+
 # Keep the complete v33 board profile and exclude only optional KSU hiding.
 filegroup(
     name = "rothko_pmsg_ksu_v33_defconfigs",

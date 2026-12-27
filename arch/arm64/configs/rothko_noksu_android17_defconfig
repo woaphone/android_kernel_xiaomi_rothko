@@ -1,0 +1,3 @@
+# Android17-6.18 board profile without built-in KernelSU.
+# Runtime LKM loading, if desired, is handled by official init_boot.
+# CONFIG_KSU is not set
