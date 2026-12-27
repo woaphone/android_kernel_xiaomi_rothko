@@ -65,9 +65,26 @@ const_cpu_current_top_of_stack = cpu_current_top_of_stack;
 		__end_rodata_hpage_align = .;			\
 		__end_rodata_aligned = .;
 
+#if defined(CONFIG_MITIGATION_PAGE_TABLE_ISOLATION) || defined(CONFIG_MITIGATION_SRSO)
 #define ALIGN_ENTRY_TEXT_BEGIN	. = ALIGN(PMD_SIZE);
 #define ALIGN_ENTRY_TEXT_END	. = ALIGN(PMD_SIZE);
+#else
+#define ALIGN_ENTRY_TEXT_BEGIN
+#define ALIGN_ENTRY_TEXT_END
+#endif
 
+#else
+
+#define X86_ALIGN_RODATA_BEGIN
+#define X86_ALIGN_RODATA_END					\
+		. = ALIGN(PAGE_SIZE);				\
+		__end_rodata_aligned = .;
+
+#define ALIGN_ENTRY_TEXT_BEGIN
+#define ALIGN_ENTRY_TEXT_END
+#endif
+
+#ifdef CONFIG_AMD_MEM_ENCRYPT
 /*
  * This section contains data which will be mapped as decrypted. Memory
  * encryption operates on a page basis. Make this section PMD-aligned
@@ -88,17 +105,9 @@ const_cpu_current_top_of_stack = cpu_current_top_of_stack;
 	__pi___end_bss_decrypted = .;				\
 
 #else
-
-#define X86_ALIGN_RODATA_BEGIN
-#define X86_ALIGN_RODATA_END					\
-		. = ALIGN(PAGE_SIZE);				\
-		__end_rodata_aligned = .;
-
-#define ALIGN_ENTRY_TEXT_BEGIN
-#define ALIGN_ENTRY_TEXT_END
 #define BSS_DECRYPTED
-
 #endif
+
 #if defined(CONFIG_X86_64) && defined(CONFIG_KEXEC_CORE)
 #define KEXEC_RELOCATE_KERNEL					\
 	. = ALIGN(0x100);					\
@@ -117,6 +126,84 @@ PHDRS {
 	data PT_LOAD FLAGS(6);          /* RW_ */
 	note PT_NOTE FLAGS(0);          /* ___ */
 }
+
+#ifdef CONFIG_PKVM_X86
+#include <asm/pkvm_image.h>
+
+#define PKVM_TEXT							\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(text_start) = .;					\
+	*(PKVM_SECTION_NAME(.text))					\
+	*(PKVM_SECTION_NAME(.noinstr.text))				\
+	*(PKVM_SECTION_NAME(.init.text))				\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(text_end) = .;
+
+#define PKVM_BSS							\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(bss_start) = .;					\
+	*(PKVM_SECTION_NAME(.bss))					\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(bss_end) = .;
+
+#define PKVM_DATA							\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(data_start) = .;					\
+	*(PKVM_SECTION_NAME(.data))					\
+	*(PKVM_SECTION_NAME(.init.data))				\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(data_end) = .;
+
+#define PKVM_RODATA							\
+	PKVM_SECTION_NAME(.rodata) :					\
+		AT(ADDR(PKVM_SECTION_NAME(.rodata)) - LOAD_OFFSET) {	\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(rodata_start) = .;					\
+	pkvm_sym(__start___ex_table) = .;				\
+	*(PKVM_SECTION_NAME(__ex_table))				\
+	pkvm_sym(__stop___ex_table) = .;				\
+	*(PKVM_SECTION_NAME(.rodata))					\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(rodata_end) = .;					\
+	}
+
+#define PKVM_RO_AFTER_INIT						\
+	PKVM_SECTION_NAME(.data..ro_after_init) :			\
+		AT(ADDR(PKVM_SECTION_NAME(.data..ro_after_init)) -	\
+		   LOAD_OFFSET) {					\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(ro_after_init_start) = .;				\
+	*(PKVM_SECTION_NAME(.data..ro_after_init))			\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(ro_after_init_end) = .;				\
+	}
+
+/*
+ * The PKVM_PERCPU requires to be put right after the PERCPU_SECTION to enlarge
+ * __per_cpu_end by pkvm_sym(__per_cpu_end).
+ */
+#define PKVM_PERCPU							\
+	PKVM_SECTION_NAME(.data..percpu) :				\
+		AT(ADDR(PKVM_SECTION_NAME(.data..percpu)) -		\
+		   LOAD_OFFSET) {					\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(__per_cpu_start) = .;					\
+	*(PKVM_SECTION_NAME(.data..percpu))				\
+	. = ALIGN(PAGE_SIZE);						\
+	pkvm_sym(__per_cpu_end) = .;					\
+	__per_cpu_end = pkvm_sym(__per_cpu_end);			\
+	}
+
+#else
+
+#define PKVM_TEXT
+#define PKVM_BSS
+#define PKVM_DATA
+#define PKVM_RODATA
+#define PKVM_RO_AFTER_INIT
+#define PKVM_PERCPU
+
+#endif
 
 SECTIONS
 {
@@ -156,6 +243,7 @@ SECTIONS
 		*(.text..__x86.return_thunk)
 #endif
 		STATIC_CALL_TEXT
+		PKVM_TEXT
 		*(.gnu.warning)
 
 	} :text = 0xcccccccc
@@ -184,6 +272,8 @@ SECTIONS
 		NOSAVE_DATA
 #endif
 
+		PKVM_DATA
+
 		PAGE_ALIGNED_DATA(PAGE_SIZE)
 
 		CACHE_HOT_DATA(L1_CACHE_BYTES)
@@ -200,6 +290,23 @@ SECTIONS
 		/* End of data section */
 		_edata = .;
 	} :data
+
+	/*
+	 * The mark_rodata_ro() function expects to unmap the gaps in the
+	 * text/rodata and rodata/data sections. Placing the pKVM rodata between
+	 * text, rodata and data will lead the mark_rodata_ro() to unmap and
+	 * free the pKVM rodata memory pages, causing the memory accessing
+	 * violation as these pages are protected by the pKVM. Position the pKVM
+	 * rodata after the data section.
+	 */
+	PKVM_RODATA
+
+	/*
+	 * Keep the pKVM ro_after_init data out of the pKVM rodata, as it is
+	 * written during the pKVM initialization while the pKVM rodata is
+	 * always read-only.
+	 */
+	PKVM_RO_AFTER_INIT
 
 	BUG_TABLE
 
@@ -218,7 +325,7 @@ SECTIONS
 	 * references to such code must be patched out by alternatives, normally
 	 * by using X86_FEATURE_ALWAYS CPU feature bit.
 	 *
-	 * See static_cpu_has() for an example.
+	 * See cpu_feature_enabled() for an example.
 	 */
 	.altinstr_aux : AT(ADDR(.altinstr_aux) - LOAD_OFFSET) {
 		*(.altinstr_aux)
@@ -331,6 +438,11 @@ SECTIONS
 	}
 
 	PERCPU_SECTION(L1_CACHE_BYTES)
+	/*
+	 * The PKVM_PERCPU is defined with the assumption that it is put after
+	 * the PERCPU_SECTION.
+	 */
+	PKVM_PERCPU
 	ASSERT(__per_cpu_hot_end - __per_cpu_hot_start <= 64, "percpu cache hot data too large")
 
 	RUNTIME_CONST_VARIABLES
@@ -341,18 +453,6 @@ SECTIONS
 	/* freed after init ends here */
 	.init.end : AT(ADDR(.init.end) - LOAD_OFFSET) {
 		__init_end = .;
-	}
-
-	/*
-	 * smp_locks might be freed after init
-	 * start/end must be page aligned
-	 */
-	. = ALIGN(PAGE_SIZE);
-	.smp_locks : AT(ADDR(.smp_locks) - LOAD_OFFSET) {
-		__smp_locks = .;
-		*(.smp_locks)
-		. = ALIGN(PAGE_SIZE);
-		__smp_locks_end = .;
 	}
 
 #ifdef CONFIG_X86_64
@@ -369,6 +469,7 @@ SECTIONS
 		. = ALIGN(PAGE_SIZE);
 		*(BSS_MAIN)
 		BSS_DECRYPTED
+		PKVM_BSS
 		. = ALIGN(PAGE_SIZE);
 		__bss_stop = .;
 	}
@@ -420,10 +521,8 @@ SECTIONS
 
 	STABS_DEBUG
 	DWARF_DEBUG
-#ifdef CONFIG_PROPELLER_CLANG
-	.llvm_bb_addr_map : { *(.llvm_bb_addr_map) }
-#endif
-
+	PROPELLER_DATA
+	MODINFO
 	ELF_DETAILS
 
 	DISCARDS
@@ -517,6 +616,8 @@ PROVIDE(__ref_stack_chk_guard = __stack_chk_guard);
 #endif
 
 #endif /* CONFIG_X86_64 */
+
+#include <asm/pkvm_image_vars.h>
 
 /*
  * The symbols below are referenced using relative relocations in the

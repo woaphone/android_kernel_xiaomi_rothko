@@ -11,13 +11,14 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/kvm_host.h>
-#include "linux/lockdep.h"
+#include <linux/lockdep.h>
 #include <linux/export.h>
 #include <linux/vmalloc.h>
 #include <linux/uaccess.h>
 #include <linux/sched/stat.h>
 
 #include <asm/processor.h>
+#include <asm/kvm_pkvm.h>
 #include <asm/user.h>
 #include <asm/fpu/xstate.h>
 #include <asm/sgx.h>
@@ -28,6 +29,11 @@
 #include "trace.h"
 #include "pmu.h"
 #include "xen.h"
+#include "x86.h"
+
+#ifdef __PKVM_HYP__
+#include "pkvm/mmu.h"
+#endif
 
 /*
  * Unlike "struct cpuinfo_x86.x86_capability", kvm_cpu_caps doesn't need to be
@@ -35,6 +41,9 @@
  */
 u32 kvm_cpu_caps[NR_KVM_CPU_CAPS] __read_mostly;
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_cpu_caps);
+
+bool kvm_is_configuring_cpu_caps __read_mostly;
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_is_configuring_cpu_caps);
 
 struct cpuid_xstate_sizes {
 	u32 eax;
@@ -150,6 +159,14 @@ static int kvm_check_cpuid(struct kvm_vcpu *vcpu)
 			return -EINVAL;
 	}
 
+#ifdef __PKVM_HYP__
+	/*
+	 * Exposing dynamic xfeatures to npVM is handled by the host as npVM's
+	 * fpstate is allocated and managed by the host.
+	 */
+	if (!pkvm_is_protected_vcpu(vcpu))
+		return 0;
+#endif
 	/*
 	 * Exposing dynamic xfeatures to the guest requires additional
 	 * enabling in the FPU, e.g. to expand the guest XSAVE state size.
@@ -242,6 +259,35 @@ static u32 kvm_apply_cpuid_pv_features_quirk(struct kvm_vcpu *vcpu)
 	if (!best)
 		return 0;
 
+	if (pkvm_is_protected_vcpu(vcpu)) {
+		/*
+		 * The pKVM hypervisor doesn't support emulate KVM PV features
+		 * for pVM for simplicity. Thus remove KVM PV feature bits from
+		 * the corresponding CPUID.
+		 */
+		best->eax = 0;
+#ifdef __PKVM_HYP__
+		best = kvm_find_cpuid_entry(vcpu, kvm_cpuid.base);
+		if (best) {
+			/*
+			 * TODO:
+			 * Overriding the KVM_CPUID_SIGNATURE leaf with
+			 * "PKVMPKVMPKVM" is to make the guest aware that it is
+			 * running with the protection from the pKVM hypervisor
+			 * so it has to enable some enlightenment.
+			 * To achieve this, is there any better solution rather
+			 * than changing the KVM_CPUID_SIGNATURE leaf?
+			 */
+			const u32 *sigptr = (const u32 *)"PKVMPKVMPKVM";
+
+			best->ebx = sigptr[0];
+			best->ecx = sigptr[1];
+			best->edx = sigptr[2];
+		}
+#endif
+		return 0;
+	}
+
 	if (kvm_hlt_in_guest(vcpu->kvm))
 		best->eax &= ~(1 << KVM_FEATURE_PV_UNHALT);
 
@@ -322,7 +368,7 @@ static void kvm_update_cpuid_runtime(struct kvm_vcpu *vcpu)
 
 static bool kvm_cpuid_has_hyperv(struct kvm_vcpu *vcpu)
 {
-#ifdef CONFIG_KVM_HYPERV
+#if defined(CONFIG_KVM_HYPERV) && !defined(__PKVM_HYP__)
 	struct kvm_cpuid_entry2 *entry;
 
 	entry = kvm_find_cpuid_entry(vcpu, HYPERV_CPUID_INTERFACE);
@@ -366,13 +412,15 @@ static u32 cpuid_get_reg_unsafe(struct kvm_cpuid_entry2 *entry, u32 reg)
 	}
 }
 
-static int cpuid_func_emulated(struct kvm_cpuid_entry2 *entry, u32 func,
+static int cpuid_func_emulated(struct kvm_cpuid_entry2 *entry, u32 func, u32 index,
 			       bool include_partially_emulated);
 
 void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 {
+#ifndef __PKVM_HYP__
 	struct kvm_lapic *apic = vcpu->arch.apic;
 	struct kvm_cpuid_entry2 *best;
+#endif
 	struct kvm_cpuid_entry2 *entry;
 	bool allow_gbpages;
 	int i;
@@ -396,7 +444,7 @@ void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 		if (!entry)
 			continue;
 
-		cpuid_func_emulated(&emulated, cpuid.function, true);
+		cpuid_func_emulated(&emulated, cpuid.function, cpuid.index, true);
 
 		/*
 		 * A vCPU has a feature if it's supported by KVM and is enabled
@@ -425,6 +473,7 @@ void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 				      guest_cpu_cap_has(vcpu, X86_FEATURE_GBPAGES);
 	guest_cpu_cap_change(vcpu, X86_FEATURE_GBPAGES, allow_gbpages);
 
+#ifndef __PKVM_HYP__
 	best = kvm_find_cpuid_entry(vcpu, 1);
 	if (best && apic) {
 		if (cpuid_entry_has(best, X86_FEATURE_TSC_DEADLINE_TIMER))
@@ -434,6 +483,7 @@ void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 
 		kvm_apic_set_version(vcpu);
 	}
+#endif
 
 	vcpu->arch.guest_supported_xcr0 = cpuid_get_supported_xcr0(vcpu);
 	vcpu->arch.guest_supported_xss = cpuid_get_supported_xss(vcpu);
@@ -444,23 +494,29 @@ void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 	vcpu->arch.maxphyaddr = cpuid_query_maxphyaddr(vcpu);
 	vcpu->arch.reserved_gpa_bits = kvm_vcpu_reserved_gpa_bits_raw(vcpu);
 
+#ifndef __PKVM_HYP__
 	kvm_pmu_refresh(vcpu);
+#endif
 
 #define __kvm_cpu_cap_has(UNUSED_, f) kvm_cpu_cap_has(f)
 	vcpu->arch.cr4_guest_rsvd_bits = __cr4_reserved_bits(__kvm_cpu_cap_has, UNUSED_) |
 					 __cr4_reserved_bits(guest_cpu_cap_has, vcpu);
 #undef __kvm_cpu_cap_has
 
+#ifndef __PKVM_HYP__
 	kvm_hv_set_cpuid(vcpu, kvm_cpuid_has_hyperv(vcpu));
+#endif
 
 	/* Invoke the vendor callback only after the above state is updated. */
 	kvm_x86_call(vcpu_after_set_cpuid)(vcpu);
 
+#ifndef __PKVM_HYP__
 	/*
 	 * Except for the MMU, which needs to do its thing any vendor specific
 	 * adjustments to the reserved GPA bits.
 	 */
 	kvm_mmu_after_set_cpuid(vcpu);
+#endif
 
 	kvm_make_request(KVM_REQ_RECALC_INTERCEPTS, vcpu);
 }
@@ -479,6 +535,7 @@ not_found:
 	return 36;
 }
 
+#ifndef __PKVM_HYP__
 int cpuid_query_maxguestphyaddr(struct kvm_vcpu *vcpu)
 {
 	struct kvm_cpuid_entry2 *best;
@@ -492,6 +549,7 @@ int cpuid_query_maxguestphyaddr(struct kvm_vcpu *vcpu)
 not_found:
 	return 0;
 }
+#endif /* !__PKVM_HYP__ */
 
 /*
  * This "raw" version returns the reserved GPA bits without any adjustments for
@@ -503,17 +561,28 @@ u64 kvm_vcpu_reserved_gpa_bits_raw(struct kvm_vcpu *vcpu)
 	return rsvd_bits(cpuid_maxphyaddr(vcpu), 63);
 }
 
+#ifndef __PKVM_HYP__
 static int kvm_set_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid_entry2 *e2,
                         int nent)
+#else
+int kvm_set_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid_entry2 *e2, int nent)
+#endif
 {
 	u32 vcpu_caps[NR_KVM_CPU_CAPS];
 	int r;
 
 	/*
+	 * Apply pending runtime CPUID updates to the current CPUID entries to
+	 * avoid false positives due to mismatches on KVM-owned feature flags.
+	 */
+	if (vcpu->arch.cpuid_dynamic_bits_dirty)
+		kvm_update_cpuid_runtime(vcpu);
+
+	/*
 	 * Swap the existing (old) entries with the incoming (new) entries in
 	 * order to massage the new entries, e.g. to account for dynamic bits
-	 * that KVM controls, without clobbering the current guest CPUID, which
-	 * KVM needs to preserve in order to unwind on failure.
+	 * that KVM controls, without losing the current guest CPUID, which KVM
+	 * needs to preserve in order to unwind on failure.
 	 *
 	 * Similarly, save the vCPU's current cpu_caps so that the capabilities
 	 * can be updated alongside the CPUID entries when performing runtime
@@ -527,17 +596,20 @@ static int kvm_set_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid_entry2 *e2,
 	BUILD_BUG_ON(sizeof(vcpu_caps) != sizeof(vcpu->arch.cpu_caps));
 
 	/*
-	 * KVM does not correctly handle changing guest CPUID after KVM_RUN, as
-	 * MAXPHYADDR, GBPAGES support, AMD reserved bit behavior, etc.. aren't
-	 * tracked in kvm_mmu_page_role.  As a result, KVM may miss guest page
-	 * faults due to reusing SPs/SPTEs. In practice no sane VMM mucks with
-	 * the core vCPU model on the fly. It would've been better to forbid any
-	 * KVM_SET_CPUID{,2} calls after KVM_RUN altogether but unfortunately
-	 * some VMMs (e.g. QEMU) reuse vCPU fds for CPU hotplug/unplug and do
+	 * KVM does not correctly handle changing guest CPUID after KVM_RUN or
+	 * while L2 is active, as MAXPHYADDR, GBPAGES support, AMD reserved bit
+	 * behavior, etc. aren't tracked in kvm_mmu_page_role, and L2 state
+	 * can't be adjusted (without breaking L2 in some way).  As a result,
+	 * KVM may reuse SPs/SPTEs and/or run L2 with bad/misconfigured state.
+	 *
+	 * In practice, no sane VMM mucks with the core vCPU model on the fly.
+	 * It would've been better to forbid any KVM_SET_CPUID{,2} calls after
+	 * KVM_RUN or KVM_SET_NESTED_STATE altogether, but unfortunately some
+	 * VMMs (e.g. QEMU) reuse vCPU fds for CPU hotplug/unplug and do
 	 * KVM_SET_CPUID{,2} again. To support this legacy behavior, check
 	 * whether the supplied CPUID data is equal to what's already set.
 	 */
-	if (kvm_vcpu_has_run(vcpu)) {
+	if (!kvm_can_set_cpuid_and_feature_msrs(vcpu)) {
 		r = kvm_cpuid_check_equal(vcpu, e2, nent);
 		if (r)
 			goto err;
@@ -562,7 +634,9 @@ static int kvm_set_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid_entry2 *e2,
 	kvm_vcpu_after_set_cpuid(vcpu);
 
 success:
+#ifndef __PKVM_HYP__
 	kvfree(e2);
+#endif
 	return 0;
 
 err:
@@ -572,6 +646,7 @@ err:
 	return r;
 }
 
+#ifndef __PKVM_HYP__
 /* when an old userspace process fills a new kernel module */
 int kvm_vcpu_ioctl_set_cpuid(struct kvm_vcpu *vcpu,
 			     struct kvm_cpuid *cpuid,
@@ -589,7 +664,7 @@ int kvm_vcpu_ioctl_set_cpuid(struct kvm_vcpu *vcpu,
 		if (IS_ERR(e))
 			return PTR_ERR(e);
 
-		e2 = kvmalloc_array(cpuid->nent, sizeof(*e2), GFP_KERNEL_ACCOUNT);
+		e2 = kvmalloc_objs(*e2, cpuid->nent, GFP_KERNEL_ACCOUNT);
 		if (!e2) {
 			r = -ENOMEM;
 			goto out_free_cpuid;
@@ -658,6 +733,7 @@ int kvm_vcpu_ioctl_get_cpuid2(struct kvm_vcpu *vcpu,
 	cpuid->nent = vcpu->arch.cpuid_nent;
 	return 0;
 }
+#endif /* !__PKVM_HYP__ */
 
 static __always_inline u32 raw_cpuid_get(struct cpuid_reg cpuid)
 {
@@ -763,7 +839,10 @@ do {									\
 #define SYNTHESIZED_F(name)					\
 ({								\
 	kvm_cpu_cap_synthesized |= feature_bit(name);		\
-	F(name);						\
+								\
+	BUILD_BUG_ON(X86_FEATURE_##name >= MAX_CPU_FEATURES);	\
+	if (boot_cpu_has(X86_FEATURE_##name))			\
+		F(name);					\
 })
 
 /*
@@ -816,9 +895,12 @@ do {									\
 /* DS is defined by ptrace-abi.h on 32-bit builds. */
 #undef DS
 
-void kvm_set_cpu_caps(void)
+void kvm_initialize_cpu_caps(void)
 {
 	memset(kvm_cpu_caps, 0, sizeof(kvm_cpu_caps));
+
+	WARN_ON_ONCE(kvm_is_configuring_cpu_caps);
+	kvm_is_configuring_cpu_caps = true;
 
 	BUILD_BUG_ON(sizeof(kvm_cpu_caps) - (NKVMCAPINTS * sizeof(*kvm_cpu_caps)) >
 		     sizeof(boot_cpu_data.x86_capability));
@@ -1018,6 +1100,7 @@ void kvm_set_cpu_caps(void)
 		F(AMX_FP16),
 		F(AVX_IFMA),
 		F(LAM),
+		F(MOVRS),
 	);
 
 	kvm_cpu_cap_init(CPUID_7_1_ECX,
@@ -1056,10 +1139,25 @@ void kvm_set_cpu_caps(void)
 		SCATTERED_F(SGX_EDECCSSA),
 	);
 
+	kvm_cpu_cap_init(CPUID_1E_1_EAX,
+		F(AMX_INT8_ALIAS),
+		F(AMX_BF16_ALIAS),
+		F(AMX_COMPLEX_ALIAS),
+		F(AMX_FP16_ALIAS),
+		F(AMX_FP8),
+		F(AMX_TF32),
+		F(AMX_AVX512),
+		F(AMX_MOVRS),
+	);
+
 	kvm_cpu_cap_init(CPUID_24_0_EBX,
 		F(AVX10_128),
 		F(AVX10_256),
 		F(AVX10_512),
+	);
+
+	kvm_cpu_cap_init(CPUID_24_1_ECX,
+		F(AVX10_VNNI_INT),
 	);
 
 	kvm_cpu_cap_init(CPUID_8000_0001_ECX,
@@ -1135,6 +1233,7 @@ void kvm_set_cpu_caps(void)
 		F(AMD_STIBP),
 		F(AMD_STIBP_ALWAYS_ON),
 		F(AMD_IBRS_SAME_MODE),
+		PASSTHROUGH_F(EFER_LMSLE_MBZ),
 		F(AMD_PSFD),
 		F(AMD_IBPB_RET),
 	);
@@ -1210,11 +1309,13 @@ void kvm_set_cpu_caps(void)
 		F(NULL_SEL_CLR_BASE),
 		/* UpperAddressIgnore */
 		F(AUTOIBRS),
-		F(PREFETCHI),
 		EMULATED_F(NO_SMM_CTL_MSR),
 		/* PrefetchCtlMsr */
-		/* GpOnUserCpuid */
+		EMULATED_F(GP_ON_USER_CPUID),
 		/* EPSF */
+		F(PREFETCHI),
+		F(AVX512_BMM),
+		F(ERAPS),
 		SYNTHESIZED_F(SBPB),
 		SYNTHESIZED_F(IBPB_BRTYPE),
 		SYNTHESIZED_F(SRSO_NO),
@@ -1224,6 +1325,7 @@ void kvm_set_cpu_caps(void)
 	kvm_cpu_cap_init(CPUID_8000_0021_ECX,
 		SYNTHESIZED_F(TSA_SQ_NO),
 		SYNTHESIZED_F(TSA_L1_NO),
+		SYNTHESIZED_F(TSA_FILL_NO),
 	);
 
 	kvm_cpu_cap_init(CPUID_8000_0022_EAX,
@@ -1234,8 +1336,12 @@ void kvm_set_cpu_caps(void)
 		kvm_cpu_cap_set(X86_FEATURE_NULL_SEL_CLR_BASE);
 
 	kvm_cpu_cap_init(CPUID_C000_0001_EDX,
+		F(SM2),
+		F(SM2_EN),
 		F(XSTORE),
 		F(XSTORE_EN),
+		F(CCS),
+		F(CCS_EN),
 		F(XCRYPT),
 		F(XCRYPT_EN),
 		F(ACE2),
@@ -1244,6 +1350,12 @@ void kvm_set_cpu_caps(void)
 		F(PHE_EN),
 		F(PMM),
 		F(PMM_EN),
+		F(RNG2),
+		F(RNG2_EN),
+		F(PHE2),
+		F(PHE2_EN),
+		F(RSA),
+		F(RSA_EN),
 	);
 
 	/*
@@ -1261,7 +1373,7 @@ void kvm_set_cpu_caps(void)
 		kvm_cpu_cap_clear(X86_FEATURE_RDPID);
 	}
 }
-EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_set_cpu_caps);
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_initialize_cpu_caps);
 
 #undef F
 #undef SCATTERED_F
@@ -1330,10 +1442,14 @@ static struct kvm_cpuid_entry2 *do_host_cpuid(struct kvm_cpuid_array *array,
 	return entry;
 }
 
-static int cpuid_func_emulated(struct kvm_cpuid_entry2 *entry, u32 func,
+static int cpuid_func_emulated(struct kvm_cpuid_entry2 *entry, u32 func, u32 index,
 			       bool include_partially_emulated)
 {
 	memset(entry, 0, sizeof(*entry));
+
+	/* KVM doesn't currently emulate any non-zero indices. */
+	if (cpuid_function_is_indexed(func) && index)
+		return 0;
 
 	entry->function = func;
 	entry->index = 0;
@@ -1372,7 +1488,7 @@ static int __do_cpuid_func_emulated(struct kvm_cpuid_array *array, u32 func)
 	if (array->nent >= array->maxnent)
 		return -E2BIG;
 
-	array->nent += cpuid_func_emulated(&array->entries[array->nent], func, false);
+	array->nent += cpuid_func_emulated(&array->entries[array->nent], func, 0, false);
 	return 0;
 }
 
@@ -1469,7 +1585,7 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
 		union cpuid10_eax eax = { };
 		union cpuid10_edx edx = { };
 
-		if (!enable_pmu || !static_cpu_has(X86_FEATURE_ARCH_PERFMON)) {
+		if (!enable_pmu || !cpu_feature_enabled(X86_FEATURE_ARCH_PERFMON)) {
 			entry->eax = entry->ebx = entry->ecx = entry->edx = 0;
 			break;
 		}
@@ -1615,6 +1731,20 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
 			entry->eax = entry->ebx = entry->ecx = entry->edx = 0;
 			break;
 		}
+
+		max_idx = entry->eax = min(entry->eax, 1u);
+
+		/* KVM only supports up to 0x1e.0x1, capped above via min(). */
+		if (max_idx >= 1) {
+			entry = do_host_cpuid(array, function, 1);
+			if (!entry)
+				goto out;
+
+			cpuid_entry_override(entry, CPUID_1E_1_EAX);
+			entry->ebx = 0;
+			entry->ecx = 0;
+			entry->edx = 0;
+		}
 		break;
 	case 0x24: {
 		u8 avx10_version;
@@ -1624,18 +1754,30 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
 			break;
 		}
 
+		max_idx = entry->eax = min(entry->eax, 1u);
 		/*
 		 * The AVX10 version is encoded in EBX[7:0].  Note, the version
 		 * is guaranteed to be >=1 if AVX10 is supported.  Note #2, the
 		 * version needs to be captured before overriding EBX features!
 		 */
-		avx10_version = min_t(u8, entry->ebx & 0xff, 1);
+		avx10_version = min_t(u8, entry->ebx & 0xff, 2);
 		cpuid_entry_override(entry, CPUID_24_0_EBX);
 		entry->ebx |= avx10_version;
 
-		entry->eax = 0;
 		entry->ecx = 0;
 		entry->edx = 0;
+
+		/* KVM only supports up to 0x24.0x1, capped above via min(). */
+		if (max_idx >= 1) {
+			entry = do_host_cpuid(array, function, 1);
+			if (!entry)
+				goto out;
+
+			cpuid_entry_override(entry, CPUID_24_1_ECX);
+			entry->eax = 0;
+			entry->ebx = 0;
+			entry->edx = 0;
+		}
 		break;
 	}
 	case KVM_CPUID_SIGNATURE: {
@@ -1684,7 +1826,7 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
 		 * loop if said highest leaf has no subleaves indexed by ECX.
 		 */
 		if (entry->eax >= 0x8000001d &&
-		    (static_cpu_has(X86_FEATURE_LFENCE_RDTSC)
+		    (cpu_feature_enabled(X86_FEATURE_LFENCE_RDTSC)
 		     || !static_cpu_has_bug(X86_BUG_NULL_SEG)))
 			entry->eax = max(entry->eax, 0x80000021);
 		break;
@@ -1744,7 +1886,11 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
 		} else {
 			phys_as = entry->eax & 0xff;
 			g_phys_as = phys_as;
+#ifdef __PKVM_HYP__
+			if (pkvm_guest_mmu_max_level() < 5)
+#else
 			if (kvm_mmu_get_max_tdp_level() < 5)
+#endif
 				g_phys_as = min(g_phys_as, 48U);
 		}
 
@@ -1795,8 +1941,14 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
 		entry->eax = entry->ebx = entry->ecx = entry->edx = 0;
 		break;
 	case 0x80000021:
-		entry->ebx = entry->edx = 0;
+		entry->edx = 0;
 		cpuid_entry_override(entry, CPUID_8000_0021_EAX);
+
+		if (kvm_cpu_cap_has(X86_FEATURE_ERAPS))
+			entry->ebx &= GENMASK(23, 16);
+		else
+			entry->ebx = 0;
+
 		cpuid_entry_override(entry, CPUID_8000_0021_ECX);
 		break;
 	/* AMD Extended Performance Monitoring and Debug */
@@ -1877,6 +2029,7 @@ static int get_cpuid_func(struct kvm_cpuid_array *array, u32 func,
 	return r;
 }
 
+#ifndef __PKVM_HYP__
 static bool sanity_check_entries(struct kvm_cpuid_entry2 __user *entries,
 				 __u32 num_entries, unsigned int ioctl_type)
 {
@@ -1925,7 +2078,7 @@ int kvm_dev_ioctl_get_cpuid(struct kvm_cpuid2 *cpuid,
 	if (sanity_check_entries(entries, cpuid->nent, type))
 		return -EINVAL;
 
-	array.entries = kvcalloc(cpuid->nent, sizeof(struct kvm_cpuid_entry2), GFP_KERNEL);
+	array.entries = kvzalloc_objs(struct kvm_cpuid_entry2, cpuid->nent);
 	if (!array.entries)
 		return -ENOMEM;
 
@@ -1946,6 +2099,7 @@ out_free:
 	kvfree(array.entries);
 	return r;
 }
+#endif /* !__PKVM_HYP__ */
 
 /*
  * Intel CPUID semantics treats any query for an out-of-range leaf as if the
@@ -2044,24 +2198,45 @@ bool kvm_cpuid(struct kvm_vcpu *vcpu, u32 *eax, u32 *ebx,
 			    !kvm_msr_read(vcpu, MSR_IA32_TSX_CTRL, &data) &&
 			    (data & TSX_CTRL_CPUID_CLEAR))
 				*ebx &= ~(feature_bit(RTM) | feature_bit(HLE));
+#ifndef __PKVM_HYP__
 		} else if (function == 0x80000007) {
 			if (kvm_hv_invtsc_suppressed(vcpu))
 				*edx &= ~feature_bit(CONSTANT_TSC);
-		} else if (IS_ENABLED(CONFIG_KVM_XEN) &&
-			   kvm_xen_is_tsc_leaf(vcpu, function)) {
+#endif
+		} else if (pkvm_is_protected_vcpu(vcpu) && function == 0x15) {
 			/*
-			 * Update guest TSC frequency information if necessary.
-			 * Ignore failures, there is no sane value that can be
-			 * provided if KVM can't get the TSC frequency.
+			 * Since protected VMs cannot use kvmclock to find out the
+			 * TSC frequency, expose the native TSC frequency directly
+			 * via cpuid. For now this is not for security (pKVM does not
+			 * provide secure TSC yet) but just to let the guest know the
+			 * TSC frequency so that it doesn't need to calibrate the TSC
+			 * against host-emulated PIT/HPET timers which are inherently
+			 * inaccurate as they are sensitive to the system load in the
+			 * host.
 			 */
-			if (kvm_check_request(KVM_REQ_CLOCK_UPDATE, vcpu))
-				kvm_guest_time_update(vcpu);
-
-			if (index == 1) {
-				*ecx = vcpu->arch.pvclock_tsc_mul;
-				*edx = vcpu->arch.pvclock_tsc_shift;
-			} else if (index == 2) {
-				*eax = vcpu->arch.hw_tsc_khz;
+			if (tsc_khz) {
+				/*
+				 * Core crystal clock must match the LAPIC clock.
+				 * See native_calibrate_tsc().
+				 */
+				*ecx = 1000000000 / vcpu->kvm->arch.apic_bus_cycle_ns;
+				/*
+				 * Try to minimize calculation error: use 38.4 MHz
+				 * which is the typical Core crystal clock frequency
+				 * on today's Intel's desktop CPUs.
+				 *
+				 * TODO: we could avoid any calculation error, by
+				 * exposing tsc_khz via some PV (akin to kvmclock)
+				 * instead of cpuid.
+				 */
+				*eax = *ecx / 38400000;	/* denominator */
+				if (*eax)
+					*ebx = tsc_khz / 38400;	/* numerator */
+				else
+					*ebx = 0;
+				*edx = 0;
+			} else {
+				*eax = *ebx = *ecx = *edx = 0;
 			}
 		}
 	} else {
@@ -2091,16 +2266,304 @@ int kvm_emulate_cpuid(struct kvm_vcpu *vcpu)
 {
 	u32 eax, ebx, ecx, edx;
 
-	if (cpuid_fault_enabled(vcpu) && !kvm_require_cpl(vcpu, 0))
+	if (!kvm_is_cpuid_allowed(vcpu)) {
+		kvm_queue_exception_e(vcpu, GP_VECTOR, 0);
 		return 1;
+	}
 
-	eax = kvm_rax_read(vcpu);
-	ecx = kvm_rcx_read(vcpu);
+	eax = kvm_eax_read(vcpu);
+	ecx = kvm_ecx_read(vcpu);
 	kvm_cpuid(vcpu, &eax, &ebx, &ecx, &edx, false);
-	kvm_rax_write(vcpu, eax);
-	kvm_rbx_write(vcpu, ebx);
-	kvm_rcx_write(vcpu, ecx);
-	kvm_rdx_write(vcpu, edx);
+	kvm_eax_write(vcpu, eax);
+	kvm_ebx_write(vcpu, ebx);
+	kvm_ecx_write(vcpu, ecx);
+	kvm_edx_write(vcpu, edx);
 	return kvm_skip_emulated_instruction(vcpu);
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_emulate_cpuid);
+
+#ifdef __PKVM_HYP__
+
+static struct kvm_cpuid_entry2 cpuid_def[KVM_MAX_CPUID_ENTRIES] __ro_after_init;
+static int cpuid_def_nent __ro_after_init;
+
+static int pkvm_get_cpuid(struct kvm_cpuid_entry2 *entries, int *nent)
+{
+	static const u32 funcs[] = {
+		0, 0x80000000, KVM_CPUID_SIGNATURE,
+	};
+
+	struct kvm_cpuid_array array = {
+		.entries = entries,
+		.nent = 0,
+		.maxnent = *nent,
+	};
+	int r, i;
+
+	if (*nent < 1)
+		return -E2BIG;
+	if (*nent > KVM_MAX_CPUID_ENTRIES)
+		*nent = KVM_MAX_CPUID_ENTRIES;
+
+	for (i = 0; i < ARRAY_SIZE(funcs); i++) {
+		r = get_cpuid_func(&array, funcs[i], KVM_GET_SUPPORTED_CPUID);
+		if (r)
+			goto out;
+	}
+
+	*nent = array.nent;
+out:
+	return r;
+}
+
+static bool pkvm_cpuid_entry_host_owned(struct kvm_cpuid_entry2 *e2)
+{
+	switch (e2->function) {
+	case 0xb: /* topology */
+	case 0x1f: /* topology */
+	case 0x80000002: /* Processor Brand String */
+	case 0x80000003: /* Processor Brand String */
+	case 0x80000004: /* Processor Brand String */
+		return true;
+	}
+
+	return false;
+}
+
+#define CPUID_4_EAX_VALID_MASK		GENMASK(4, 0)
+#define CPUID_4_EBX_COH_LINE_SIZE_MASK	GENMASK(11, 0)
+#define CPUID_7_0_EDX_HYBRID		(1 << 15)
+static void pkvm_fixup_cpuid_entry(struct kvm_cpuid_entry2 *entry)
+{
+	switch (entry->function) {
+	case 4:
+		/*
+		 * Deterministic cache parameters.
+		 *
+		 * Fix the coherency line size to 64 bytes following TDX.
+		 */
+		if (entry->eax & CPUID_4_EAX_VALID_MASK) {
+			entry->ebx &= ~CPUID_4_EBX_COH_LINE_SIZE_MASK;
+			entry->ebx |= 0x3F;
+		}
+		break;
+	case 7: /* Extended features */
+		if (entry->index)
+			break;
+
+		/* No support of hybrid */
+		entry->edx &= ~CPUID_7_0_EDX_HYBRID;
+		break;
+	case 0x1a:
+		/*
+		 * Native model ID.
+		 *
+		 * Clear the entry due to no support of hybrid. This leaf is
+		 * not controlled by the host and __do_cpuid_func() already
+		 * clears it. But in case __do_cpuid_func() may change its
+		 * policy later, force clearing it here explicitly.
+		 */
+		entry->eax = entry->ebx = entry->ecx = entry->edx = 0;
+		break;
+	default:
+		break;
+	}
+}
+
+#define CPUID_1_EBX_ID_MASK		GENMASK(31, 16)
+#define CPUID_1_ECX_TSC_DLTIMER		(1 << 24)
+#define CPUID_1_ECX_HYP			(1 << 31)
+#define CPUID_1_EDX_HTT			(1 << 28)
+static void pkvm_enforce_cpuid_entry(struct kvm_cpuid_entry2 *entry,
+				     struct kvm_cpuid_entry2 *def)
+{
+	struct kvm_cpuid_entry2 tmp = *def;
+
+#define COPY_BITS(reg1, reg2, mask) {	\
+	(reg1) &= ~(mask);		\
+	(reg1) |= (reg2) & (mask);	\
+}
+	switch (entry->function) {
+	case 1:
+		COPY_BITS(tmp.ecx, entry->ecx,
+			  CPUID_1_ECX_TSC_DLTIMER | CPUID_1_ECX_HYP);
+		COPY_BITS(tmp.ebx, entry->ebx, CPUID_1_EBX_ID_MASK);
+		COPY_BITS(tmp.edx, entry->edx, CPUID_1_EDX_HTT);
+		break;
+	default:
+		break;
+	}
+
+	*entry = tmp;
+}
+
+static bool cpuid_entry_is_empty(struct kvm_cpuid_entry2 *e2)
+{
+	return !e2->function && !e2->eax && !e2->ebx && !e2->ecx && !e2->edx;
+}
+
+static struct kvm_cpuid_entry2 *find_cpuid_entry(struct kvm_cpuid_entry2 *buf,
+	      int nent,	struct kvm_cpuid_entry2 *e2)
+{
+	int i;
+
+	for (i = 0; i < nent; i++) {
+		if (cpuid_entry_is_empty(&buf[i]))
+			continue;
+
+		if ((buf[i].function == e2->function) &&
+		    (buf[i].index == e2->index) &&
+		    (buf[i].flags == e2->flags))
+			return &buf[i];
+	}
+
+	return NULL;
+}
+
+int pkvm_init_cpuid(void)
+{
+	/* Check if already initialized by another CPU */
+	if (cpuid_def_nent)
+		return 0;
+
+	cpuid_def_nent = KVM_MAX_CPUID_ENTRIES;
+	return pkvm_get_cpuid(cpuid_def, &cpuid_def_nent);
+}
+
+/*
+ * pKVM enforces a simple CPUID policy (similar to QEMU '--cpu host') for
+ * pVM, by using the pKVM supported bits as the base plus a small set
+ * allowing the host to manage. This saves a lot of effort of defining/
+ * maintaining a bit-wise complex policy as TDX does.
+ *
+ * As crosvm is the main VMM targeted in the pKVM project, the allowed set
+ * is currently scrutinized/defined based on the bits mangled by crosvm.
+ * It is not flexible but good for security/simplicity. The allowed set
+ * could be extended case-by-case when seeing new demand for the host
+ * to set.
+ *
+ * The enforcement includes:
+ *   - if an entry is fully host-controlled, leave it intact.
+ *
+ *   - if an entry is func#4 (cache parameters), it's configured by the host
+ *     but certain fields will be overridden with fixed values. If none of
+ *     func4 entries exist, pKVM will insert the default cache parameters
+ *     as failsafe.
+ *
+ *   - for remaining entries, there must be a matching one in the default
+ *     set, otherwise the original entry is cleared. If matched, the entry
+ *     is fully/partially overridden based on the default value.
+ *
+ *   - Append a default entry to the buffer if it's not included by
+ *     the host, to prevent the host attack by hiding cpuid leaves which
+ *     may affect pVM security
+ *
+ *   - Fixed values are enforced in the last step
+ */
+int pkvm_enforce_cpuid(struct kvm_cpuid_entry2 *e2, int *nent, int max_nent)
+{
+	int i, n, first_empty_index, func0_index;
+	int orig_nent = *nent;
+	bool has_func4 = false;
+
+	/*
+	 * Enforce cpuid leaves according to the default set.
+	 *
+	 * NOTE: this will enforce, in particular, the same permitted XCR0
+	 * (leaf 0xD) for each pVM. In the future pKVM hypervisor might allow
+	 * different permitted XCR0 per pVM. In such case we will need to
+	 * adjust leaf 0xD per guest instead of using the one from cpuid_def
+	 * as is.
+	 */
+	for (i = 0; i < orig_nent; i++) {
+		struct kvm_cpuid_entry2 *tmp;
+
+		if (cpuid_entry_is_empty(&e2[i]) ||
+		    pkvm_cpuid_entry_host_owned(&e2[i]))
+			continue;
+
+		if (e2[i].function == 4) {
+			has_func4 = true;
+			continue;
+		}
+
+		tmp = find_cpuid_entry(cpuid_def, cpuid_def_nent, &e2[i]);
+		if (tmp)
+			pkvm_enforce_cpuid_entry(&e2[i], tmp);
+		else
+			memset(&e2[i], 0, sizeof(struct kvm_cpuid_entry2));
+	}
+
+	/* Insert default cpuid leaves if missing in the host buffer */
+	n = 0;
+	for (i = 0; i < cpuid_def_nent; i++) {
+		if (pkvm_cpuid_entry_host_owned(&cpuid_def[i]))
+			continue;
+
+		/*
+		 * If the host already provides cache parameters,
+		 * skip all func4 entries in the default set. Simply
+		 * comparing func/index doesn't work as the default set
+		 * may contain more entries than host provides (due to
+		 * different number of levels of cache on different
+		 * physical CPUs on a hybrid system).
+		 */
+		if ((cpuid_def[i].function == 4) && has_func4)
+			continue;
+
+		if (find_cpuid_entry(e2, orig_nent, &cpuid_def[i]))
+			continue;
+
+		/* find an empty slot */
+		while (n < max_nent && !cpuid_entry_is_empty(&e2[n]))
+			n++;
+
+		if (n == max_nent)
+			return -ENOSPC;
+
+		e2[n++] = cpuid_def[i];
+	}
+
+	if (n > orig_nent)
+		*nent = n;
+
+	func0_index = first_empty_index = *nent;
+	/* Apply fixed values to the final set of entries */
+	for (i = 0; i < *nent; i++) {
+		if (cpuid_entry_is_empty(&e2[i])) {
+			if (i < first_empty_index)
+				first_empty_index = i;
+			continue;
+		} else if (e2[i].function == 0 && i < func0_index) {
+			func0_index = i;
+		}
+
+		if (pkvm_cpuid_entry_host_owned(&e2[i]))
+			continue;
+
+		pkvm_fixup_cpuid_entry(&e2[i]);
+	}
+
+	/*
+	 * As the CPUID entries are enforced by the pKVM according to the native
+	 * CPUID, any missed CPUID entries will be inserted to the e2. So there
+	 * is always CPUID00H in the e2. func0_index is initialized as *nent and
+	 * set to a value in [0, *nent) thus it is also not possible larger than
+	 * *nent.
+	 */
+	if (WARN_ON(func0_index >= *nent))
+		return -EINVAL;
+
+	/*
+	 * If CPUID00H sits after the first empty CPUID entry, swap the entries.
+	 * Thus avoid erroneously exposing this empty entry instead of the
+	 * native CPUID00H to the guest.
+	 */
+	if (func0_index > first_empty_index) {
+		e2[first_empty_index] = e2[func0_index];
+		memset(&e2[func0_index], 0, sizeof(struct kvm_cpuid_entry2));
+	}
+
+	return 0;
+}
+#endif /* __PKVM_HYP__ */

@@ -24,6 +24,7 @@
 #include <asm/time.h>
 #include <asm/pgalloc.h>
 #include <asm/irq.h>
+#include <asm/cpuid/api.h>
 #include <asm/delay.h>
 #include <asm/fixmap.h>
 #include <asm/apic.h>
@@ -34,6 +35,7 @@
 #include <asm/io_bitmap.h>
 #include <asm/gsseg.h>
 #include <asm/msr.h>
+#include <asm/pci_x86.h>
 
 /* stub always returning 0. */
 DEFINE_ASM_FUNC(paravirt_ret0, "xor %eax,%eax", .entry.text);
@@ -45,6 +47,11 @@ void __init default_banner(void)
 }
 
 #ifdef CONFIG_PARAVIRT_XXL
+unsigned long pv_native_save_fl(void);
+void pv_native_irq_disable(void);
+void pv_native_irq_enable(void);
+unsigned long pv_native_read_cr2(void);
+
 DEFINE_ASM_FUNC(_paravirt_ident_64, "mov %rdi, %rax", .text);
 DEFINE_ASM_FUNC(pv_native_save_fl, "pushf; pop %rax", .noinstr.text);
 DEFINE_ASM_FUNC(pv_native_irq_disable, "cli", .noinstr.text);
@@ -52,29 +59,7 @@ DEFINE_ASM_FUNC(pv_native_irq_enable, "sti", .noinstr.text);
 DEFINE_ASM_FUNC(pv_native_read_cr2, "mov %cr2, %rax", .noinstr.text);
 #endif
 
-DEFINE_STATIC_KEY_FALSE(virt_spin_lock_key);
-
-void __init native_pv_lock_init(void)
-{
-	if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
-		static_branch_enable(&virt_spin_lock_key);
-}
-
-struct static_key paravirt_steal_enabled;
-struct static_key paravirt_steal_rq_enabled;
-
-static u64 native_steal_clock(int cpu)
-{
-	return 0;
-}
-
-DEFINE_STATIC_CALL(pv_steal_clock, native_steal_clock);
-DEFINE_STATIC_CALL(pv_sched_clock, native_sched_clock);
-
-void paravirt_set_sched_clock(u64 (*func)(void))
-{
-	static_call_update(pv_sched_clock, func);
-}
+DEFINE_STATIC_KEY_FALSE(pv_mmio);
 
 static noinstr void pv_native_safe_halt(void)
 {
@@ -113,6 +98,7 @@ struct pv_info pv_info = {
 #ifdef CONFIG_PARAVIRT_XXL
 	.extra_user_64bit_cs = __USER_CS,
 #endif
+	.io_delay = true,
 };
 
 /* 64-bit pagetable entries */
@@ -120,8 +106,6 @@ struct pv_info pv_info = {
 
 struct paravirt_patch_template pv_ops = {
 	/* Cpu ops. */
-	.cpu.io_delay		= native_io_delay,
-
 #ifdef CONFIG_PARAVIRT_XXL
 	.cpu.cpuid		= native_cpuid,
 	.cpu.get_debugreg	= pv_native_get_debugreg,
@@ -224,27 +208,34 @@ struct paravirt_patch_template pv_ops = {
 
 	.mmu.enter_mmap		= paravirt_nop,
 
-	.mmu.lazy_mode = {
-		.enter		= paravirt_nop,
-		.leave		= paravirt_nop,
-		.flush		= paravirt_nop,
-	},
+	.mmu.lazy_mode_flush	= paravirt_nop,
 
 	.mmu.set_fixmap		= native_set_fixmap,
 #endif /* CONFIG_PARAVIRT_XXL */
-
-#if defined(CONFIG_PARAVIRT_SPINLOCKS)
-	/* Lock ops. */
-#ifdef CONFIG_SMP
-	.lock.queued_spin_lock_slowpath	= native_queued_spin_lock_slowpath,
-	.lock.queued_spin_unlock	=
-				PV_CALLEE_SAVE(__native_queued_spin_unlock),
-	.lock.wait			= paravirt_nop,
-	.lock.kick			= paravirt_nop,
-	.lock.vcpu_is_preempted		=
-				PV_CALLEE_SAVE(__native_vcpu_is_preempted),
-#endif /* SMP */
+	.mmio.raw_readb			= raw_readb,
+	.mmio.raw_readw			= raw_readw,
+	.mmio.raw_readl			= raw_readl,
+	.mmio.raw_readb_relaxed		= raw_readb_relaxed,
+	.mmio.raw_readw_relaxed		= raw_readw_relaxed,
+	.mmio.raw_readl_relaxed		= raw_readl_relaxed,
+	.mmio.raw_writeb		= raw_writeb,
+	.mmio.raw_writew		= raw_writew,
+	.mmio.raw_writel		= raw_writel,
+	.mmio.raw_writeb_relaxed	= raw_writeb_relaxed,
+	.mmio.raw_writew_relaxed	= raw_writew_relaxed,
+	.mmio.raw_writel_relaxed	= raw_writel_relaxed,
+#ifdef CONFIG_X86_64
+	.mmio.raw_readq			= raw_readq,
+	.mmio.raw_readq_relaxed		= raw_readq_relaxed,
+	.mmio.raw_writeq		= raw_writeq,
+	.mmio.raw_writeq_relaxed	= raw_writeq_relaxed,
 #endif
+	.mmio.pci_mmcfg_readb		= pci_mmcfg_readb,
+	.mmio.pci_mmcfg_readw		= pci_mmcfg_readw,
+	.mmio.pci_mmcfg_readl		= pci_mmcfg_readl,
+	.mmio.pci_mmcfg_writeb		= pci_mmcfg_writeb,
+	.mmio.pci_mmcfg_writew		= pci_mmcfg_writew,
+	.mmio.pci_mmcfg_writel		= pci_mmcfg_writel,
 };
 
 #ifdef CONFIG_PARAVIRT_XXL
@@ -252,4 +243,5 @@ NOKPROBE_SYMBOL(native_load_idt);
 #endif
 
 EXPORT_SYMBOL(pv_ops);
+EXPORT_SYMBOL(pv_mmio);
 EXPORT_SYMBOL_GPL(pv_info);

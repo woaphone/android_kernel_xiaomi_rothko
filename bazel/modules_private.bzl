@@ -18,7 +18,7 @@ _COMMON_GKI_MODULES_LIST = [
     "drivers/bluetooth/hci_uart.ko",
     "drivers/char/virtio_console.ko",
     "drivers/gnss/gnss.ko",
-    "drivers/misc/vcpu_stall_detector.ko",
+    "drivers/misc/open-dice.ko",
     "drivers/net/can/dev/can-dev.ko",
     "drivers/net/can/slcan/slcan.ko",
     "drivers/net/can/vcan.ko",
@@ -42,7 +42,6 @@ _COMMON_GKI_MODULES_LIST = [
     "drivers/net/usb/rtl8150.ko",
     "drivers/net/usb/usbnet.ko",
     "drivers/net/wwan/wwan.ko",
-    "drivers/power/sequencing/pwrseq-core.ko",
     "drivers/pps/pps_core.ko",
     "drivers/ptp/ptp.ko",
     "drivers/thunderbolt/thunderbolt.ko",
@@ -54,6 +53,7 @@ _COMMON_GKI_MODULES_LIST = [
     "drivers/virtio/virtio_pci.ko",
     "drivers/virtio/virtio_pci_legacy_dev.ko",
     "drivers/virtio/virtio_pci_modern_dev.ko",
+    "fs/incfs/incrementalfs.ko",
     "fs/netfs/netfs.ko",
     "kernel/kheaders.ko",
     "lib/crc/crc-ccitt.ko",
@@ -80,40 +80,48 @@ _COMMON_GKI_MODULES_LIST = [
     "net/ieee802154/6lowpan/ieee802154_6lowpan.ko",
     "net/ieee802154/ieee802154.ko",
     "net/ieee802154/ieee802154_socket.ko",
+    "net/ipv4/tcp_bbr.ko",
     "net/l2tp/l2tp_core.ko",
     "net/l2tp/l2tp_ppp.ko",
+    "net/mac80211/mac80211.ko",
     "net/mac802154/mac802154.ko",
     "net/nfc/nfc.ko",
     "net/rfkill/rfkill.ko",
     "net/tipc/tipc.ko",
     "net/tipc/tipc_diag.ko",
-    "net/tls/tls.ko",
     "net/vmw_vsock/vmw_vsock_virtio_transport.ko",
+    "net/wireless/cfg80211.ko",
 ]
 
-# Deprecated - Use `get_gki_modules_list` function instead.
-COMMON_GKI_MODULES_LIST = _COMMON_GKI_MODULES_LIST
+_RUST_GKI_MODULES_LIST = [
+]
 
 _ARM_GKI_MODULES_LIST = [
     # keep sorted
-    "drivers/ptp/ptp_kvm.ko",
+    "drivers/misc/vcpu_stall_detector.ko",
 ]
 
 _ARM64_GKI_MODULES_LIST = [
     # keep sorted
+    "drivers/android/wonder/wonder.ko",
     "drivers/char/hw_random/cctrng.ko",
-    "drivers/misc/open-dice.ko",
-    "drivers/ptp/ptp_kvm.ko",
+    "drivers/gpio/gpio-shared-proxy.ko",
+    "drivers/hwtracing/coresight/coresight.ko",
+    "drivers/hwtracing/coresight/coresight-etm4x.ko",
+    "drivers/hwtracing/coresight/coresight-funnel.ko",
+    "drivers/hwtracing/coresight/coresight-replicator.ko",
+    "drivers/hwtracing/coresight/coresight-trbe.ko",
+    "drivers/misc/vcpu_stall_detector.ko",
 ]
 
 _X86_GKI_MODULES_LIST = [
     # keep sorted
-    "drivers/ptp/ptp_kvm.ko",
+    "drivers/power/sequencing/pwrseq-core.ko",
 ]
 
 _X86_64_GKI_MODULES_LIST = [
     # keep sorted
-    "drivers/ptp/ptp_kvm.ko",
+    "drivers/power/sequencing/pwrseq-core.ko",
 ]
 
 def _apply(map_each, lst):
@@ -174,9 +182,15 @@ def get_gki_modules_list(arch = None, map_each = None):
         list comprehension); instead, use the |map_each| argument.
     """
 
-    return select({
-        "//conditions:default": _get_gki_modules_list_minus_select(arch, map_each),
+    ret = _get_gki_modules_list_minus_select(arch, map_each)
+
+    # CONFIG_RUST depends on !CONFIG_KASAN_SW_TAGS
+    ret += select({
+        "//build/kernel/kleaf:kasan_sw_tags_is_true": [],
+        "//conditions:default": _apply(map_each, _RUST_GKI_MODULES_LIST),
     })
+
+    return ret
 
 # buildifier: disable=unnamed-macro
 def get_gki_modules_superset(arch = None, map_each = None):
@@ -195,7 +209,8 @@ def get_gki_modules_superset(arch = None, map_each = None):
     Returns:
         A list that contains the superset of GKI modules for the given |arch|.
     """
-    return _get_gki_modules_list_minus_select(arch, map_each)
+    return _get_gki_modules_list_minus_select(arch, map_each) + \
+           _apply(map_each, _RUST_GKI_MODULES_LIST)
 
 _KUNIT_FRAMEWORK_MODULES = [
     "lib/kunit/kunit.ko",
@@ -204,18 +219,36 @@ _KUNIT_FRAMEWORK_MODULES = [
 # Modules defined by tools/testing/kunit/configs/android/kunit_defconfig
 _KUNIT_COMMON_MODULES_LIST = [
     # keep sorted
-    "drivers/android/tests/binder_alloc_kunit.ko",
     "drivers/base/regmap/regmap-kunit.ko",
     "drivers/base/regmap/regmap-ram.ko",
     "drivers/base/regmap/regmap-raw-ram.ko",
     "drivers/hid/hid-uclogic-test.ko",
     "drivers/iio/test/iio-test-format.ko",
     "drivers/input/tests/input_test.ko",
-    "drivers/of/of_kunit_helpers.ko",
     "drivers/rtc/test_rtc_lib.ko",
-    "fs/ext4/ext4-inode-test.ko",
+    "fs/ext4/ext4-test.ko",
     "fs/fat/fat_test.ko",
+    "kernel/irq/refcount_interrupt_test.ko",
     "kernel/time/time_test.ko",
+    "lib/crc/tests/crc_kunit.ko",
+    "lib/crypto/tests/aes_cbc_macs_kunit.ko",
+    "lib/crypto/tests/aes_ccm_kunit.ko",
+    "lib/crypto/tests/aes_gcm_kunit.ko",
+    "lib/crypto/tests/blake2b_kunit.ko",
+    "lib/crypto/tests/blake2s_kunit.ko",
+    "lib/crypto/tests/chacha20poly1305_kunit.ko",
+    "lib/crypto/tests/curve25519_kunit.ko",
+    "lib/crypto/tests/ghash_kunit.ko",
+    "lib/crypto/tests/md5_kunit.ko",
+    "lib/crypto/tests/nh_kunit.ko",
+    "lib/crypto/tests/poly1305_kunit.ko",
+    "lib/crypto/tests/polyval_kunit.ko",
+    "lib/crypto/tests/sha1_kunit.ko",
+    "lib/crypto/tests/sha224_kunit.ko",
+    "lib/crypto/tests/sha256_kunit.ko",
+    "lib/crypto/tests/sha384_kunit.ko",
+    "lib/crypto/tests/sha512_kunit.ko",
+    "lib/kunit/backtrace-suppression-test.ko",
     "lib/kunit/kunit-example-test.ko",
     "lib/kunit/kunit-test.ko",
     "lib/kunit/platform-test.ko",
@@ -230,6 +263,18 @@ _KUNIT_CLK_MODULES_LIST = [
     "drivers/clk/clk-gate_test.ko",
     "drivers/clk/clk-test.ko",
     "drivers/clk/clk_kunit_helpers.ko",
+]
+
+# KUnit modules that depend on OF
+_KUNIT_OF_MODULES_LIST = [
+    # keep sorted
+    "drivers/of/of_kunit_helpers.ko",
+]
+
+# KUnit modules that depend on RUST && 64BIT
+_KUNIT_RUST_MODULES_LIST = [
+    # keep sorted
+    "drivers/android/tests/wrapfd_kunit.ko",
 ]
 
 def _get_kunit_modules_list_minus_select(arch, map_each):
@@ -251,13 +296,13 @@ def _get_kunit_modules_list_minus_select(arch, map_each):
 
     kunit_modules_list = _KUNIT_FRAMEWORK_MODULES + _KUNIT_COMMON_MODULES_LIST
     if arch == "arm":
-        kunit_modules_list += _KUNIT_CLK_MODULES_LIST
+        kunit_modules_list += _KUNIT_CLK_MODULES_LIST + _KUNIT_OF_MODULES_LIST
     elif arch == "arm64":
-        kunit_modules_list += _KUNIT_CLK_MODULES_LIST
+        kunit_modules_list += _KUNIT_CLK_MODULES_LIST + _KUNIT_OF_MODULES_LIST + _KUNIT_RUST_MODULES_LIST
     elif arch == "i386":
         kunit_modules_list.append("drivers/clk/clk_kunit_helpers.ko")
     elif arch == "x86_64":
-        kunit_modules_list.append("drivers/clk/clk_kunit_helpers.ko")
+        kunit_modules_list += ["drivers/clk/clk_kunit_helpers.ko"] + _KUNIT_RUST_MODULES_LIST
 
     return _apply(map_each, kunit_modules_list)
 
@@ -298,7 +343,14 @@ def get_kunit_modules_superset(arch = None, map_each = None):
     """
     return _get_kunit_modules_list_minus_select(arch, map_each)
 
-_COMMON_UNPROTECTED_MODULES_LIST = []
+_COMMON_UNPROTECTED_MODULES_LIST = [
+    # keep sorted
+    "drivers/hwtracing/coresight/coresight.ko",
+    "drivers/hwtracing/coresight/coresight-etm4x.ko",
+    "drivers/hwtracing/coresight/coresight-funnel.ko",
+    "drivers/hwtracing/coresight/coresight-replicator.ko",
+    "drivers/hwtracing/coresight/coresight-trbe.ko",
+]
 
 # buildifier: disable=unused-variable
 def get_gki_unprotected_modules_list(arch = None):

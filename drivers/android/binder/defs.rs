@@ -4,6 +4,8 @@
 
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
+use core::ptr;
+
 use kernel::{
     transmute::{AsBytes, FromBytes},
     uapi::{self, *},
@@ -65,8 +67,16 @@ pub_no_prefix!(
 );
 
 pub_no_prefix!(
+    flat_binder_object_shifts_,
+    FLAT_BINDER_FLAG_SCHED_POLICY_SHIFT
+);
+
+pub_no_prefix!(
     flat_binder_object_flags_,
     FLAT_BINDER_FLAG_ACCEPTS_FDS,
+    FLAT_BINDER_FLAG_INHERIT_RT,
+    FLAT_BINDER_FLAG_PRIORITY_MASK,
+    FLAT_BINDER_FLAG_SCHED_POLICY_MASK,
     FLAT_BINDER_FLAG_TXN_SECURITY_CTX
 );
 
@@ -146,7 +156,7 @@ decl_wrapper!(ExtendedError, uapi::binder_extended_error);
 impl BinderVersion {
     pub(crate) fn current() -> Self {
         Self(MaybeUninit::new(uapi::binder_version {
-            protocol_version: BINDER_CURRENT_PROTOCOL_VERSION as _,
+            protocol_version: BINDER_CURRENT_PROTOCOL_VERSION as i32,
         }))
     }
 }
@@ -165,8 +175,8 @@ impl BinderTransactionDataSecctx {
     pub(crate) fn tr_data(&mut self) -> &mut BinderTransactionData {
         // SAFETY: Transparent wrapper is safe to transmute.
         unsafe {
-            &mut *(&mut self.transaction_data as *mut uapi::binder_transaction_data
-                as *mut BinderTransactionData)
+            &mut *(ptr::from_mut::<uapi::binder_transaction_data>(&mut self.transaction_data)
+                .cast::<BinderTransactionData>())
         }
     }
 }

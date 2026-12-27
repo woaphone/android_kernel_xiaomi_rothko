@@ -13,49 +13,29 @@
 #include <linux/memfd.h>
 #include <linux/uaccess.h>
 
-#include "memfd-ashmem-shim.h"
-#include "memfd-ashmem-shim-internal.h"
+#include "../drivers/staging/android/ashmem.h"
 
 /* memfd file names all start with memfd: */
 #define MEMFD_PREFIX "memfd:"
 #define MEMFD_PREFIX_LEN (sizeof(MEMFD_PREFIX) - 1)
 
-static const char *get_memfd_name(struct file *file)
-{
-	/* This pointer is always valid, so no need to check if it's NULL. */
-	const char *file_name = file->f_path.dentry->d_name.name;
-
-	if (file_name != strstr(file_name, MEMFD_PREFIX))
-		return NULL;
-
-	return file_name;
-}
-
 static long get_name(struct file *file, void __user *name)
 {
-	const char *file_name = get_memfd_name(file);
-	size_t len;
+	struct name_snapshot snapshot;
+	/* ASHMEM_NAME_LEN is larger than the max length for memfd names so this is enough space. */
+	char file_name[ASHMEM_NAME_LEN];
+	ssize_t count;
+	unsigned int offset = 0;
 
-	if (!file_name)
-		return -EINVAL;
-
-	/* Strip MEMFD_PREFIX to retain compatibility with ashmem driver. */
-	file_name = &file_name[MEMFD_PREFIX_LEN];
-
-	/*
-	 * The expectation is that the user provided buffer is ASHMEM_NAME_LEN in size, which is
-	 * larger than the maximum size of a name for a memfd buffer, so the name should always fit
-	 * within the given buffer.
-	 *
-	 * However, we should ensure that the string will indeed fit in the user provided buffer.
-	 *
-	 * Add 1 to the copy size to account for the NUL terminator
-	 */
-	len = strlen(file_name) + 1;
-	if (len > ASHMEM_NAME_LEN)
-		return -EINVAL;
-
-	return copy_to_user(name, file_name, len) ? -EFAULT : 0;
+	take_dentry_name_snapshot(&snapshot, file->f_path.dentry);
+	/* Strip MEMFD_PREFIX to retain compatibility with ashmem driver if this is a memfd. */
+	if (!strncmp(snapshot.name.name, MEMFD_PREFIX, MEMFD_PREFIX_LEN))
+		offset = MEMFD_PREFIX_LEN;
+	count = strscpy(file_name, snapshot.name.name + offset);
+	release_dentry_name_snapshot(&snapshot);
+	/* Return the truncated name and NUL terminating byte if the original name was too big. */
+	count = count == -E2BIG ? ASHMEM_NAME_LEN : count + 1;
+	return copy_to_user(name, file_name, count) ? -EFAULT : 0;
 }
 
 static long get_prot_mask(struct file *file)
@@ -110,7 +90,7 @@ static long set_prot_mask(struct file *file, unsigned long prot)
 }
 
 /*
- * memfd_ashmem_shim_ioctl - ioctl handler for ashmem commands
+ * ashmem_memfd_ioctl - ioctl handler for ashmem commands
  * @file: The shmem file.
  * @cmd: The ioctl command.
  * @arg: The argument for the ioctl command.
@@ -121,10 +101,21 @@ static long set_prot_mask(struct file *file, unsigned long prot)
  * The ioctl handler attempts to retain as much compatibility with the ashmem
  * driver as possible.
  */
-long memfd_ashmem_shim_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+long ashmem_memfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	long ret = -ENOTTY;
 	unsigned long inode_nr;
+
+#ifdef CONFIG_COMPAT
+	if (cmd == COMPAT_ASHMEM_SET_SIZE) {
+		cmd = ASHMEM_SET_SIZE;
+	} else if (cmd == COMPAT_ASHMEM_SET_PROT_MASK) {
+		cmd = ASHMEM_SET_PROT_MASK;
+	} else if (cmd == COMPAT_ASHMEM_GET_FILE_ID) {
+		inode_nr = file_inode(file)->i_ino;
+		return put_user(inode_nr, (compat_uptr_t __user *)compat_ptr(arg)) ? -EFAULT : 0;
+	}
+#endif
 
 	switch (cmd) {
 	/*
@@ -199,15 +190,3 @@ long memfd_ashmem_shim_ioctl(struct file *file, unsigned int cmd, unsigned long 
 
 	return ret;
 }
-
-#ifdef CONFIG_COMPAT
-long memfd_ashmem_shim_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	if (cmd == COMPAT_ASHMEM_SET_SIZE)
-		cmd = ASHMEM_SET_SIZE;
-	else if (cmd == COMPAT_ASHMEM_SET_PROT_MASK)
-		cmd = ASHMEM_SET_PROT_MASK;
-
-	return memfd_ashmem_shim_ioctl(file, cmd, arg);
-}
-#endif

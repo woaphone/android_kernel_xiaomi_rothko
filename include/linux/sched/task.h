@@ -31,6 +31,7 @@ struct kernel_clone_args {
 	u32 io_thread:1;
 	u32 user_worker:1;
 	u32 no_files:1;
+	u32 umh:1;
 	unsigned long stack;
 	unsigned long stack_size;
 	unsigned long tls;
@@ -57,9 +58,6 @@ extern spinlock_t mmlist_lock;
 
 extern union thread_union init_thread_union;
 extern struct task_struct init_task;
-#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
-extern u64 vendor_data_pad[CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX / sizeof(u64)];
-#endif
 
 extern int lockdep_tasklist_lock_is_held(void);
 
@@ -163,6 +161,7 @@ static inline void put_task_struct(struct task_struct *t)
 }
 
 DEFINE_FREE(put_task, struct task_struct *, if (_T) put_task_struct(_T))
+DEFINE_GUARD(get_task, struct task_struct *, get_task_struct(_T), put_task_struct(_T))
 
 static inline void put_task_struct_many(struct task_struct *t, int nr)
 {
@@ -217,34 +216,19 @@ static inline struct vm_struct *task_stack_vm_area(const struct task_struct *t)
  * write_lock_irq(&tasklist_lock), neither inside nor outside.
  */
 static inline void task_lock(struct task_struct *p)
+	__acquires(&p->alloc_lock)
 {
 	spin_lock(&p->alloc_lock);
 }
 
 static inline void task_unlock(struct task_struct *p)
+	__releases(&p->alloc_lock)
 {
 	spin_unlock(&p->alloc_lock);
 }
 
-DEFINE_GUARD(task_lock, struct task_struct *, task_lock(_T), task_unlock(_T))
-
-#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
-static inline void *android_task_vendor_data(struct task_struct *p)
-{
-	if (p == &init_task)
-		return &vendor_data_pad[0];
-
-	return p + 1;
-}
-
-static inline void android_init_dynamic_vendor_data(struct task_struct *p)
-{
-	if (arch_task_struct_size > sizeof(struct task_struct))
-		memset((void *)android_task_vendor_data(p), 0x0,
-		       arch_task_struct_size - sizeof(struct task_struct));
-}
-#else /* !CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE */
-static inline void android_init_dynamic_vendor_data(struct task_struct *p) {}
-#endif /* CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE */
+DEFINE_LOCK_GUARD_1(task_lock, struct task_struct, task_lock(_T->lock), task_unlock(_T->lock))
+DECLARE_LOCK_GUARD_1_ATTRS(task_lock, __acquires(&_T->alloc_lock), __releases(&(*(struct task_struct **)_T)->alloc_lock))
+#define class_task_lock_constructor(_T) WITH_LOCK_GUARD_1_ATTRS(task_lock, _T)
 
 #endif /* _LINUX_SCHED_TASK_H */

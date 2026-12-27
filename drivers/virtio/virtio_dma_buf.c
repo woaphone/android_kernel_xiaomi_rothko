@@ -14,7 +14,7 @@
  *	struct embedded in a virtio_dma_buf_ops.
  *
  * This wraps dma_buf_export() to allow virtio drivers to create a dma-buf
- * for an virtio exported object that can be queried by other virtio drivers
+ * for a virtio exported object that can be queried by other virtio drivers
  * for the object's UUID.
  */
 struct dma_buf *virtio_dma_buf_export
@@ -25,13 +25,10 @@ struct dma_buf *virtio_dma_buf_export
 			     const struct virtio_dma_buf_ops, ops);
 
 	if (!exp_info->ops ||
+	    exp_info->ops->attach != &virtio_dma_buf_attach ||
 	    !virtio_ops->get_uuid) {
 		return ERR_PTR(-EINVAL);
 	}
-
-	if (!(IS_ENABLED(CONFIG_CFI) && IS_ENABLED(CONFIG_MODULES)) &&
-	    exp_info->ops->attach != &virtio_dma_buf_attach)
-		return ERR_PTR(-EINVAL);
 
 	return dma_buf_export(exp_info);
 }
@@ -65,9 +62,6 @@ EXPORT_SYMBOL(virtio_dma_buf_attach);
  */
 bool is_virtio_dma_buf(struct dma_buf *dma_buf)
 {
-	if (IS_ENABLED(CONFIG_CFI) && IS_ENABLED(CONFIG_MODULES))
-		return true;
-
 	return dma_buf->ops->attach == &virtio_dma_buf_attach;
 }
 EXPORT_SYMBOL(is_virtio_dma_buf);

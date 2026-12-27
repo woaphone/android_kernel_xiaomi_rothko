@@ -25,7 +25,7 @@ extern __always_inline unsigned long native_save_fl(void)
 	 */
 	asm volatile("# __raw_save_flags\n\t"
 		     "pushf ; pop %0"
-		     : "=rm" (flags)
+		     : ASM_OUTPUT_RM (flags)
 		     : /* no input */
 		     : "memory");
 
@@ -34,12 +34,30 @@ extern __always_inline unsigned long native_save_fl(void)
 
 static __always_inline void native_irq_disable(void)
 {
+#ifndef __PKVM_HYP__
 	asm volatile("cli": : :"memory");
+#else
+	/*
+	 * The pKVM hypervisor always runs in the IRQ disabled context. So the
+	 * irq should not be disabled again and this function should not be
+	 * called. Warn on in case it is accidentally called.
+	 */
+	WARN_ON_ONCE(1);
+#endif
 }
 
 static __always_inline void native_irq_enable(void)
 {
+#ifndef __PKVM_HYP__
 	asm volatile("sti": : :"memory");
+#else
+	/*
+	 * The pKVM hypervisor always runs in the IRQ disabled context. So the
+	 * irq should not be enabled and this function should not be called.
+	 * Warn on in case it is accidentally called.
+	 */
+	WARN_ON_ONCE(1);
+#endif
 }
 
 static __always_inline void native_safe_halt(void)
@@ -77,7 +95,7 @@ static __always_inline void native_local_irq_restore(unsigned long flags)
 #endif
 
 #ifndef CONFIG_PARAVIRT
-#ifndef __ASSEMBLY__
+#ifndef __ASSEMBLER__
 /*
  * Used in the idle loop; sti takes one instruction cycle
  * to complete:
@@ -95,12 +113,12 @@ static __always_inline void halt(void)
 {
 	native_halt();
 }
-#endif /* __ASSEMBLY__ */
+#endif /* __ASSEMBLER__ */
+#else
+#include <asm/paravirt.h>
 #endif /* CONFIG_PARAVIRT */
 
-#ifdef CONFIG_PARAVIRT_XXL
-#include <asm/paravirt.h>
-#else
+#ifndef CONFIG_PARAVIRT_XXL
 #ifndef __ASSEMBLER__
 #include <linux/types.h>
 

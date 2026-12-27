@@ -12,6 +12,13 @@
 
 #include <net/cls_cgroup.h>
 #include <net/sock.h>
+#include <trace/hooks/net.h>
+
+void _trace_android_vh_task_get_classid(const struct sk_buff *skb, u32 *classid)
+{
+	trace_android_vh_task_get_classid(skb, classid);
+}
+EXPORT_SYMBOL_GPL(_trace_android_vh_task_get_classid);
 
 static inline struct cgroup_cls_state *css_cls_state(struct cgroup_subsys_state *css)
 {
@@ -32,7 +39,7 @@ cgrp_css_alloc(struct cgroup_subsys_state *parent_css)
 {
 	struct cgroup_cls_state *cs;
 
-	cs = kzalloc(sizeof(*cs), GFP_KERNEL);
+	cs = kzalloc_obj(*cs);
 	if (!cs)
 		return ERR_PTR(-ENOMEM);
 
@@ -93,7 +100,7 @@ static void update_classid_task(struct task_struct *p, u32 classid)
 	/* Only update the leader task, when many threads in this task,
 	 * so it can avoid the useless traversal.
 	 */
-	if (p != p->group_leader)
+	if (!thread_group_leader(p))
 		return;
 
 	do {

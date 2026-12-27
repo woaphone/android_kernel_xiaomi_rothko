@@ -8,14 +8,13 @@
 
 # Main reviewers
 adelva@google.com
+cmllamas@google.com
 gprocida@google.com
 isaacmanjarres@google.com
 joneslee@google.com
 jstultz@google.com
 maennich@google.com
-saravanak@google.com
 surenb@google.com
-vmartensson@google.com
 tkjos@google.com
 willdeacon@google.com
 willmcvicker@google.com
@@ -26,8 +25,11 @@ szuweilin@google.com #{LAST_RESORT_SUGGESTION}
 
 # Backup
 kiyoungkim@google.com #{LAST_RESORT_SUGGESTION}
-malchev@google.com #{LAST_RESORT_SUGGESTION}
 sspatil@google.com #{LAST_RESORT_SUGGESTION}
+
+# Extended Android Kernel team (pKVM on x86)
+dmaluka@google.com #{LAST_RESORT_SUGGESTION}
+jaszczyk@google.com #{LAST_RESORT_SUGGESTION}
 
 # Give DrNo Exceptions to TEST_MAPPING or test xml configs
 per-file */TEST_MAPPING = *
