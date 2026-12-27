@@ -1756,40 +1756,72 @@ static irqreturn_t arm_smmu_gerror_handler(int irq, void *dev)
 	return IRQ_HANDLED;
 }
 
+/* Private to a single IRQ registration, not part of the exported SMMU types. */
+struct arm_smmu_combined_irq {
+	struct arm_smmu_device *smmu;
+	int hard_err;
+	bool retry_pm;
+};
+
+static void arm_smmu_combined_irq_dispatch(int irq, struct arm_smmu_device *smmu)
+{
+	arm_smmu_gerror_handler(irq, smmu);
+	if (smmu->impl && smmu->impl->smmu_irq_handler)
+		smmu->impl->smmu_irq_handler(irq, smmu);
+}
+
 static irqreturn_t arm_smmu_combined_irq_thread(int irq, void *dev)
 {
-	struct arm_smmu_device *smmu = dev;
-	int ret;
+	struct arm_smmu_combined_irq *ctx = dev;
+	struct arm_smmu_device *smmu = ctx->smmu;
+	int hard_err = READ_ONCE(ctx->hard_err);
+	int first, ret;
 
-	ret = arm_smmu_rpm_get(smmu);
+	first = arm_smmu_rpm_get(smmu);
+	ret = first;
+	/*
+	 * A combined edge need not recur if power was unavailable. Allow
+	 * one short, sleepable retry on MT6989 MM only. Firmware failures
+	 * can map to -EIO; never infer register accessibility from errno.
+	 */
+	if (ctx->retry_pm && (first == -EIO || first == -EAGAIN || first == -EBUSY)) {
+		usleep_range(50, 100);
+		ret = arm_smmu_rpm_get(smmu);
+	}
 	if (ret) {
-		dev_info(smmu->dev, "[%s] power_status:%d\n", __func__, ret);
+		dev_info(smmu->dev, "[%s] power_status:%d hard:%d thread:%d\n",
+			 __func__, ret, hard_err, first);
 		return IRQ_HANDLED;
 	}
 
-	arm_smmu_evtq_thread(irq, dev);
+	/* Only service GERROR and the wrapper if the primary skipped them. */
+	if (hard_err)
+		arm_smmu_combined_irq_dispatch(irq, smmu);
+	arm_smmu_evtq_thread(irq, smmu);
 	if (smmu->features & ARM_SMMU_FEAT_PRI)
-		arm_smmu_priq_thread(irq, dev);
+		arm_smmu_priq_thread(irq, smmu);
 
 	arm_smmu_rpm_put(smmu);
+	if (hard_err || first)
+		dev_info_ratelimited(smmu->dev, "combined IRQ serviced after PM error: hard:%d thread:%d\n",
+				     hard_err, first);
 
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t arm_smmu_combined_irq_handler(int irq, void *dev)
 {
-	struct arm_smmu_device *smmu = dev;
+	struct arm_smmu_combined_irq *ctx = dev;
+	struct arm_smmu_device *smmu = ctx->smmu;
 	int ret;
 
 	ret = arm_smmu_rpm_get(smmu);
+	/* IRQF_ONESHOT keeps this line masked until the thread finishes. */
+	WRITE_ONCE(ctx->hard_err, ret);
 	if (ret)
 		return IRQ_WAKE_THREAD;
 
-	arm_smmu_gerror_handler(irq, dev);
-
-	if (smmu->impl && smmu->impl->smmu_irq_handler)
-		smmu->impl->smmu_irq_handler(irq, dev);
-
+	arm_smmu_combined_irq_dispatch(irq, smmu);
 	arm_smmu_rpm_put(smmu);
 
 	return IRQ_WAKE_THREAD;
@@ -3529,9 +3561,46 @@ static void arm_smmu_setup_unique_irqs(struct arm_smmu_device *smmu)
 	}
 }
 
+static void arm_smmu_release_combined_irq(struct device *dev, void *res)
+{
+	struct arm_smmu_combined_irq *ctx = res;
+	struct arm_smmu_device *smmu = ctx->smmu;
+
+	/* Drain both handlers before stopping the timer they can arm. */
+	free_irq(smmu->combined_irq, ctx);
+	if (smmu->impl)
+		mtk_smmu_irq_stop(smmu);
+}
+
+static int arm_smmu_request_combined_irq(struct arm_smmu_device *smmu)
+{
+	struct device *dev = smmu->dev;
+	struct arm_smmu_combined_irq *ctx;
+	int ret;
+
+	/* A deferred first attach may retry reset after IRQ registration. */
+	if (devres_find(dev, arm_smmu_release_combined_irq, NULL, NULL))
+		return 0;
+
+	ctx = devres_alloc(arm_smmu_release_combined_irq, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->smmu = smmu;
+	ctx->retry_pm = of_device_is_compatible(dev->of_node, "mediatek,mt6989-mm-smmu");
+	ret = request_threaded_irq(smmu->combined_irq, arm_smmu_combined_irq_handler,
+				   arm_smmu_combined_irq_thread, IRQF_ONESHOT,
+				   "arm-smmu-v3-combined-irq", ctx);
+	if (ret) {
+		devres_free(ctx);
+		return ret;
+	}
+	devres_add(dev, ctx);
+	return 0;
+}
+
 static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu)
 {
-	int ret, irq;
+	int ret;
 	u32 irqen_flags = IRQ_CTRL_EVTQ_IRQEN | IRQ_CTRL_GERROR_IRQEN;
 
 	/* Disable IRQs first */
@@ -3546,21 +3615,20 @@ static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu)
 		return 0;
 	}
 
-	irq = smmu->combined_irq;
-	if (irq) {
-		/*
-		 * Cavium ThunderX2 implementation doesn't support unique irq
-		 * lines. Use a single irq line for all the SMMUv3 interrupts.
-		 */
-		ret = devm_request_threaded_irq(smmu->dev, irq,
-					arm_smmu_combined_irq_handler,
-					arm_smmu_combined_irq_thread,
-					IRQF_ONESHOT,
-					"arm-smmu-v3-combined-irq", smmu);
-		if (ret < 0)
-			dev_warn(smmu->dev, "failed to enable combined irq\n");
-	} else
+	if (smmu->combined_irq) {
+		ret = arm_smmu_request_combined_irq(smmu);
+		if (ret) {
+			/* Reset has already enabled DMA to the queue buffers. */
+			arm_smmu_device_disable(smmu);
+			if (smmu->impl && smmu->impl->smmu_hw_deinit)
+				smmu->impl->smmu_hw_deinit(smmu);
+			iopf_queue_free(smmu->evtq.iopf);
+			smmu->evtq.iopf = NULL;
+			return dev_err_probe(smmu->dev, ret, "failed to request combined IRQ\n");
+		}
+	} else {
 		arm_smmu_setup_unique_irqs(smmu);
+	}
 
 	if (smmu->features & ARM_SMMU_FEAT_PRI)
 		irqen_flags |= IRQ_CTRL_PRIQ_IRQEN;
@@ -4207,6 +4275,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		/* Reset the device */
 		ret = arm_smmu_device_reset(smmu, bypass);
 		dev_info(smmu->dev, "[%s] device_reset:%d\n", __func__, ret);
+		if (ret)
+			goto out_runtime_put;
 
 		if (smmu->impl && smmu->impl->smmu_hw_sec_init) {
 			ret = smmu->impl->smmu_hw_sec_init(smmu);
@@ -4230,6 +4300,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	if (smmu->impl)
+		mtk_smmu_debug_register(smmu);
 	return 0;
 
 out_runtime_put:
@@ -4239,11 +4311,20 @@ out_runtime_put:
 	return ret;
 }
 
+static void arm_smmu_stop_combined_irq(struct arm_smmu_device *smmu)
+{
+	/* No matching resource if IRQs were disabled or never requested. */
+	devres_release(smmu->dev, arm_smmu_release_combined_irq, NULL, NULL);
+}
+
 static void arm_smmu_device_remove(struct platform_device *pdev)
 {
 	struct arm_smmu_device *smmu = platform_get_drvdata(pdev);
 	int ret = 0;
 
+	arm_smmu_stop_combined_irq(smmu);
+	if (smmu->impl)
+		mtk_smmu_debug_unregister(smmu);
 	iommu_device_unregister(&smmu->iommu);
 	iommu_device_sysfs_remove(&smmu->iommu);
 
@@ -4274,6 +4355,7 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
 		return;
 	}
 
+	arm_smmu_stop_combined_irq(smmu);
 	ret = arm_smmu_rpm_get(smmu);
 	if (ret) {
 		dev_info(smmu->dev, "[%s] power_status:%d\n", __func__, ret);
