@@ -93,6 +93,10 @@ jobs:
           test -x tools/bazel
           test -f MODULE.bazel
           git clone --depth=1 --no-checkout --branch "$BOARD_REF" "https://github.com/$GITHUB_REPOSITORY.git" common
+          # A shallow branch clone can miss the resolved commit after a new push.
+          if ! git -C common cat-file -e "$BOARD_SHA^{commit}" 2>/dev/null; then
+            git -C common fetch --no-tags --depth=1 origin "$BOARD_SHA"
+          fi
           git -C common checkout --detach "$BOARD_SHA"
           test "$(git -C common rev-parse HEAD)" = "$BOARD_SHA"
 

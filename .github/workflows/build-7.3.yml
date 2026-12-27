@@ -1,35 +1,416 @@
-name: Rothko 7.3 导入 Google ACK 基线
+name: Rothko 7.3 构建与上游更新
+run-name: Android 18 ACK 7.3 · ${{ github.event_name == 'schedule' && '检查更新' || '构建 KernelSU' }}
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '37 * * * *'
+
+concurrency:
+  group: rothko-android18-7-3
+  cancel-in-progress: false
+
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: android18-7.3-kg0
+  ROLL: rolling-7.3
+  ACK_URL: https://android.googlesource.com/kernel/common
+  ACK_REF: android18-7.3-lts
+  MANIFEST_URL: https://android.googlesource.com/kernel/manifest
+  MANIFEST_BRANCH: common-android18-7.3-lts
+  AK3_URL: https://github.com/osm0sis/AnyKernel3.git
+  AK3_SHA: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+
 jobs:
-  seed:
+  plan:
     if: github.ref == 'refs/heads/android17-6.18-kg6'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      start: ${{ steps.refs.outputs.start }}
+      ack: ${{ steps.refs.outputs.ack }}
+      tip: ${{ steps.refs.outputs.tip }}
+      base: ${{ steps.refs.outputs.base }}
+      update: ${{ steps.refs.outputs.update }}
+      manifest: ${{ steps.refs.outputs.manifest }}
+    steps:
+      - id: refs
+        name: 检查 Google ACK 和待审核更新
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          lookup() { git ls-remote --heads "$1" "refs/heads/$2" | cut -f1; }
+          marker() { gh api "$repo/contents/.rothko-ack?ref=$1" --jq .content | base64 -d; }
+          wait_next() { echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          base=$(lookup "$remote" "$BASE")
+          ack=$(lookup "$ACK_URL" "$ACK_REF")
+          [[ $base =~ ^[a-f0-9]{40}$ && $ack =~ ^[a-f0-9]{40}$ ]]
+          prior=$(marker "$base")
+          [[ $prior =~ ^[a-f0-9]{40}$ ]]
+          echo "$BASE $base · ACK $prior → $ack" >> "$GITHUB_STEP_SUMMARY"
+          start=$base tip='' update=false
+          if [[ $prior == "$ack" ]]; then
+            [[ $GITHUB_EVENT_NAME != schedule ]] || wait_next '已是最新版本。'
+          else
+            update=true
+            prs=$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$ROLL" --jq length)
+            [[ $prs == 0 ]] || wait_next '7.3 已有待审核的 PR。'
+            tip=$(lookup "$remote" "$ROLL")
+            if [[ -n $tip && $tip != "$base" ]]; then
+              status=$(gh api "$repo/compare/$base...$tip?per_page=1" --jq .status)
+              case "$status" in
+                ahead) start=$tip ;;
+                behind) start=$base ;;
+                *) echo '::error::7.3 更新分支已分叉，停止自动同步。'; exit 1 ;;
+              esac
+              if [[ $start == "$tip" && $GITHUB_EVENT_NAME == schedule && $GITHUB_RUN_ATTEMPT == 1 ]]; then
+                previous=$(marker "$tip")
+                [[ $previous != "$ack" ]] || wait_next '已尝试本版，等待下一版或手动重试。'
+              fi
+            fi
+          fi
+          manifest=$(lookup "$MANIFEST_URL" "$MANIFEST_BRANCH")
+          [[ $manifest =~ ^[a-f0-9]{40}$ ]]
+          printf '%s\n' "start=$start" "base=$base" "ack=$ack" "tip=$tip" "update=$update" "manifest=$manifest" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    needs: plan
+    if: needs.plan.outputs.start != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
-    env:
-      BRANCH: android18-7.3-kg0
-      ACK: eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7
+      pull-requests: read
+    outputs:
+      candidate: ${{ steps.sync.outputs.candidate }}
+      version: ${{ steps.sync.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 9592f280229ade39addedb401857d4593deabd04
-      - name: Import a pristine Android 18 ACK snapshot from Google
+          ref: ${{ needs.plan.outputs.start }}
+      - id: sync
+        name: 只同步 Android 18 的 7.3 KG0 增量
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ needs.plan.outputs.base }}
+          START: ${{ needs.plan.outputs.start }}
+          TIP: ${{ needs.plan.outputs.tip }}
+          ACK: ${{ needs.plan.outputs.ack }}
         run: |
           set -euo pipefail
-          test -z "$(git ls-remote --heads origin "refs/heads/$BRANCH")"
-          git fetch --no-tags --depth=1 https://android.googlesource.com/kernel/common "$ACK"
-          git show "$ACK:bazel/constants.scl" | grep -Fx 'BRANCH="android18-7.3"'
-          git show "$ACK:bazel/constants.scl" | grep -Fx 'KMI_GENERATION=0'
-          git diff --quiet HEAD "$ACK" -- .github .gitmodules
-          git diff --binary --no-renames HEAD "$ACK" | git apply --index --whitespace=nowarn
-          git diff --cached --quiet "$ACK"
-          git diff --cached --stat | tail -1
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -qm "Import Google android18-7.3-lts 7.3.6 ($ACK)"
-          test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$ACK^{tree}")"
-          test -z "$(git ls-remote --heads origin "refs/heads/$BRANCH")"
-          git push origin "HEAD:refs/heads/$BRANCH"
+          test "$(git rev-parse HEAD)" = "$START"
+          prior=$(cat .rothko-ack)
+          [[ $prior =~ ^[0-9a-f]{40}$ && $ACK =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 "$ACK_URL" "$prior"
+          if [[ $prior != "$ACK" ]]; then
+            since=$(git show -s --format=%ct "$prior")
+            git fetch --no-tags --shallow-since="@$((since - 172800))" "$ACK_URL" "$ACK"
+            git merge-base --is-ancestor "$prior" "$ACK" || { echo '::error::上游历史不连续'; exit 1; }
+            git diff --quiet "$prior" "$ACK" -- .github .rothko-ack .gitmodules || {
+              echo '::error::上游涉及自动化配置或子模块，请人工审核。'; exit 1
+            }
+            git diff --binary --no-renames "$prior" "$ACK" > "$RUNNER_TEMP/ack.patch"
+            if [[ -s $RUNNER_TEMP/ack.patch ]]; then
+              git apply --index --check "$RUNNER_TEMP/ack.patch"
+              git apply --index "$RUNNER_TEMP/ack.patch"
+            fi
+            printf '%s\n' "$ACK" > .rothko-ack
+            git add -- .rothko-ack
+          fi
+          git show "$ACK:bazel/constants.scl" > "$RUNNER_TEMP/ack.constants"
+          cmp bazel/constants.scl "$RUNNER_TEMP/ack.constants"
+          grep -Fx 'BRANCH="android18-7.3"' bazel/constants.scl
+          grep -Fx 'KMI_GENERATION=0' bazel/constants.scl
+          grep -Fx 'VERSION = 7' Makefile
+          grep -Fx 'PATCHLEVEL = 3' Makefile
+          sublevel=$(awk '$1 == "SUBLEVEL" { print $3 }' Makefile)
+          [[ $sublevel =~ ^[0-9]+$ ]]
+          test "$sublevel" = "$(git show "$ACK:Makefile" | awk '$1 == "SUBLEVEL" { print $3 }')"
+          version="7.3.$sublevel"
+          if [[ $prior != "$ACK" ]]; then
+            git diff --cached --stat
+            git diff --cached --check
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "rothko: update KG0 to ACK $version (${ACK:0:12})" -m "$ACK_REF $prior..$ACK"
+            repo="repos/$GITHUB_REPOSITORY"
+            test "$(gh api "$repo/git/ref/heads/$BASE" --jq .object.sha)" = "$BASE_SHA"
+            test "$(git ls-remote --heads origin "refs/heads/$ROLL" | cut -f1)" = "$TIP"
+            test "$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$ROLL" --jq length)" = 0
+            git push origin "HEAD:refs/heads/$ROLL"
+          fi
+          echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [plan, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    env:
+      BOARD_SHA: ${{ needs.prepare.outputs.candidate }}
+      ACK_SHA: ${{ needs.plan.outputs.ack }}
+      ACK_VERSION: ${{ needs.prepare.outputs.version }}
+      MANIFEST_SHA: ${{ needs.plan.outputs.manifest }}
+      OUTPUT: ${{ github.workspace }}/artifacts
+      PROFILE: ksu
+      RELEASE: android14-0
+      MIN_API: '34'
+      DEFCONFIG: rothko_pmsg_ksu_v33_defconfigs
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.candidate }}
+          path: kleaf/common
+          persist-credentials: false
+      - name: Install repo launcher
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y lz4 ripgrep
+          mkdir -p "$HOME/bin"
+          curl -fL --retry 5 --retry-all-errors https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod 0755 "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare the complete Kleaf workspace
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          test -f kleaf/common/tools/build/Makefile.build
+          cd "$GITHUB_WORKSPACE/kleaf"
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --partial-clone --no-use-superproject
+          test "$(git -C .repo/manifests rev-parse HEAD)" = "$MANIFEST_SHA"
+          mkdir -p .repo/local_manifests
+          echo '<manifest><remove-project name="kernel/common"/></manifest>' > .repo/local_manifests/board.xml
+          repo sync -c --no-tags -j"$(nproc)" --fail-fast
+          test -x tools/bazel
+          test -f MODULE.bazel
+          test "$(git -C common rev-parse HEAD)" = "$BOARD_SHA"
+          test "$(cat common/.rothko-ack)" = "$ACK_SHA"
+          # Local v12 needed the musl host triple when Rust lived under linux-x86.
+          rust=$(sed -n 's/^RUSTC_VERSION="\(.*\)"/\1/p' common/bazel/constants.scl)
+          if [[ -x prebuilts/rust-toolchain/linux-x86/$rust/bin/rustc ]]; then
+            host=$("prebuilts/rust-toolchain/linux-x86/$rust/bin/rustc" -vV | awk '$1=="host:" {print $2}')
+            if [[ $host == x86_64-unknown-linux-musl ]]; then
+              sed -i '/"prebuilts\/rust-toolchain\/linux-x86"/s/x86_64-unknown-linux-gnu/x86_64-unknown-linux-musl/' \
+                build/kernel/kleaf/impl/rust_toolchain_repository.bzl
+            fi
+          fi
+          mkdir -p "$OUTPUT"
+          cd common/firmware/rothko
+          sha256sum -c - <<'FILES'
+          7e6e5945733167ffe1c17061aeb06e48397dac8266f111ccf42efd23b9c75a6e  BT_RAM_CODE_MT6639_dx3_1_hdr.bin
+          aa7f88e6e63b14522c994ecdcab060cc20c85019c622f0f278dd4d0959520b66  WIFI_MT6639_PATCH_MCU_dx3_1_hdr.bin
+          fb864f9ff64e22752dc61dc1d4b2f321caf23430b7ab7c9599c769719e5bd64e  WIFI_RAM_CODE_MT6639_dx3_1.bin
+          88fca2f1715e2f0988a3144365a68889191c9c02f2fd59ef195a28a3d2acb96b  aw8697_haptic.bin
+          9a413b131ecf0ccfb02a837ddb33766d8604cc00da7937b79bd363b53c8d7d86  aw8697_rtp_1.bin
+          1e0b5421311a9285425a0c54cf894012f74701837ba3f6fa236395532e36d824  aw882xx_acf.bin
+          fe17e88fc38b47b0d1d3191343b6812900c81f106b3259a03213e80b5308706a  lib3a.ccu_dummy
+          946f0d4bae90b7a2da47b8c4c82841c4534c289ae0569c1a043a487a6b4bb4fe  mali_csffw.bin
+          66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925  remoteproc_scp
+          d75fb33e6b49f1c2480ed990cd5db6be69602785fa64c92c3d47f2476e93e3b1  txpowerctrl.cfg
+          41eb07f3da4621d36b2a5958b9a9bb52dbca590a8b822c8a3c6def12b6abf4c1  wifi.cfg
+          FILES
+      - name: Build Linux 7.3
+        timeout-minutes: 270
+        working-directory: kleaf
+        run: |
+          set -euo pipefail
+          tools/bazel --batch run --config=fast --jobs=16 --lto=none \
+            --defconfig_fragment="//common:$DEFCONFIG" \
+            //common:rothko_dist -- --destdir="$OUTPUT/dist" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          echo "BUILT_AT=$(TZ=Asia/Shanghai date '+%F %T')" >> "$GITHUB_ENV"
+
+      - name: Validate configuration and binaries
+        working-directory: kleaf/common
+        run: |
+          set -euo pipefail
+          dist="$OUTPUT/dist"
+          for file in Image Image.lz4 vmlinux System.map Module.symvers modules.builtin .config; do
+            test -s "$dist/$file"
+          done
+
+          grep -Fx 'CONFIG_KSU=y' "$dist/.config"
+          grep -Fx 'kernel/drivers/kernelsu/kernelsu.ko' "$dist/modules.builtin"
+          if grep -E '^CONFIG_CMDLINE=.*clk_ignore_unused' "$dist/.config"; then exit 1; fi
+          grep -Fx 'CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE=y' "$dist/.config"
+          grep -Fx 'CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST=y' "$dist/.config"
+          grep -Fx 'CONFIG_PSTORE=y' "$dist/.config"
+          scripts/extract-ikconfig "$dist/Image" | cmp - "$dist/.config"
+
+          lz4 -q -d "$dist/Image.lz4" "$RUNNER_TEMP/Image.from-lz4"
+          cmp "$dist/Image" "$RUNNER_TEMP/Image.from-lz4"
+          readelf -n "$dist/vmlinux" | tee "$OUTPUT/build-id.txt"
+          nm -S "$dist/vmlinux" | rg ' (ksu_selinux_hide_(init|exit)|kernelsu_init)$' | tee "$OUTPUT/root-symbols.txt"
+          for symbol in kernelsu_init ksu_selinux_hide_init ksu_selinux_hide_exit; do
+            grep -E " $symbol$" "$OUTPUT/root-symbols.txt"
+          done
+          version=$(python3 - "$dist/Image" <<'PYTHON'
+          import re, sys
+          data = open(sys.argv[1], 'rb').read()
+          print(re.search(rb'Linux version (6\.18\.73\.\d+-android14-0-[^\0\s]+)', data)[1].decode())
+          PYTHON
+          )
+          [[ $version == "6.18.73.${ACK_VERSION#7.3.}-android14-0-"*"-woaphone-rothko-4k" ]]
+          cmd=../out/cache/last_build/common/drivers/kernelsu/core/.init.o.cmd
+          if [[ -s $cmd ]]; then
+            root_version=$(grep -oE -- '-DKSU_VERSION=[0-9]+' "$cmd" | cut -d= -f2 | sort -u)
+          else
+            root_version=$(sed -nE 's/.*-- KernelSU version: ([0-9]+).*/\1/p' "$RUNNER_TEMP/build.log" | sort -u)
+          fi
+          [[ $root_version =~ ^[0-9]+$ && $root_version -gt 30000 ]]
+          echo "KERNEL_RELEASE=$version" >> "$GITHUB_ENV"
+          echo "ROOT_VERSION=$root_version" >> "$GITHUB_ENV"
+
+      - name: Package AnyKernel3
+        working-directory: kleaf
+        run: |
+          set -euo pipefail
+          git clone --depth=1 "$AK3_URL" "$RUNNER_TEMP/AnyKernel3"
+          git -C "$RUNNER_TEMP/AnyKernel3" fetch --depth=1 origin "$AK3_SHA"
+          git -C "$RUNNER_TEMP/AnyKernel3" checkout --detach "$AK3_SHA"
+
+          package="$OUTPUT/rothko-$ACK_VERSION-${BOARD_SHA:0:12}-$PROFILE-AK3.zip"
+          stage="$RUNNER_TEMP/ak3-stage"
+          mkdir -p "$stage"
+          cp "$OUTPUT/dist/Image.lz4" "$stage/Image.lz4"
+          cp "$RUNNER_TEMP/AnyKernel3/LICENSE" "$stage/LICENSE"
+          cp -a "$RUNNER_TEMP/AnyKernel3/tools" "$stage/tools"
+          mkdir -p "$stage/META-INF/com/google/android"
+          cp "$RUNNER_TEMP/AnyKernel3/META-INF/com/google/android/update-binary" \
+            "$stage/META-INF/com/google/android/update-binary"
+          cp "$RUNNER_TEMP/AnyKernel3/META-INF/com/google/android/updater-script" \
+            "$stage/META-INF/com/google/android/updater-script"
+
+          cat > "$stage/anykernel.sh" <<'AK3'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+          properties() { '
+          kernel.string=rothko @VERSION@ @PROFILE@
+          do.devicecheck=1
+          device.name1=rothko
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          '; }
+          BLOCK=boot
+          IS_SLOT_DEVICE=1
+          SLOT_SELECT=active
+          RAMDISK_COMPRESSION=auto
+          PATCH_VBMETA_FLAG=0
+          NO_MAGISK_CHECK=1
+          . tools/ak3-core.sh
+
+          api_level=$(getprop ro.build.version.sdk 2>/dev/null)
+          case "$api_level" in
+            ""|*[!0-9]*) abort "Unable to read Android API level. Aborting..." ;;
+          esac
+          if [ "$api_level" -lt @MIN_API@ ]; then
+            abort "@RELEASE@ AK3 requires system API >= @MIN_API@ (detected $api_level). Aborting..."
+          fi
+
+          case "${BLOCK##*/}" in
+            boot_a|boot_b) ;;
+            *) abort "Expected an A/B boot partition. Aborting..." ;;
+          esac
+
+          split_boot
+          flash_boot
+          AK3
+          sed -i -e "s/@VERSION@/$KERNEL_RELEASE/g" -e "s/@PROFILE@/$PROFILE/g" \
+            -e "s/@RELEASE@/$RELEASE/g" -e "s/@MIN_API@/$MIN_API/g" "$stage/anykernel.sh"
+          sh -n "$stage/anykernel.sh"
+          grep -F 'if [ "$api_level" -lt '"$MIN_API"' ]; then' "$stage/anykernel.sh"
+
+          (
+            cd "$stage"
+            zip -q -D -r9 "$package" anykernel.sh Image.lz4 LICENSE META-INF tools
+          )
+          test "$(unzip -Z1 "$package" | wc -l)" -eq 13
+          unzip -t "$package"
+          unzip -p "$package" Image.lz4 > "$RUNNER_TEMP/package.Image.lz4"
+          lz4 -q -d "$RUNNER_TEMP/package.Image.lz4" "$RUNNER_TEMP/package.Image"
+          cmp "$OUTPUT/dist/Image" "$RUNNER_TEMP/package.Image"
+
+      - name: 生成中文说明和 SHA-256
+        run: |
+          set -euo pipefail
+          cd "$OUTPUT"
+          id=$(awk '/Build ID:/ {print $3; exit}' build-id.txt)
+          [[ $id =~ ^[a-f0-9]{16,64}$ ]]
+          cat > notes.md <<EOF
+          ## Redmi K70 至尊版 · Linux $ACK_VERSION · KernelSU $ROOT_VERSION
+
+          - 构建完成于 $BUILT_AT（北京时间），ELF Build ID 为 $id
+          - Google [Android 18 ACK $ACK_VERSION]($ACK_URL/+/$ACK_SHA) · KG0 · [$BASE 板级源码]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$BOARD_SHA)
+          - 兼容发布串为 $KERNEL_RELEASE。实际内核为 $ACK_VERSION，面向 rothko 的 Android 14–17 ROM 测试，安装检查最低 API 34。
+          - 已校验内核配置、LZ4 回解和 AK3 完整性。云端产物未经实机验证，刷入前请备份原厂 boot。
+          EOF
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+          sha256sum ./*-AK3.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rothko-7.3-ksu
+          path: |
+            artifacts/*-AK3.zip
+            artifacts/notes.md
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
+
+  finish:
+    needs: [plan, prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BASE_SHA: ${{ needs.plan.outputs.base }}
+      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+      UPDATE: ${{ needs.plan.outputs.update }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: rothko-7.3-ksu
+      - name: 上游更新提 PR，当前基线手动构建发布预发行版
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/heads/$BASE" --jq .object.sha)" = "$BASE_SHA"
+          echo "[构建记录与测试包]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" >> notes.md
+          if [[ $UPDATE == true ]]; then
+            test "$(gh api "$repo/git/ref/heads/$ROLL" --jq .object.sha)" = "$CANDIDATE"
+            test "$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$ROLL" --jq length)" = 0
+            echo '请使用普通合并保留更新分支的提交历史。' >> notes.md
+            gh api "$repo/pulls" --method POST -f base="$BASE" -f head="$ROLL" \
+              -f title="[7.3] 同步 Android 18 ACK $VERSION" -f body="$(cat notes.md)" --jq .html_url
+          else
+            test "$CANDIDATE" = "$BASE_SHA"
+            date_cn=$(TZ=Asia/Shanghai date +%F)
+            tag="rothko-7.3-$date_cn-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$CANDIDATE" --silent
+            gh release create "$tag" ./*-AK3.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "红米 K70 至尊版 · $VERSION · KernelSU · $date_cn" \
+              --notes-file notes.md --prerelease --latest=false
+          fi

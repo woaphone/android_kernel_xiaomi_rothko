@@ -6,6 +6,8 @@
 
 [下载预发布版](https://github.com/woaphone/android_kernel_xiaomi_rothko/releases) · [选择版本](#选择版本) · [功能与适配](#功能与适配) · [技术文档](#技术文档) · [构建方法](#构建方法) · [移植历程](#移植历程) · [实机记录](#实机记录) · [历代构建](#历代构建) · [使用说明](#使用说明)
 
+[7.3 独立分支](https://github.com/woaphone/android_kernel_xiaomi_rothko/tree/android18-7.3-kg0) · [7.3 构建和更新](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/build-7.3.yml) 使用 Android 18 ACK（KMI 0），单独维护 7.3.6 v12 的 KernelSU 适配。下文介绍 6.18 系列。
+
 | 项目 | 说明 |
 |---|---|
 | 设备 | Redmi K70 至尊版 / `rothko`，不适用于 K70、K70 Pro 或其他机型 |
