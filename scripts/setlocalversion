@@ -193,7 +193,15 @@ fi
 
 rothko_release=$(sed -n 's/^CONFIG_ROTHKO_KERNEL_RELEASE=//p' "${objtree}/include/config/auto.conf")
 if test -n "$rothko_release"; then
-	echo "$rothko_release"
+	# CONFIG_ROTHKO_KERNEL_RELEASE is a suffix template: {GIT_SHA} is replaced
+	# with the 12-character HEAD SHA at build time, and KERNELVERSION comes
+	# from Makefile VERSION/PATCHLEVEL/SUBLEVEL.
+	if ! rothko_sha=$(cd "$srctree" && git rev-parse --verify --short=12 HEAD 2>/dev/null); then
+		echo "Error: kernelrelease not valid - cannot determine HEAD git SHA" >&2
+		exit 1
+	fi
+	rothko_suffix=$(printf '%s' "$rothko_release" | sed "s/{GIT_SHA}/${rothko_sha}/g")
+	echo "${KERNELVERSION}${rothko_suffix}"
 	exit 0
 fi
 
