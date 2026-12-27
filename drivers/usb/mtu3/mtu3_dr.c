@@ -729,7 +729,7 @@ void ssusb_otg_switch_exit(struct ssusb_mtk *ssusb)
 
 		otg_sx->role_ready = false;
 	}
-	cancel_work_sync(&otg_sx->dr_work);
+	disable_work_sync(&otg_sx->dr_work);
 	if (ssusb->clk_mgr && otg_sx->current_role == USB_ROLE_DEVICE)
 		pm_relax(ssusb->dev);
 	usb_role_switch_unregister(otg_sx->role_sw);
