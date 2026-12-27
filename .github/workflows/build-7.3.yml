@@ -1,0 +1,35 @@
+name: Rothko 7.3 导入 Google ACK 基线
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  seed:
+    if: github.ref == 'refs/heads/android17-6.18-kg6'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      BRANCH: android18-7.3-kg0
+      ACK: eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 9592f280229ade39addedb401857d4593deabd04
+      - name: Import a pristine Android 18 ACK snapshot from Google
+        run: |
+          set -euo pipefail
+          test -z "$(git ls-remote --heads origin "refs/heads/$BRANCH")"
+          git fetch --no-tags --depth=1 https://android.googlesource.com/kernel/common "$ACK"
+          git show "$ACK:bazel/constants.scl" | grep -Fx 'BRANCH="android18-7.3"'
+          git show "$ACK:bazel/constants.scl" | grep -Fx 'KMI_GENERATION=0'
+          git diff --quiet HEAD "$ACK" -- .github .gitmodules
+          git diff --binary --no-renames HEAD "$ACK" | git apply --index --whitespace=nowarn
+          git diff --cached --quiet "$ACK"
+          git diff --cached --stat | tail -1
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -qm "Import Google android18-7.3-lts 7.3.6 ($ACK)"
+          test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$ACK^{tree}")"
+          test -z "$(git ls-remote --heads origin "refs/heads/$BRANCH")"
+          git push origin "HEAD:refs/heads/$BRANCH"
