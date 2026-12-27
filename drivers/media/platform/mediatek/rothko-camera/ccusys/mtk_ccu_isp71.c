@@ -852,6 +852,9 @@ static int mtk_ccu_load(struct rproc *rproc, const struct firmware *fw)
 		aee_kernel_warning_api(__FILE__, __LINE__, DB_OPT_DEFAULT, "CCU",
 			       error_desc);
 #endif
+		/* Keep the firmware status in the log, return a Linux error to rproc. */
+		if (ret > 0)
+			ret = -EIO;
 		goto ccu_load_err;
 	} else
 		LOG_DBG("load CCU binary OK\n");
@@ -990,6 +993,30 @@ static const struct rproc_ops ccu_ops = {
 	.sanity_check = mtk_ccu_sanity_check,
 };
 
+static void mtk_ccu_put_supplier(void *data)
+{
+	put_device(data);
+}
+
+static void mtk_ccu_unlink_smi(void *data)
+{
+	device_link_del(data);
+}
+
+#if defined(CCU_SET_MMQOS)
+static void mtk_ccu_put_paths(void *data)
+{
+	struct mtk_ccu *ccu = data;
+
+	if (!IS_ERR_OR_NULL(ccu->path_ccui))
+		mtk_icc_put(ccu->path_ccui);
+	if (!IS_ERR_OR_NULL(ccu->path_ccuo))
+		mtk_icc_put(ccu->path_ccuo);
+	if (!IS_ERR_OR_NULL(ccu->path_ccug))
+		mtk_icc_put(ccu->path_ccug);
+}
+#endif
+
 static int mtk_ccu_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1006,14 +1033,12 @@ static int mtk_ccu_probe(struct platform_device *pdev)
 	const char *ccu_lock_name = "ccu_lock_class";
 	struct device_link *link;
 	struct device_node *node_cammainpwr;
-	phandle phandle_cammainpwr;
 #if defined(CCU1_DEVICE)
 	struct device_node *node1;
 	phandle ccu_rproc1_phandle;
 #endif
 
-	rproc = rproc_alloc(dev, node->name, &ccu_ops,
-		CCU_FW_NAME, sizeof(*ccu));
+	rproc = devm_rproc_alloc(dev, node->name, &ccu_ops, CCU_FW_NAME, sizeof(*ccu));
 	if ((!rproc) || (!rproc->priv)) {
 		dev_err(dev, "rproc or rproc->priv is NULL.\n");
 		return -EINVAL;
@@ -1040,6 +1065,8 @@ static int mtk_ccu_probe(struct platform_device *pdev)
 	phy_addr = ccu->ccu_hw_base;
 	phy_size = ccu->ccu_hw_size;
 	ccu->ccu_base = devm_ioremap(dev, phy_addr, phy_size);
+	if (!ccu->ccu_base)
+		return -ENOMEM;
 	LOG_DBG("ccu_base pa: 0x%x, size: 0x%x\n", phy_addr, phy_size);
 	LOG_DBG("ccu_base va: 0x%llx\n", (uint64_t)ccu->ccu_base);
 
@@ -1047,6 +1074,8 @@ static int mtk_ccu_probe(struct platform_device *pdev)
 	phy_addr = (ccu->ccu_hw_base & MTK_CCU_BASE_MASK) + ccu->ccu_sram_offset;
 	phy_size = ccu->ccu_sram_size;
 	ccu->dmem_base = devm_ioremap(dev, phy_addr, phy_size);
+	if (!ccu->dmem_base)
+		return -ENOMEM;
 	LOG_DBG("dmem_base pa: 0x%x, size: 0x%x\n", phy_addr, phy_size);
 	LOG_DBG("dmem_base va: 0x%llx\n", (uint64_t)ccu->dmem_base);
 
@@ -1054,6 +1083,8 @@ static int mtk_ccu_probe(struct platform_device *pdev)
 	phy_addr = ccu->ccu_hw_base & MTK_CCU_BASE_MASK;
 	phy_size = ccu->ccu_sram_size;
 	ccu->pmem_base = devm_ioremap(dev, phy_addr, phy_size);
+	if (!ccu->pmem_base)
+		return -ENOMEM;
 	LOG_DBG("pmem_base pa: 0x%x, size: 0x%x\n", phy_addr, phy_size);
 	LOG_DBG("pmem_base va: 0x%llx\n", (uint64_t)ccu->pmem_base);
 
@@ -1062,22 +1093,37 @@ static int mtk_ccu_probe(struct platform_device *pdev)
 		phy_addr = SPM_BASE;
 		phy_size = SPM_SIZE;
 		ccu->spm_base = devm_ioremap(dev, phy_addr, phy_size);
+		if (!ccu->spm_base)
+			return -ENOMEM;
 		LOG_DBG("spm_base pa: 0x%x, size: 0x%x\n", phy_addr, phy_size);
 		LOG_DBG("spm_base va: 0x%llx\n", (uint64_t)ccu->spm_base);
 	}
 
 	/* Get other power node if needed. */
 	if (ccu->ccu_version >= CCU_VER_ISP7SP) {
-		ret = of_property_read_u32(node, "mediatek,cammainpwr",
-			&phandle_cammainpwr);
-		node_cammainpwr = of_find_node_by_phandle(phandle_cammainpwr);
-		if (node_cammainpwr)
-			ccu->pdev_cammainpwr = of_find_device_by_node(node_cammainpwr);
-		if (WARN_ON(!ccu->pdev_cammainpwr))
-			dev_err(ccu->dev, "failed to get ccu cammainpwr pdev\n");
-		else
-			ccu->dev_cammainpwr = &ccu->pdev_cammainpwr->dev;
+		node_cammainpwr = of_parse_phandle(node, "mediatek,cammainpwr", 0);
+		if (!node_cammainpwr)
+			return -EINVAL;
+		ccu->pdev_cammainpwr = of_find_device_by_node(node_cammainpwr);
 		of_node_put(node_cammainpwr);
+		if (!ccu->pdev_cammainpwr)
+			return -EPROBE_DEFER;
+		ccu->dev_cammainpwr = &ccu->pdev_cammainpwr->dev;
+		ret = devm_add_action_or_reset(dev, mtk_ccu_put_supplier, ccu->dev_cammainpwr);
+		if (ret)
+			return ret;
+		if (ccu->dev_cammainpwr == dev)
+			return -EINVAL;
+
+		/* Hold the supplier bound while CCU can issue runtime PM requests. */
+		device_lock(ccu->dev_cammainpwr);
+		if (!device_is_bound(ccu->dev_cammainpwr))
+			ret = -EPROBE_DEFER;
+		else if (!device_link_add(dev, ccu->dev_cammainpwr, DL_FLAG_AUTOREMOVE_CONSUMER))
+			ret = -EINVAL;
+		device_unlock(ccu->dev_cammainpwr);
+		if (ret)
+			return ret;
 	}
 	/* get Clock control from device tree.  */
 	/*
@@ -1090,20 +1136,24 @@ static int mtk_ccu_probe(struct platform_device *pdev)
 		/* return -ENODEV; */
 	} else {
 		smi_pdev = of_find_device_by_node(smi_node);
-		if (WARN_ON(!smi_pdev)) {
-			of_node_put(smi_node);
-			return -ENODEV;
-		}
 		of_node_put(smi_node);
+		if (!smi_pdev)
+			return -EPROBE_DEFER;
 
 		link = device_link_add(ccu->dev, &smi_pdev->dev, DL_FLAG_PM_RUNTIME |
 					DL_FLAG_STATELESS);
+		put_device(&smi_pdev->dev);
 		if (!link) {
 			dev_notice(ccu->dev, "ccu_rproc Unable to link SMI LARB\n");
 			return -ENODEV;
 		}
+		ret = devm_add_action_or_reset(dev, mtk_ccu_unlink_smi, link);
+		if (ret)
+			return ret;
 	}
-	pm_runtime_enable(ccu->dev);
+	ret = devm_pm_runtime_enable(ccu->dev);
+	if (ret)
+		return ret;
 
 	ccu->clock_num = 0;
 	if (ccu->ccu_version == CCU_VER_ISP7SPL)
@@ -1139,6 +1189,9 @@ static int mtk_ccu_probe(struct platform_device *pdev)
 		ccu->path_ccug = of_mtk_icc_get(ccu->dev, "ccu_g");
 	ccu->path_ccuo = of_mtk_icc_get(ccu->dev, "ccu_o");
 	ccu->path_ccui = of_mtk_icc_get(ccu->dev, "ccu_i");
+	ret = devm_add_action_or_reset(dev, mtk_ccu_put_paths, ccu);
+	if (ret)
+		return ret;
 #endif
 
 #if defined(CCU1_DEVICE)
@@ -1217,6 +1270,13 @@ static int mtk_ccu_probe(struct platform_device *pdev)
 #endif
 
 	ret = rproc_add(rproc);
+	if (ret) {
+#if IS_ENABLED(CONFIG_MTK_AEE_IPANIC)
+		mrdump_set_extra_dump(AEE_EXTRA_FILE_CCU, NULL);
+		kfree(ccu->mrdump_buf);
+#endif
+		mtk_ccu_deallocate_mem(dev, &ccu->ext_buf, ccu->smmu_enabled);
+	}
 	return ret;
 }
 
@@ -1224,6 +1284,8 @@ static void mtk_ccu_remove(struct platform_device *pdev)
 {
 	struct mtk_ccu *ccu = platform_get_drvdata(pdev);
 
+	/* Stop the remote processor before releasing its IRQ and log buffers. */
+	rproc_del(ccu->rproc);
 	/*
 	 * WARNING:
 	 * With mrdump, remove CCU module will cause access violation
@@ -1233,15 +1295,10 @@ static void mtk_ccu_remove(struct platform_device *pdev)
 	mrdump_set_extra_dump(AEE_EXTRA_FILE_CCU, NULL);
 	kfree(ccu->mrdump_buf);
 #endif
-	mtk_ccu_deallocate_mem(ccu->dev, &ccu->ext_buf, ccu->smmu_enabled);
 #if defined(REQUEST_IRQ_IN_INIT)
 	devm_free_irq(ccu->dev, ccu->irq_num, ccu);
 #endif
-	rproc_del(ccu->rproc);
-	rproc_free(ccu->rproc);
-	if (ccu->ccu_version >= CCU_VER_ISP7SP)
-		pm_runtime_disable(ccu->dev_cammainpwr);
-	pm_runtime_disable(ccu->dev);
+	mtk_ccu_deallocate_mem(ccu->dev, &ccu->ext_buf, ccu->smmu_enabled);
 #if IS_ENABLED(CONFIG_MTK_CCU_DEBUG)
 	mtk_ccu_unreg_chardev(ccu);
 #endif
@@ -1322,23 +1379,25 @@ static void mtk_ccu1_remove(struct platform_device *pdev)
 static int mtk_ccu_get_power(struct mtk_ccu *ccu, struct device *dev)
 {
 	uint8_t *sram_con;
-	int rc, ret = pm_runtime_get_sync(dev);
+	int ret;
 
-	if (ret < 0) {
-		dev_err(dev, "pm_runtime_get_sync failed %d", ret);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
 		return ret;
-	}
 
 	if (ccu->ccu_version >= CCU_VER_ISP7SP) {
-		rc = pm_runtime_get_sync(ccu->dev_cammainpwr);
-		LOG_DBG("CCU power-on cammainpwr %d\n", rc);
-		ccu->cammainpwr_powered = (rc >= 0);
-
-		sram_con = ((uint8_t *)ccu->spm_base)+ccu->ccu_sram_con_offset;
+		ret = pm_runtime_resume_and_get(ccu->dev_cammainpwr);
+		if (ret < 0) {
+			dev_err(dev, "CCU cammainpwr resume failed: %d\n", ret);
+			pm_runtime_put_sync(dev);
+			return ret;
+		}
+		ccu->cammainpwr_powered = true;
+		sram_con = (uint8_t *)ccu->spm_base + ccu->ccu_sram_con_offset;
 		writel(readl(sram_con) & ~CCU_SLEEP_SRAM_PDN, sram_con);
 	}
 
-	return ret;
+	return 0;
 }
 
 static void mtk_ccu_put_power(struct mtk_ccu *ccu, struct device *dev)
@@ -1425,8 +1484,8 @@ static int __init ccu_init(void)
 
 static void __exit ccu_exit(void)
 {
-	platform_driver_unregister(&ccu_cam_main_driver);
 	platform_driver_unregister(&ccu_rproc_driver);
+	platform_driver_unregister(&ccu_cam_main_driver);
 #if defined(CCU1_DEVICE)
 	platform_driver_unregister(&ccu_rproc1_driver);
 #endif

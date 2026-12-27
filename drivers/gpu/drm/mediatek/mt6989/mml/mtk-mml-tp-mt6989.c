@@ -1259,17 +1259,10 @@ static enum mml_mode tp_query_mode(struct mml_dev *mml, struct mml_frame_info *i
 	if (unlikely(mml_path_mode))
 		return mml_path_mode;
 
-	/* for alpha rotate */
+	/* Let HWC fall back for alpha layers: decoupled UI overlays can flicker. */
 	if (info->alpha) {
 		*reason = mml_query_alpha;
-		if (!MML_FMT_ALPHA(info->src.format) ||
-		    info->src.width <= 32 ||
-		    info->dest_cnt != 1 ||
-		    info->dest[0].crop.r.width <= 32 ||
-		    info->dest[0].compose.width <= 9)
-
-			goto not_support;
-		return MML_MODE_MML_DECOUPLE;
+		goto not_support;
 	}
 
 	/* skip all racing mode check if use prefer dc */

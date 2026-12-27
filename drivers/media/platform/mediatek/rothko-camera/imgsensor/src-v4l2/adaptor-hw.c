@@ -102,6 +102,8 @@ static int set_mclk(struct adaptor_ctx *ctx, void *data, int val)
 	idx = (unsigned long long)data;
 	mclk = ctx->clk[idx];
 	mclk_src = get_clk_by_idx_freq(ctx, idx, val);
+	if (!mclk_src)
+		return -EINVAL;
 
 	adaptor_logd(ctx, "E! idx(%llu),val(%d)\n", idx, val);
 
@@ -151,58 +153,58 @@ static int unset_mclk(struct adaptor_ctx *ctx, void *data, int val)
 	return 0;
 }
 
+static int unset_reg(struct adaptor_ctx *ctx, void *data, int val);
+
 static int set_reg(struct adaptor_ctx *ctx, void *data, int val)
 {
-	unsigned long long ret, idx;
+	unsigned long idx = (unsigned long)data;
 	struct regulator *reg;
+	int ret, max_uv = val;
 
-	idx = (unsigned long long)data;
-
-	// re-get reg everytime due to pmic limitation
-	ctx->regulator[idx] = devm_regulator_get_optional(ctx->dev, reg_names[idx]);
-	if (IS_ERR(ctx->regulator[idx])) {
-		ctx->regulator[idx] = NULL;
-		dev_dbg(ctx->dev,
-			"[%s] no reg %s\n", __func__, reg_names[idx]);
-		return -EINVAL;
+	/* A failed disable leaves a live consumer. Never overwrite its vote. */
+	if (ctx->regulator[idx]) {
+		ret = unset_reg(ctx, data, val);
+		if (ret)
+			return ret;
 	}
 
-	reg = ctx->regulator[idx];
-
-	adaptor_logd(ctx, "E! idx(%llu),val(%d)\n", idx, val);
+	/* Reacquire the PMIC consumer for each power cycle. */
+	reg = devm_regulator_get_optional(ctx->dev, reg_names[idx]);
+	if (IS_ERR(reg))
+		return PTR_ERR(reg);
 
 	if (val != ADAPTOR_RAIL_ENABLE_ONLY) {
-		ret = regulator_set_voltage(reg, val, val);
+		/* WL2868C rounds these two half-steps up; ET5907MV is exact. */
+		if (((idx == REGULATOR_AVDD && val == 2700000) ||
+		     (idx == REGULATOR_AFVDD && val == 3100000)) &&
+		    regulator_get_linear_step(reg) == 8000)
+			max_uv += 4000;
+
+		ret = regulator_set_voltage(reg, val, max_uv);
 		if (ret) {
-			dev_dbg(ctx->dev,
-				"[%s] regulator_set_voltage(%s),val(%d),ret(%llu)(fail)\n",
-				__func__, reg_names[idx], val, ret);
+			dev_err(ctx->dev, "cannot set %s to %d..%d uV: %d\n",
+				reg_names[idx], val, max_uv, ret);
+			goto put_reg;
 		}
-		adaptor_logd(ctx,
-			"regulator_set_voltage(%s),val(%d),ret(%llu)(correct)\n",
-			reg_names[idx], val, ret);
 	}
 
 	ret = regulator_enable(reg);
-	if (ret) {
-		dev_dbg(ctx->dev,
-			"[%s] regulator_enable(%s),ret(%llu)(fail)\n",
-			__func__, reg_names[idx], ret);
-		devm_regulator_put(reg);
-		ctx->regulator[idx] = NULL;
-		return ret;
-	}
-	adaptor_logd(ctx,
-		"X! regulator_enable(%s),ret(%llu)(correct)\n",
-		reg_names[idx], ret);
+	if (ret)
+		goto put_reg;
 
+	ctx->regulator[idx] = reg;
 	return 0;
+
+put_reg:
+	devm_regulator_put(reg);
+	return ret;
 }
 
 static int unset_reg(struct adaptor_ctx *ctx, void *data, int val)
 {
-	unsigned long long ret, idx;
+	unsigned long long idx;
 	struct regulator *reg;
+	int ret;
 
 	idx = (unsigned long long)data;
 	reg = ctx->regulator[idx];
@@ -216,7 +218,7 @@ static int unset_reg(struct adaptor_ctx *ctx, void *data, int val)
 	ret = regulator_disable(reg);
 	if (ret) {
 		dev_dbg(ctx->dev,
-			"[%s] disable(%s),ret(%llu)(fail)\n",
+			"[%s] disable(%s),ret(%d)(fail)\n",
 			__func__, reg_names[idx], ret);
 		return ret;
 	}
@@ -225,7 +227,7 @@ static int unset_reg(struct adaptor_ctx *ctx, void *data, int val)
 	ctx->regulator[idx] = NULL;
 
 	adaptor_logd(ctx,
-		"X! disable(%s),ret(%llu)(correct)\n", reg_names[idx], ret);
+		"X! disable(%s),ret(%d)(correct)\n", reg_names[idx], ret);
 
 	return 0;
 }
@@ -244,6 +246,8 @@ static int set_state(struct adaptor_ctx *ctx, void *data, int val)
 		return -EINVAL;
 	}
 
+	if (x >= STATE_MAXCNT || !ctx->state[x])
+		return -EINVAL;
 	ret = pinctrl_select_state(ctx->pinctrl, ctx->state[x]);
 	if (ret < 0) {
 		dev_info(ctx->dev,
@@ -331,7 +335,7 @@ void adaptor_set_wakeup(struct adaptor_ctx *ctx, bool awake)
 
 int do_hw_power_on(struct adaptor_ctx *ctx)
 {
-	int i;
+	int i, ret;
 	const struct subdrv_pw_seq_entry *ent;
 	struct adaptor_hw_ops *op;
 	struct adaptor_profile_tv tv;
@@ -352,14 +356,22 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 
 	adaptor_log_buf_init(&buf, ADAPTOR_LOG_BUF_SZ);
 
-	/* may be released for mipi switch */
-	if (!ctx->pinctrl)
-		reinit_pinctrl(ctx);
+	/* The switch pins may have been returned to another sensor. */
+	if (!ctx->pinctrl) {
+		ret = reinit_pinctrl(ctx);
+		if (ret) {
+			ctx->pinctrl = NULL;
+			goto power_failed;
+		}
+	}
 
 	subctx = &ctx->subctx;
 	op = &ctx->hw_ops[HW_ID_MIPI_SWITCH];
-	if (op->set)
-		op->set(ctx, op->data, 0);
+	if (op->set) {
+		ret = op->set(ctx, op->data, 0);
+		if (ret)
+			goto power_failed;
+	}
 
 	if (subctx->power_on_profile_en)
 		time_boot_begin = ktime_get_boottime_ns();
@@ -392,14 +404,14 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 
 		ADAPTOR_PROFILE_BEGIN(&tv);
 		/* A pinctrl-backed rail still receives its original ON value. */
-		if (op->set(ctx, op->data,
-			    ent->val == ADAPTOR_RAIL_ENABLE_ONLY &&
-			    op->set != set_reg ? 1 : ent->val)) {
+		ret = op->set(ctx, op->data, ent->val == ADAPTOR_RAIL_ENABLE_ONLY &&
+			      op->set != set_reg ? 1 : ent->val);
+		if (ret) {
 			int j;
 
 			ADAPTOR_PROFILE_END(&tv);
-			dev_err(ctx->dev, "[%s] failed to set comp:%d val:%d, rolling back\n",
-				__func__, ent->id, ent->val);
+			dev_err(ctx->dev, "failed to set comp:%d val:%d: %d, rolling back\n",
+				ent->id, ent->val, ret);
 			for (j = i - 1; j >= 0; j--) {
 				const struct subdrv_pw_seq_entry *rent =
 					ctx->ctx_pw_seq ? &ctx->ctx_pw_seq[j] : &ctx->subdrv->pw_seq[j];
@@ -411,10 +423,7 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 			op = &ctx->hw_ops[HW_ID_MIPI_SWITCH];
 			if (op->unset)
 				op->unset(ctx, op->data, 0);
-			adaptor_set_wakeup(ctx, false);
-			adaptor_log_buf_flush(ctx, __func__, &buf);
-			adaptor_log_buf_deinit(&buf);
-			return -EINVAL;
+			goto power_failed;
 		}
 		ADAPTOR_PROFILE_END(&tv);
 
@@ -457,6 +466,18 @@ int do_hw_power_on(struct adaptor_ctx *ctx)
 	adaptor_set_wakeup(ctx, keep_awake);
 
 	return 0;
+
+power_failed:
+	if (ctx->pinctrl && (ctx->state[STATE_MIPI_SWITCH_ON] ||
+			     ctx->state[STATE_MIPI_SWITCH_OFF] ||
+			     ctx->state[STATE_DOVDD_ON] || ctx->state[STATE_DOVDD_OFF])) {
+		devm_pinctrl_put(ctx->pinctrl);
+		ctx->pinctrl = NULL;
+	}
+	adaptor_set_wakeup(ctx, false);
+	adaptor_log_buf_flush(ctx, __func__, &buf);
+	adaptor_log_buf_deinit(&buf);
+	return ret;
 }
 
 int adaptor_hw_power_on(struct adaptor_ctx *ctx)
@@ -622,6 +643,8 @@ int adaptor_hw_init(struct adaptor_ctx *ctx)
 	for (i = 0; i < CLK_MAXCNT; i++) {
 		ctx->clk[i] = devm_clk_get(dev, clk_names[i]);
 		if (IS_ERR(ctx->clk[i])) {
+			if (PTR_ERR(ctx->clk[i]) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
 			ctx->clk[i] = NULL;
 			dev_dbg(dev, "[%s] no clk %s\n", __func__, clk_names[i]);
 		}
@@ -632,6 +655,8 @@ int adaptor_hw_init(struct adaptor_ctx *ctx)
 		ctx->regulator[i] = devm_regulator_get_optional(
 				dev, reg_names[i]);
 		if (IS_ERR(ctx->regulator[i])) {
+			if (PTR_ERR(ctx->regulator[i]) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
 			ctx->regulator[i] = NULL;
 			dev_dbg(dev, "[%s] no reg %s\n", __func__, reg_names[i]);
 		}
@@ -774,6 +799,14 @@ int adaptor_hw_init(struct adaptor_ctx *ctx)
 	INST_OPS(ctx, state, STATE_EINT, HW_ID_EINT,
 		 set_state, unset_state);
 
+	/* INST_OPS only needs the initial presence check, not a second vote. */
+	for (i = 0; i < REGULATOR_MAXCNT; i++) {
+		if (ctx->regulator[i]) {
+			devm_regulator_put(ctx->regulator[i]);
+			ctx->regulator[i] = NULL;
+		}
+	}
+
 	/* the pins of mipi switch are shared. free it for another users */
 	if (ctx->state[STATE_MIPI_SWITCH_ON] ||
 		ctx->state[STATE_MIPI_SWITCH_OFF]) {
@@ -802,10 +835,18 @@ int adaptor_hw_sensor_reset(struct adaptor_ctx *ctx)
 		ctx->is_sensor_inited == 1 &&
 		ctx->power_refcnt > 0) {
 
-		do_hw_power_off(ctx);
-		do_hw_power_on(ctx);
+		int ret;
 
-		return 0;
+		do_hw_power_off(ctx);
+		ret = do_hw_power_on(ctx);
+		if (ret) {
+			/* The sequence already unwound. Do not power it off twice. */
+			ctx->power_refcnt = 0;
+			ctx->is_streaming = 0;
+			ctx->is_sensor_inited = 0;
+			ctx->is_sensor_scenario_inited = 0;
+		}
+		return ret;
 	}
 	adaptor_logd(ctx,
 		"X! skip to reset due to either integration or else\n");
