@@ -1,17 +1,17 @@
-# Redmi K70 至尊版（Redmi K70 Ultra）· Linux 6.18.66 单内核移植
+# Redmi K70 至尊版（Redmi K70 Ultra）· Android17-6.18 ACK 单内核移植
 
 **`rothko` · 天玑 9300+（MT6989）· HyperOS 4.0 / Android 17**
 
-本项目将 Redmi K70 至尊版从原厂 Linux 6.1 迁移到 [Android Common Kernel 6.18.66](https://android.googlesource.com/kernel/common/+/841e14e620234600bd125d0a860a7a8039446620)。平台驱动编入内核，沿用原厂 ROM 与固件，无需另刷 `vendor_boot` 或 `vendor_dlkm`。
+本项目将 Redmi K70 至尊版从原厂 Linux 6.1 迁移到 [Android17-6.18 ACK](https://android.googlesource.com/kernel/common/+/refs/heads/android17-6.18-lts)。平台驱动编入内核，沿用原厂 ROM 与固件，无需另刷 `vendor_boot` 或 `vendor_dlkm`。
 
 [功能与适配](#功能与适配) · [技术文档](#技术文档) · [构建方法](#构建方法) · [移植历程](#移植历程) · [实机记录](#实机记录) · [历代构建](#历代构建) · [使用说明](#使用说明)
 
 | 项目 | 说明 |
 |---|---|
 | 设备 | Redmi K70 至尊版 / `rothko`，不适用于 K70、K70 Pro 或其他机型 |
-| 上游 | `android17-6.18-lts` · Linux 6.18.66 |
-| 公开源码 | `rothko-android17-6.18.66` · **v68**，在 HyperOS 4.0（`OS4.0.2.0.XNNCNXM`）上验证了启动和显示 |
-| 内核发布串 | `6.18.66-android17-6-g841e14e62023-ab17127459-woaphone-4k` |
+| 上游 | `android17-6.18-lts` · Android17-6.18 ACK |
+| 公开源码 | `rothko-android17-6.18.66` · 正式可用于官方 OS4（`OS4.0.2.0.XNNCNXM`） |
+| 内核发布串 | 编译时按 Makefile 版本与当前 HEAD 12 位提交号自动生成：`6.18.xx-android14-7-g<12位SHA>-rain.buyaowole-woaphone-4k` |
 | 交付方式 | 单个 AnyKernel3（AK3）刷机包，更新 `boot` 中的内核 |
 
 > **刷机前请备份**：保留与当前系统版本匹配的原厂 `boot` 镜像，并确认可以恢复。下方的构建命令只生成内核产物，不会生成刷机包或写入手机。
@@ -268,8 +268,9 @@ v68 开机后约 273 秒的日志中未见内核 panic、Oops 或 VCP 看门狗�
 | v65 | `4a9aaad49814cd71a7e0487bacb355c4c1bfb938` | 共享时钟与显示实测 |
 | v66 | `e6c4b6d0c00451a0baaacbdcd479d7a779a01fc6` | CPU 迁移和调频 |
 | v67 | `7f4c713f6aab979f37606986bbb7e0fc546732c8` | 音频初始化与空闲 CPU 处理 |
-| v68 | `0ad704741d366c928ef4ad60117aab2b24673dfa` | 当前公开源码，启动与悬浮窗实测 |
-| v69 | `b0e1a3cd086d09cea54f07167eeb4323475759af` | SMMU 组合中断与限流恢复，已通过离线验证，尚未合入公开源码 |
+| v68 | `0ad704741d366c928ef4ad60117aab2b24673dfa` | 启动与悬浮窗实测 |
+| v69 | `b0e1a3cd086d09cea54f07167eeb4323475759af` | SMMU 组合中断与限流恢复，已通过离线验证 |
+| v71 | `cc491128df270574abae7ac3f98df12541bbbdde` | 正式可用于官方 OS4；动态内核版本名；Android17-6.18 ACK 与 Rust 1.91.1.p5 |
 
 <details>
 <summary>上游版本与早期构建环境</summary>
