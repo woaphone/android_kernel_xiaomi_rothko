@@ -3705,6 +3705,30 @@ filegroup(
     ],
 )
 
+# Full board profile with SukiSU-Nova and built-in SUSFS/KPM.
+filegroup(
+    name = "rothko_sukisu_v33_defconfigs",
+    srcs = [
+        "arch/arm64/configs/rothko_nogz_hcrx_test_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_n12_power_defconfig",
+        "arch/arm64/configs/rothko_165_rekernel_defconfig",
+        "arch/arm64/configs/rothko_sukisu_v33_defconfig",
+    ],
+)
+
+# Android17-6.18 SukiSU-Nova profile with built-in SUSFS/KPM.
+filegroup(
+    name = "rothko_sukisu_android17_defconfigs",
+    srcs = [
+        "arch/arm64/configs/rothko_nogz_hcrx_test_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_n12_power_defconfig",
+        "arch/arm64/configs/rothko_165_rekernel_android17_defconfig",
+        "arch/arm64/configs/rothko_sukisu_android17_defconfig",
+    ],
+)
+
 # Keep the complete v33 board profile and exclude only optional KSU hiding.
 filegroup(
     name = "rothko_pmsg_ksu_v33_defconfigs",

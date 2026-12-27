@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 #ifndef __KSU_UAPI_APP_PROFILE_H
 #define __KSU_UAPI_APP_PROFILE_H
 

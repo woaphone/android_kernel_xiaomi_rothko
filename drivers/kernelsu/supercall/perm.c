@@ -2,6 +2,7 @@
 
 #include "supercall/internal.h"
 #include "manager/manager_identity.h"
+#include "extension/dynamic_manager.h"
 #include "policy/allowlist.h"
 #include "util.h"
 #include "objsec.h"
