@@ -807,7 +807,7 @@ int kbase_reset_gpu_init(struct kbase_device *kbdev)
 	int irq;
 	struct platform_device *pdev;
 #endif /* CONFIG_MALI_MTK_GPUEB_IRQ */
-	kbdev->csf.reset.workq = alloc_workqueue("Mali reset workqueue", 0, 1);
+	kbdev->csf.reset.workq = alloc_workqueue("Mali reset workqueue", WQ_PERCPU, 1);
 	if (kbdev->csf.reset.workq == NULL)
 		return -ENOMEM;
 

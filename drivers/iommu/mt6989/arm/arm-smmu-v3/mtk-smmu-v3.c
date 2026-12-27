@@ -58,6 +58,7 @@
 
 #define SMMU_IRQ_COUNT_MAX		(5)
 #define SMMU_IRQ_DISABLE_TIME		(10) /* 10s */
+#define SMMU_IRQ_RESTART_RETRIES	3
 #define SMMU_POLL_MAX_ATTEMPTS		(50000)
 
 #define SMMU_TF_IOVA_DUMP_NUM		(5)
@@ -226,7 +227,8 @@ static inline struct mtk_smmu_data *mkt_get_smmu_data(u32 smmu_type)
 	struct mtk_smmu_data *data;
 
 	if (smmu_type < SMMU_TYPE_NUM) {
-		data = mtk_smmu_datas[smmu_type];
+		/* Pair with publication after successful IOMMU registration. */
+		data = smp_load_acquire(&mtk_smmu_datas[smmu_type]);
 		if (data != NULL)
 			return data;
 	}
@@ -1516,68 +1518,97 @@ static int mtk_smmu_sec_setup_irqs(struct arm_smmu_device *smmu, bool enable)
 	return 0;
 }
 
-static inline void mtk_smmu_irq_setup(struct mtk_smmu_data *data, bool enable)
+/* Keep recovery state out of the types exported via mtk_smmu_set_ops(). */
+struct mtk_smmu_instance {
+	struct mtk_smmu_data data;
+	atomic_t irq_paused;
+	unsigned int irq_restart_retries;
+	bool irq_fast_retry_used;
+};
+
+static int mtk_smmu_irq_setup(struct mtk_smmu_data *data, bool enable)
 {
 	struct arm_smmu_device *smmu = &data->smmu;
+	int ret, sec_ret;
 
-	pr_info("[%s] enable:%d smmu:%s\n", __func__, enable,
-		get_smmu_name(data->plat_data->smmu_type));
-
-	mtk_smmu_setup_irqs(smmu, enable);
-	mtk_smmu_sec_setup_irqs(smmu, enable);
+	/* Both banks need restoring even when one failed to acknowledge. */
+	ret = mtk_smmu_setup_irqs(smmu, enable);
+	sec_ret = mtk_smmu_sec_setup_irqs(smmu, enable);
+	return ret ? ret : sec_ret;
 }
 
 static void mtk_smmu_irq_restart(struct timer_list *t)
 {
 	struct mtk_smmu_data *data = timer_container_of(data, t, irq_pause_timer);
-	struct arm_smmu_device *smmu;
+	struct mtk_smmu_instance *inst = container_of(data, struct mtk_smmu_instance, data);
+	struct arm_smmu_device *smmu = &data->smmu;
 	int ret;
 
-	pr_info("[%s] smmu:%s\n", __func__,
-		get_smmu_name(data->plat_data->smmu_type));
-
-	smmu = &data->smmu;
 	ret = mtk_smmu_power_get(smmu);
-	if (ret) {
-		dev_info(smmu->dev, "[%s] power_status:%d\n", __func__, ret);
+	/* One extra timer tick for a missed MM power vote, never for an ACK error. */
+	if ((ret == -EIO || ret == -EAGAIN || ret == -EBUSY) &&
+	    data->plat_data->smmu_plat == SMMU_MT6989 &&
+	    data->plat_data->smmu_type == MM_SMMU && !inst->irq_fast_retry_used) {
+		inst->irq_fast_retry_used = true;
+		dev_info(smmu->dev, "IRQ restart PM error: %d, retry next tick\n", ret);
+		mod_timer(t, jiffies + 1);
 		return;
 	}
+	if (!ret) {
+		ret = mtk_smmu_irq_setup(data, true);
+		mtk_smmu_power_put(smmu);
+	}
 
-	mtk_smmu_irq_setup(data, true);
-
-	mtk_smmu_power_put(smmu);
-
+	if (ret) {
+		if (inst->irq_restart_retries < SMMU_IRQ_RESTART_RETRIES) {
+			inst->irq_restart_retries++;
+			dev_info(smmu->dev, "IRQ restart failed: %d, retry %u\n",
+				 ret, inst->irq_restart_retries);
+			mod_timer(t, jiffies + SMMU_IRQ_DISABLE_TIME * HZ);
+			return;
+		}
+		dev_err(smmu->dev, "IRQ restart retries exhausted: %d\n", ret);
+	}
 #ifdef MTK_SMMU_DEBUG
-	mtk_iommu_debug_reset();
+	if (!ret)
+		mtk_iommu_debug_reset();
 #endif
+	atomic_set_release(&inst->irq_paused, 0);
 }
 
-static int mtk_smmu_irq_pause_timer_init(struct mtk_smmu_data *data)
+void mtk_smmu_irq_stop(struct arm_smmu_device *smmu)
 {
-	pr_info("[%s] smmu:%s\n", __func__,
-		get_smmu_name(data->plat_data->smmu_type));
+	struct mtk_smmu_data *data = to_mtk_smmu_data(smmu);
+	struct mtk_smmu_instance *inst = container_of(data, struct mtk_smmu_instance, data);
+
+	/* The combined IRQ is the only source of new pauses and is drained. */
+	timer_shutdown_sync(&data->irq_pause_timer);
+	atomic_set(&inst->irq_paused, 1);
+}
+
+static void mtk_smmu_irq_pause_timer_init(struct mtk_smmu_data *data)
+{
+	struct mtk_smmu_instance *inst = container_of(data, struct mtk_smmu_instance, data);
 
 	timer_setup(&data->irq_pause_timer, mtk_smmu_irq_restart, 0);
-
+	atomic_set(&inst->irq_paused, 0);
 	data->irq_first_jiffies = 0;
 	data->irq_cnt = 0;
-
-	return 0;
 }
 
-static int mtk_smmu_irq_pause(struct mtk_smmu_data *data, int delay)
+static void mtk_smmu_irq_pause(struct mtk_smmu_data *data, int delay)
 {
+	struct mtk_smmu_instance *inst = container_of(data, struct mtk_smmu_instance, data);
+
+	/* Partial masking can leave one bank live during recovery. */
+	if (atomic_cmpxchg(&inst->irq_paused, 0, 1))
+		return;
+
 	pr_info("[%s] delay:%d\n", __func__, delay);
-
-	/* disable all intr */
+	inst->irq_restart_retries = 0;
+	inst->irq_fast_retry_used = false;
 	mtk_smmu_irq_setup(data, false);
-
-	/* delay seconds */
-	data->irq_pause_timer.expires = jiffies + delay * HZ;
-	if (!timer_pending(&data->irq_pause_timer))
-		add_timer(&data->irq_pause_timer);
-
-	return 0;
+	mod_timer(&data->irq_pause_timer, jiffies + delay * HZ);
 }
 
 static void mtk_smmu_irq_record(struct mtk_smmu_data *data)
@@ -1641,9 +1672,8 @@ static bool smmu_ras_irq_detected(unsigned int irq_sta)
 	return false;
 }
 
-static int mtk_smmu_irq_handler(int irq, void *dev)
+int mtk_smmu_handle_irq(int irq, struct arm_smmu_device *smmu, bool count_irq)
 {
-	struct arm_smmu_device *smmu = dev;
 	struct mtk_smmu_data *data = to_mtk_smmu_data(smmu);
 	u32 gerror, gerrorn, active;
 	struct smmuv3_pmu_device *pmu_device;
@@ -1656,7 +1686,7 @@ static int mtk_smmu_irq_handler(int irq, void *dev)
 	active = gerror ^ gerrorn;
 	if (!(active & GERROR_ERR_MASK)) {
 		/* try to secure interrupt process which maybe trigger by secure */
-		if (mtk_smmu_sec_irq_process(irq, dev) == IRQ_HANDLED) {
+		if (mtk_smmu_sec_irq_process(irq, smmu) == IRQ_HANDLED) {
 			mtk_smmu_irq_record(data);
 			return IRQ_HANDLED;
 		}
@@ -1672,7 +1702,9 @@ static int mtk_smmu_irq_handler(int irq, void *dev)
 			atomic_set(&data->ras_detected, 0);
 	}
 
-	mtk_smmu_irq_record(data);
+	/* Empty MM replays must not trigger the ten-second storm pause. */
+	if (count_irq || irq_sta || (active & GERROR_ERR_MASK))
+		mtk_smmu_irq_record(data);
 
 	spin_lock_irqsave(&data->pmu_lock, flags);
 	list_for_each_entry(pmu_device, &data->pmu_devices, node) {
@@ -1682,6 +1714,11 @@ static int mtk_smmu_irq_handler(int irq, void *dev)
 	spin_unlock_irqrestore(&data->pmu_lock, flags);
 
 	return IRQ_HANDLED;
+}
+
+static int mtk_smmu_irq_handler(int irq, void *dev)
+{
+	return mtk_smmu_handle_irq(irq, dev, true);
 }
 
 static void mtk_smmu_evt_dump(struct arm_smmu_device *smmu, u64 *evt)
@@ -2528,6 +2565,8 @@ static int mtk_smmu_data_init(struct mtk_smmu_data *data)
 		 __func__, data->plat_data->smmu_plat, data->plat_data->flags,
 		 data->plat_data->smmu_type);
 
+	mtk_smmu_irq_pause_timer_init(data);
+
 	mtk_smmu_parse_driver_properties(data);
 
 	mtk_smmu_config_translation(data);
@@ -2543,8 +2582,6 @@ static int mtk_smmu_data_init(struct mtk_smmu_data *data)
 
 	populate_iommu_groups(data, dev->of_node);
 
-	mtk_smmu_irq_pause_timer_init(data);
-
 	data->hw_init_flag = 0;
 	atomic_set(&data->ras_detected, 0);
 
@@ -2554,15 +2591,18 @@ static int mtk_smmu_data_init(struct mtk_smmu_data *data)
 static struct arm_smmu_device *mtk_smmu_create(struct arm_smmu_device *smmu,
 					       const struct arm_smmu_impl *impl)
 {
+	struct mtk_smmu_instance *inst;
 	struct mtk_smmu_data *data;
+	int ret;
 
 	if (!smmu)
 		return ERR_PTR(-ENOMEM);
 
-	data = devm_kzalloc(smmu->dev, sizeof(*data), GFP_KERNEL);
-	if (!data)
+	inst = devm_kzalloc(smmu->dev, sizeof(*inst), GFP_KERNEL);
+	if (!inst)
 		return ERR_PTR(-ENOMEM);
 
+	data = &inst->data;
 	data->smmu.dev = smmu->dev;
 	data->smmu.base = smmu->base;
 	data->smmu.page1 = smmu->page1;
@@ -2571,15 +2611,28 @@ static struct arm_smmu_device *mtk_smmu_create(struct arm_smmu_device *smmu,
 	data->smmu.impl = impl;
 	INIT_LIST_HEAD(&data->pmu_devices);
 
-	mtk_smmu_data_init(data);
+	ret = mtk_smmu_data_init(data);
+	if (ret)
+		return ERR_PTR(ret);
 
 	devm_kfree(smmu->dev, smmu);
+	return &data->smmu;
+}
 
-	mtk_smmu_datas[data->plat_data->smmu_type] = data;
+void mtk_smmu_debug_register(struct arm_smmu_device *smmu)
+{
+	struct mtk_smmu_data *data = to_mtk_smmu_data(smmu);
 
 	mtk_smmu_set_ops(&mtk_smmu_dbg_ops);
+	/* Publish initialized data to debug readers only once probe succeeds. */
+	smp_store_release(&mtk_smmu_datas[data->plat_data->smmu_type], data);
+}
 
-	return &data->smmu;
+void mtk_smmu_debug_unregister(struct arm_smmu_device *smmu)
+{
+	struct mtk_smmu_data *data = to_mtk_smmu_data(smmu);
+
+	cmpxchg(&mtk_smmu_datas[data->plat_data->smmu_type], data, NULL);
 }
 
 struct arm_smmu_device *mtk_smmu_v3_impl_init(struct arm_smmu_device *smmu)

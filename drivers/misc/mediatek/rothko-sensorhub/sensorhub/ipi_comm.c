@@ -299,7 +299,7 @@ int ipi_comm_init(void)
 	INIT_LIST_HEAD(&controller.head);
 	spin_lock_init(&controller.lock);
 	controller.workqueue = alloc_workqueue("ipi_comm",
-		WQ_MEM_RECLAIM | WQ_HIGHPRI, 0);
+		WQ_PERCPU | WQ_MEM_RECLAIM | WQ_HIGHPRI, 0);
 	if (controller.workqueue == NULL) {
 		pr_err("create workqueue fail\n");
 		return -ENOMEM;

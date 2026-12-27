@@ -168,6 +168,8 @@ int mtk_smmu_pm_get(uint32_t smmu_type)
 
 	ret = mtk_smmu_atf_call_common(smmu_type, SMMU_SECURE_PM_GET);
 	if (ret) {
+		if (smmu_type == MM_SMMU)
+			pr_info_once("MM-SMMU first PM_GET failure: firmware status %d\n", ret);
 		pr_debug("%s, smc call fail:%d, type:%u\n", __func__, ret, smmu_type);
 		/* The IOMMU probe caller passes failures to ERR_PTR(). */
 		return ret < 0 ? ret : -EIO;

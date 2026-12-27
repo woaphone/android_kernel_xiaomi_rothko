@@ -145,19 +145,29 @@ int adsp_awake_unlock(u32 cid)
 {
 	int msg = AP_AWAKE_UNLOCK_MASK;
 	int ret = ADSP_IPI_BUSY;
+	int attempt;
 
 	if (cid >= get_adsp_core_total()) {
 		ret = -EINVAL;
 		goto ERROR;
 	}
 
-	if (!is_adsp_ready(cid) || !adsp_feature_is_active(cid)) {
-		ret = -ENODEV;
-		goto ERROR;
+	/*
+	 * Boot and resume can race other senders on the same mailbox. Only
+	 * BUSY is a pre-send failure. Never repeat an accepted message.
+	 */
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			usleep_range(1000, 1500);
+		if (!is_adsp_ready(cid) || !adsp_feature_is_active(cid)) {
+			ret = -ENODEV;
+			goto ERROR;
+		}
+
+		ret = adsp_push_message(ADSP_IPI_DVFS_WAKE, &msg, sizeof(msg), WAIT_MS, cid);
+		if (ret != ADSP_IPI_BUSY)
+			break;
 	}
-
-	ret = adsp_push_message(ADSP_IPI_DVFS_WAKE, &msg, sizeof(u32), WAIT_MS, cid);
-
 	if (ret)
 		goto ERROR;
 
