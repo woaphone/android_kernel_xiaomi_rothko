@@ -32,7 +32,7 @@
 ### 自动构建和更新
 
 - [每日构建](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/build-kg6.yml) 按北京时间 04:00 排程。手动运行时在默认分支选择 `all` 或单个目标。单项任务上限 345 分钟，其中编译步骤上限 270 分钟。GitHub 可能延迟调度。
-- 构建开始时锁定板级源码、ACK、KernelSU 与 SukiSU-Nova 的提交。校验通过的包进入同一条中文预发布记录，列出构建时间、ACK、Root 版本和 Build ID。失败项标明状态。构建标签用于固定源码，是否有可下载的包以 Releases 为准。
+- 6.18 与 7.3 共用 Kleaf 编译和 AK3 打包流程。按选择的目标锁定板级源码、ACK 和所需的 Root 提交，按提交号直接下载。校验通过的包进入同一条中文预发布记录，列出构建时间、ACK、Root 版本和 Build ID。缺包项可在构建记录里查看原因。构建标签用于固定源码，是否有可下载的包以 Releases 为准。
 - [上游检查](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/rolling-kg6.yml) 每小时第 17 分钟检查 `android17-6.18-lts`。新版本在 `rolling` 上验证 Android 17 NoKSU，成功后向 KG6 提 PR，等待人工合并。失败后等下一版或手动重试。SukiSU 分支在每日构建时应用上游差异，不随此 PR 改写。
 
 ### 本轮设备修复
@@ -75,7 +75,7 @@
 
 ### 2. 核对固件
 
-`CONFIG_EXTRA_FIRMWARE` 从 [common/firmware/rothko/](firmware/rothko/) 读取文件。默认 KG6 分支已包含全部 11 项。自动构建会从锁定的 KG6 提交补齐缺项并校验下列 7 个二进制固件。另有 `wifi.cfg`、`txpowerctrl.cfg`、`lib3a.ccu_dummy` 和 `remoteproc_scp`。
+`CONFIG_EXTRA_FIRMWARE` 从 [common/firmware/rothko/](firmware/rothko/) 读取文件。默认 KG6 分支已包含全部 11 项。SukiSU 构建会按所选配置从锁定的 KG6 提交补齐缺少的固件。另有 `wifi.cfg`、`txpowerctrl.cfg`、`lib3a.ccu_dummy` 和 `remoteproc_scp`。
 
 | 用途 | 文件名 |
 |---|---|

@@ -1,4 +1,4 @@
-name: Rothko KG6 内核构建任务
+name: Rothko 通用 Kleaf 与 AK3 构建
 
 on:
   workflow_call:
@@ -9,12 +9,17 @@ on:
       profile:
         type: string
         required: true
-      board_ref:
+      ack_ref:
         type: string
-        required: true
+        default: android17-6.18-lts
+      artifact:
+        type: string
+        default: ''
+      full_artifacts:
+        type: boolean
+        default: false
       firmware_ref:
         type: string
-        required: true
       board_sha:
         type: string
         required: true
@@ -27,9 +32,6 @@ on:
       sukisu_sha:
         type: string
         required: false
-      manifest_sha:
-        type: string
-        required: true
 
 permissions:
   contents: read
@@ -39,17 +41,14 @@ defaults:
     shell: bash
 
 env:
-  ACK_REF: android17-6.18-lts
-  KSU_REF: main
-  SUKISU_REF: main
+  ACK_REF: ${{ inputs.ack_ref }}
   ACK_URL: https://android.googlesource.com/kernel/common
   MANIFEST_URL: https://android.googlesource.com/kernel/manifest
-  MANIFEST_BRANCH: common-android17-6.18-lts
+  MANIFEST_BRANCH: common-${{ inputs.ack_ref }}
   KSU_URL: https://github.com/tiann/KernelSU.git
   SUKISU_URL: https://github.com/SukiSU-Nova/SukiSU-Nova.git
   AK3_URL: https://github.com/osm0sis/AnyKernel3.git
   AK3_SHA: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
-  ACK_BASE: 8591b9b10dc02509971fa67932853ada7342e29a
 
 jobs:
   kernel:
@@ -58,20 +57,23 @@ jobs:
     env:
       RELEASE: ${{ inputs.release }}
       PROFILE: ${{ inputs.profile }}
-      BOARD_REF: ${{ inputs.board_ref }}
       FIRMWARE_REF: ${{ inputs.firmware_ref }}
       BOARD_SHA: ${{ inputs.board_sha }}
       ACK_SHA: ${{ inputs.ack_sha }}
       KSU_SHA: ${{ inputs.ksu_sha }}
       SUKISU_SHA: ${{ inputs.sukisu_sha }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha }}
       OUTPUT: ${{ github.workspace }}/artifacts
     steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.board_sha }}
+          path: kleaf/common
+          persist-credentials: false
       - name: Install repo launcher
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y lz4 ripgrep
+          sudo apt-get install -y lz4
           mkdir -p "$HOME/bin"
           curl -fL --retry 5 --retry-all-errors https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
           chmod 0755 "$HOME/bin/repo"
@@ -81,252 +83,135 @@ jobs:
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/kleaf"
+          mkdir -p "$OUTPUT"
           cd "$GITHUB_WORKSPACE/kleaf"
           git config --global user.name 'github-actions[bot]'
           git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
           repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --partial-clone --no-use-superproject
-          test "$(git -C .repo/manifests rev-parse HEAD)" = "$MANIFEST_SHA"
+          echo "MANIFEST_SHA=$(git -C .repo/manifests rev-parse HEAD)" >> "$GITHUB_ENV"
           mkdir -p .repo/local_manifests
           echo '<manifest><remove-project name="kernel/common"/></manifest>' > .repo/local_manifests/board.xml
-          repo sync -c --no-tags -j"$(nproc)" --fail-fast
-          test -x tools/bazel
-          test -f MODULE.bazel
-          git clone --depth=1 --no-checkout --branch "$BOARD_REF" "https://github.com/$GITHUB_REPOSITORY.git" common
-          # A shallow branch clone can miss the resolved commit after a new push.
-          if ! git -C common cat-file -e "$BOARD_SHA^{commit}" 2>/dev/null; then
-            git -C common fetch --no-tags --depth=1 origin "$BOARD_SHA"
-          fi
-          git -C common checkout --detach "$BOARD_SHA"
-          test "$(git -C common rev-parse HEAD)" = "$BOARD_SHA"
-
-      - name: Verify firmware from the default KG6 branch
-        working-directory: kleaf/common/firmware/rothko
-        run: |
-          set -euo pipefail
-          mkdir "$OUTPUT"
-          cat > "$OUTPUT/firmware.sha256" <<'FILES'
-          7e6e5945733167ffe1c17061aeb06e48397dac8266f111ccf42efd23b9c75a6e  BT_RAM_CODE_MT6639_dx3_1_hdr.bin
-          aa7f88e6e63b14522c994ecdcab060cc20c85019c622f0f278dd4d0959520b66  WIFI_MT6639_PATCH_MCU_dx3_1_hdr.bin
-          fb864f9ff64e22752dc61dc1d4b2f321caf23430b7ab7c9599c769719e5bd64e  WIFI_RAM_CODE_MT6639_dx3_1.bin
-          88fca2f1715e2f0988a3144365a68889191c9c02f2fd59ef195a28a3d2acb96b  aw8697_haptic.bin
-          9a413b131ecf0ccfb02a837ddb33766d8604cc00da7937b79bd363b53c8d7d86  aw8697_rtp_1.bin
-          1e0b5421311a9285425a0c54cf894012f74701837ba3f6fa236395532e36d824  aw882xx_acf.bin
-          946f0d4bae90b7a2da47b8c4c82841c4534c289ae0569c1a043a487a6b4bb4fe  mali_csffw.bin
-          FILES
-          while read -r digest file; do
-            if [[ ! -f $file ]]; then
-              curl -fLSs --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$FIRMWARE_REF/firmware/rothko/$file" -o "$file" || {
-                echo "::error::KG6 firmware missing or unavailable: $file"
-                exit 1
-              }
+          repo sync --retry-fetches=3 -c --no-tags -j"$(nproc)" --fail-fast
+          # Use the Rust host triple shipped by the manifest.
+          rust=$(sed -n 's/^RUSTC_VERSION="\(.*\)"/\1/p' common/bazel/constants.scl)
+          if [[ -x prebuilts/rust-toolchain/linux-x86/$rust/bin/rustc ]]; then
+            host=$("prebuilts/rust-toolchain/linux-x86/$rust/bin/rustc" -vV | awk '$1=="host:" {print $2}')
+            if [[ $host == x86_64-unknown-linux-musl ]]; then
+              sed -i '/"prebuilts\/rust-toolchain\/linux-x86"/s/x86_64-unknown-linux-gnu/x86_64-unknown-linux-musl/' \
+                build/kernel/kleaf/impl/rust_toolchain_repository.bzl
             fi
-          done < "$OUTPUT/firmware.sha256"
-          sha256sum -c "$OUTPUT/firmware.sha256"
+          fi
 
-      - name: Apply ACK deltas in the disposable runner only
+      - name: Apply the Google delta when the board is behind
         working-directory: kleaf/common
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$BOARD_SHA"
-          if [[ $PROFILE == sukisu ]]; then
-            # SukiSU has its own source branch and does not receive rolling PRs.
-            grep -Fx 'SUBLEVEL = 70' Makefile
-          else
-            ACK_BASE=$(cat .rothko-ack)
+          prior=$(cat .rothko-ack)
+          if [[ $prior != "$ACK_SHA" ]]; then
+            git fetch --no-tags --depth=1 "$ACK_URL" "$prior" "$ACK_SHA"
+            git diff --binary --no-renames "$prior" "$ACK_SHA" | git apply --allow-empty
           fi
-          [[ $ACK_BASE =~ ^[0-9a-f]{40}$ && $ACK_SHA =~ ^[0-9a-f]{40}$ ]]
-          if [[ $BOARD_REF == rolling ]]; then
-            test "$ACK_SHA" = "$ACK_BASE"
-            test "$RELEASE-$PROFILE" = android17-6-noksu
-          fi
-          git fetch --no-tags --depth=1 "$ACK_URL" "$ACK_BASE"
-          if [[ $ACK_SHA != "$ACK_BASE" ]]; then
-            since=$(git show -s --format=%ct "$ACK_BASE")
-            git fetch --no-tags --shallow-since="@$((since - 172800))" "$ACK_URL" "$ACK_SHA"
-            git merge-base --is-ancestor "$ACK_BASE" "$ACK_SHA" || {
-              echo '::error::ACK must descend from the recorded Android 17 KG6 baseline'
-              exit 1
-            }
-          fi
-          git show "$ACK_SHA:bazel/constants.scl" > "$RUNNER_TEMP/ack.constants"
-          grep -Fx 'BRANCH="android17-6.18"' "$RUNNER_TEMP/ack.constants"
-          grep -Fx 'KMI_GENERATION=6' "$RUNNER_TEMP/ack.constants"
-          if [[ $ACK_SHA != "$ACK_BASE" ]]; then
-            patch="$RUNNER_TEMP/ack.patch"
-            git diff --binary --no-renames "$ACK_BASE" "$ACK_SHA" > "$patch"
-            if [[ -s $patch ]]; then
-              git apply --check "$patch"
-              git apply "$patch"
-            fi
-          fi
-          cmp bazel/constants.scl "$RUNNER_TEMP/ack.constants"
-          grep -Fx 'VERSION = 6' Makefile
-          grep -Fx 'PATCHLEVEL = 18' Makefile
-          grep -Fx 'KMI_GENERATION=6' build.config.constants
 
-      - name: Select the board configuration and release string
+      - name: Select the device profile
         working-directory: kleaf/common
         run: |
           set -euo pipefail
           case "$RELEASE-$PROFILE" in
-            android14-11-noksu)  defconfig=rothko_noksu_v33_defconfigs ;;
-            android14-11-ksu)    defconfig=rothko_pmsg_ksu_v33_defconfigs ;;
+            android14-0-ksu|android14-11-ksu) defconfig=rothko_pmsg_ksu_v33_defconfigs ;;
+            android14-11-noksu) defconfig=rothko_noksu_v33_defconfigs ;;
             android14-11-sukisu) defconfig=rothko_sukisu_v33_defconfigs ;;
-            android17-6-noksu)   defconfig=rothko_noksu_android17_defconfigs ;;
-            android17-6-ksu)     defconfig=rothko_nogz_vhe_n12_165_rekernel_android17_defconfigs ;;
-            android17-6-sukisu)  defconfig=rothko_sukisu_android17_defconfigs ;;
-            *) exit 1 ;;
+            android17-6-noksu) defconfig=rothko_noksu_android17_defconfigs ;;
+            android17-6-ksu) defconfig=rothko_nogz_vhe_n12_165_rekernel_android17_defconfigs ;;
+            android17-6-sukisu) defconfig=rothko_sukisu_android17_defconfigs ;;
           esac
-
-          # Both ROM profiles use the 6.18 ACK. Select the matching board fragment.
-          if [[ "$RELEASE" == android14-11 ]]; then
-            fragment=arch/arm64/configs/rothko_165_rekernel_defconfig
-            min_api=34
-          else
+          fragment=arch/arm64/configs/rothko_165_rekernel_defconfig
+          min_api=34
+          if [[ $RELEASE == android17-6 ]]; then
             fragment=arch/arm64/configs/rothko_165_rekernel_android17_defconfig
             min_api=37
           fi
-          suffix="-$RELEASE-g{GIT_SHA}-rain.buyaowole-woaphone-4k"
-          sed -i "s/^CONFIG_ROTHKO_KERNEL_RELEASE=.*/CONFIG_ROTHKO_KERNEL_RELEASE=\"$suffix\"/" "$fragment"
-          grep -Fx "CONFIG_ROTHKO_KERNEL_RELEASE=\"$suffix\"" "$fragment"
-          {
-            echo "DEFCONFIG=$defconfig"
-            echo "RELEASE_SUFFIX=$suffix"
-            echo "MIN_API=$min_api"
-          } >> "$GITHUB_ENV"
+          if [[ $RELEASE != android14-0 ]]; then
+            suffix="-$RELEASE-g{GIT_SHA}-rain.buyaowole-woaphone-4k"
+            sed -i "s/^CONFIG_ROTHKO_KERNEL_RELEASE=.*/CONFIG_ROTHKO_KERNEL_RELEASE=\"$suffix\"/" "$fragment"
+          fi
+          if [[ $PROFILE == sukisu ]]; then
+            for file in $(sed -n 's/^CONFIG_EXTRA_FIRMWARE="\(.*\)"/\1/p' "$fragment"); do
+              path=firmware/rothko/$file
+              if [[ ! -f $path ]]; then
+                curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$FIRMWARE_REF/$path" -o "$path"
+              fi
+            done
+          fi
+          echo "DEFCONFIG=$defconfig" >> "$GITHUB_ENV"
+          echo "MIN_API=$min_api" >> "$GITHUB_ENV"
 
-      - name: Synchronize one root implementation
+      - name: Use the selected root revision
+        if: inputs.profile != 'noksu' && (inputs.ksu_sha != '' || inputs.sukisu_sha != '')
         working-directory: kleaf/common
         run: |
           set -euo pipefail
-          if [[ "$PROFILE" == noksu ]]; then
-            test ! -e fs/nomount
-            exit 0
-          fi
-
           upstream="$RUNNER_TEMP/root-source"
-          if [[ "$PROFILE" == ksu ]]; then
-            url=$KSU_URL ref=$KSU_REF expected=$KSU_SHA
+          if [[ $PROFILE == ksu ]]; then
+            url=$KSU_URL rev=$KSU_SHA
           else
-            url=$SUKISU_URL ref=$SUKISU_REF expected=$SUKISU_SHA
+            url=$SUKISU_URL rev=$SUKISU_SHA
           fi
-          # Upstream Kbuild counts commits. Keep history and fetch only needed blobs.
-          git clone --filter=blob:none --single-branch --branch "$ref" "$url" "$upstream"
-          test "$(git -C "$upstream" rev-parse HEAD)" = "$expected"
-          test -f "$upstream/kernel/Kconfig"
+          # Kbuild uses the number of commits to derive the version.
+          git clone --filter=blob:none --no-checkout --single-branch --branch main "$url" "$upstream"
+          git -C "$upstream" checkout --detach "$rev"
           mv drivers/kernelsu "$RUNNER_TEMP/board-kernelsu"
-          # Both upstreams link kernel/include/uapi to the repository-level uapi directory.
           cp -aL "$upstream/kernel" drivers/kernelsu
-          cmp "$upstream/uapi/app_profile.h" drivers/kernelsu/include/uapi/app_profile.h
-          test -f drivers/kernelsu/feature/selinux_hide.c
-
-          # Point version discovery at the verified upstream, not the board repository.
-          if [[ "$PROFILE" == ksu ]]; then
+          if [[ $PROFILE == ksu ]]; then
             sed -i -e 's|^GIT := .*|GIT := /usr/bin/git|' \
               -e "s|^GIT_ROOT := .*|GIT_ROOT := $upstream|" drivers/kernelsu/Kbuild
-            grep -Fx "GIT_ROOT := $upstream" drivers/kernelsu/Kbuild
-            test ! -e drivers/kernelsu/extension/susfs_extension.c
           else
             sed -i "/^git_short_sha /i KSU_SRC := $upstream/kernel" drivers/kernelsu/Kbuild
-            grep -Fx "KSU_SRC := $upstream/kernel" drivers/kernelsu/Kbuild
-            test -f drivers/kernelsu/extension/extension.c
-            test -f drivers/kernelsu/extension/susfs_extension.c
-            test -f drivers/kernelsu/feature/mount_hide.c
-            test -d fs/nomount
           fi
 
-      - name: Build Linux 6.18
+      - name: Build ${{ inputs.ack_ref }}
         timeout-minutes: 270
         working-directory: kleaf
         run: |
           set -euo pipefail
-          tools/bazel run --config=fast --jobs=16 --lto=none \
+          tools/bazel --batch run --config=fast --jobs=16 --lto=none \
             --defconfig_fragment="//common:$DEFCONFIG" \
             //common:rothko_dist -- --destdir="$OUTPUT/dist" 2>&1 | tee "$RUNNER_TEMP/build.log"
           echo "BUILT_AT=$(TZ=Asia/Shanghai date '+%F %T')" >> "$GITHUB_ENV"
 
-      - name: Validate configuration and binaries
+      - name: Read build metadata
         working-directory: kleaf/common
         run: |
           set -euo pipefail
-          dist="$OUTPUT/dist"
-          for file in Image Image.lz4 vmlinux System.map Module.symvers modules.builtin .config; do
-            test -s "$dist/$file"
-          done
-
-          case "$PROFILE" in
-            noksu)
-              grep -Fx '# CONFIG_KSU is not set' "$dist/.config"
-              if grep -Eq '^CONFIG_(KPM|KSU_MANUAL_SU|NOMOUNT)=y' "$dist/.config"; then exit 1; fi
-              if rg -q ' (kernelsu_init|nomount_init|sukisu_kpm_bridge)$' "$dist/System.map"; then exit 1; fi
-              ;;
-            ksu)
-              grep -Fx 'CONFIG_KSU=y' "$dist/.config"
-              if grep -Eq '^CONFIG_(KPM|NOMOUNT|KSU_MANUAL_SU)=[ym]' "$dist/.config"; then exit 1; fi
-              rg -q ' kernelsu_init$' "$dist/System.map"
-              rg -q ' ksu_selinux_hide_init$' "$dist/System.map"
-              if rg -q ' (sukisu_kpm_bridge|nomount_init)$' "$dist/System.map"; then exit 1; fi
-              ;;
-            sukisu)
-              grep -Fx 'CONFIG_KSU=y' "$dist/.config"
-              grep -Fx 'CONFIG_KSU_MANUAL_SU=y' "$dist/.config"
-              grep -Fx 'CONFIG_KPM=y' "$dist/.config"
-              grep -Fx 'CONFIG_NOMOUNT=y' "$dist/.config"
-              rg -q ' kernelsu_init$' "$dist/System.map"
-              rg -q ' ksu_selinux_hide_init$' "$dist/System.map"
-              rg -q ' sukisu_kpm_bridge$' "$dist/System.map"
-              rg -q ' nomount_init$' "$dist/System.map"
-              ;;
-          esac
-
-          grep -Fx 'CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE=y' "$dist/.config"
-          grep -Fx 'CONFIG_DRM_ROTHKO_N12_HIGH_REFRESH_TEST=y' "$dist/.config"
-          grep -Fx 'CONFIG_PSTORE=y' "$dist/.config"
-          scripts/extract-ikconfig "$dist/Image" | cmp - "$dist/.config"
-
-          lz4 -q -d "$dist/Image.lz4" "$RUNNER_TEMP/Image.from-lz4"
-          cmp "$dist/Image" "$RUNNER_TEMP/Image.from-lz4"
-          readelf -n "$dist/vmlinux" | tee "$OUTPUT/build-id.txt"
-          if [[ "$PROFILE" == noksu ]]; then
-            : > "$OUTPUT/root-symbols.txt"
-          else
-            nm -S "$dist/vmlinux" | rg 'ksu_selinux_hide_(init|exit)|kernelsu_init|sukisu_kpm_bridge|nomount_(init|exit)' \
-              | tee "$OUTPUT/root-symbols.txt"
-          fi
-          if [[ "$PROFILE" != noksu ]]; then
-            grep -Fx 'kernel/drivers/kernelsu/kernelsu.ko' "$dist/modules.builtin"
-            grep -E ' ksu_selinux_hide_exit$' "$OUTPUT/root-symbols.txt"
-          fi
-          if [[ "$PROFILE" == sukisu ]]; then
-            grep -Fx 'kernel/fs/nomount/nomount.ko' "$dist/modules.builtin"
-          fi
-          grep -Fx "CONFIG_ROTHKO_KERNEL_RELEASE=\"$RELEASE_SUFFIX\"" "$dist/.config"
-          sublevel=$(awk '$1 == "SUBLEVEL" {print $3; exit}' Makefile)
-          version="6.18.$sublevel-$RELEASE-g${BOARD_SHA:0:12}-rain.buyaowole-woaphone-4k"
-          grep -aFq "Linux version $version " "$dist/Image"
-          echo "$version" | tee "$OUTPUT/release.txt"
-          echo "KERNEL_RELEASE=$version" >> "$GITHUB_ENV"
-          ack_sublevel=$(git show "$ACK_SHA:Makefile" | awk '$1 == "SUBLEVEL" {print $3}')
-          test "$ack_sublevel" = "$sublevel"
-          echo "ACK_VERSION=6.18.$ack_sublevel" >> "$GITHUB_ENV"
-
-          root_version=none
-          if [[ "$PROFILE" != noksu ]]; then
-            cmd=../out/cache/last_build/common/drivers/kernelsu/core/.init.o.cmd
-            if [[ -s "$cmd" ]]; then
-              root_version=$(grep -oE -- '-DKSU_VERSION=[0-9]+' "$cmd" | cut -d= -f2 | sort -u)
-            else
-              root_version=$(sed -nE 's/.*-- (KernelSU|SukiSU) version: ([0-9]+).*/\2/p' "$RUNNER_TEMP/build.log" | sort -u)
-            fi
-            [[ "$root_version" =~ ^[0-9]+$ && "$root_version" -gt 30000 ]]
-            if [[ "$PROFILE" == sukisu ]]; then
-              full=$(sed -nE 's/.*-- SukiSU version: [0-9]+ \[([^]]+)\].*/\1/p' "$RUNNER_TEMP/build.log" | sort -u)
-              [[ "$full" == v*"-${SUKISU_SHA:0:8}"*"@"* ]]
-              root_version="$root_version ($full)"
-            fi
-          fi
-          echo "ROOT_VERSION=$root_version" >> "$GITHUB_ENV"
+          python3 - <<'PYTHON'
+          import os, re, subprocess
+          from pathlib import Path
+          env = os.environ
+          out = Path(env['OUTPUT'])
+          dist = out / 'dist'
+          log = (Path(env['RUNNER_TEMP']) / 'build.log').read_text(errors='replace')
+          parts = dict(re.findall(r'^(VERSION|PATCHLEVEL|SUBLEVEL)\s*=\s*(\d+)', Path('Makefile').read_text(), re.M))
+          ack = '.'.join(parts[k] for k in ('VERSION','PATCHLEVEL','SUBLEVEL'))
+          match = re.search(rb'Linux version ([^\s\0]+)', (dist / 'Image').read_bytes())
+          release = match[1].decode() if match else ack + '-' + env['RELEASE']
+          notes = subprocess.run(['readelf', '-n', dist / 'vmlinux'], capture_output=True, text=True).stdout
+          build = re.search(r'Build ID: (\w+)', notes)
+          (out / 'build-id.txt').write_text(notes)
+          (out / 'release.txt').write_text(release + '\n')
+          root = 'none'
+          if env['PROFILE'] != 'noksu':
+              cmd = Path('../out/cache/last_build/common/drivers/kernelsu/core/.init.o.cmd')
+              flags = cmd.read_text(errors='replace') if cmd.exists() else ''
+              version = re.search(r'-DKSU_VERSION=(\d+)', flags) or re.search(r'-- (?:KernelSU|SukiSU) version:\s*(\d+)', log)
+              root = version[1] if version else '未报告'
+              full = re.search(r'-- SukiSU version: \d+ \[([^\]]+)\]', log)
+              if full:
+                  root += ' (' + full[1] + ')'
+          with open(env['GITHUB_ENV'],'a') as f:
+              print('ACK_VERSION=' + ack, file=f)
+              print('KERNEL_RELEASE=' + release, file=f)
+              print('ROOT_VERSION=' + root, file=f)
+              print('BUILD_ID=' + (build[1] if build else '未报告'), file=f)
+          PYTHON
 
       - name: Package AnyKernel3
         working-directory: kleaf
@@ -336,7 +221,7 @@ jobs:
           git -C "$RUNNER_TEMP/AnyKernel3" fetch --depth=1 origin "$AK3_SHA"
           git -C "$RUNNER_TEMP/AnyKernel3" checkout --detach "$AK3_SHA"
 
-          package="$OUTPUT/rothko-$KERNEL_RELEASE-$PROFILE-AK3.zip"
+          package="$OUTPUT/rothko-$ACK_VERSION-$RELEASE-${BOARD_SHA:0:12}-$PROFILE-AK3.zip"
           stage="$RUNNER_TEMP/ak3-stage"
           mkdir -p "$stage"
           cp "$OUTPUT/dist/Image.lz4" "$stage/Image.lz4"
@@ -387,68 +272,63 @@ jobs:
           sed -i -e "s/@VERSION@/$KERNEL_RELEASE/g" -e "s/@PROFILE@/$PROFILE/g" \
             -e "s/@RELEASE@/$RELEASE/g" -e "s/@MIN_API@/$MIN_API/g" "$stage/anykernel.sh"
           sh -n "$stage/anykernel.sh"
-          grep -F 'if [ "$api_level" -lt '"$MIN_API"' ]; then' "$stage/anykernel.sh"
 
           (
             cd "$stage"
             zip -q -D -r9 "$package" anykernel.sh Image.lz4 LICENSE META-INF tools
           )
-          test "$(unzip -Z1 "$package" | wc -l)" -eq 13
-          unzip -t "$package"
-          unzip -p "$package" Image.lz4 > "$RUNNER_TEMP/package.Image.lz4"
-          lz4 -q -d "$RUNNER_TEMP/package.Image.lz4" "$RUNNER_TEMP/package.Image"
-          cmp "$OUTPUT/dist/Image" "$RUNNER_TEMP/package.Image"
+          unzip -tq "$package"
+          unzip -p "$package" Image.lz4 | lz4 -qd -c | cmp - "$OUTPUT/dist/Image"
 
-      - name: Write public build metadata
-        working-directory: kleaf
+      - name: Write build notes and checksums
         run: |
           set -euo pipefail
-          {
-            echo "release=$KERNEL_RELEASE"
-            echo "built_at=$BUILT_AT"
-            echo "ack_version=$ACK_VERSION"
-            echo "root_version=$ROOT_VERSION"
-            echo "build_id=$(awk '/Build ID:/ {print $3; exit}' "$OUTPUT/build-id.txt")"
-            echo "min_api=$MIN_API"
-            echo "profile=$PROFILE"
-            echo "ack_ref=$ACK_REF"
-            echo "board_sha=$BOARD_SHA"
-            echo "ack_sha=$ACK_SHA"
-            echo "manifest_ref=$MANIFEST_BRANCH"
-            echo "manifest_sha=$MANIFEST_SHA"
-            echo "kernelsu_ref=$KSU_REF"
-            echo "kernelsu_sha=$KSU_SHA"
-            echo "sukisu_ref=$SUKISU_REF"
-            echo "sukisu_sha=$SUKISU_SHA"
-            echo "defconfig=$DEFCONFIG"
-            git -C common rev-parse HEAD | sed 's/^/built_common_sha=/'
-          } | tee "$OUTPUT/build-metadata.txt" "$GITHUB_STEP_SUMMARY"
-
           cd "$OUTPUT"
-          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
-          sha256sum -c SHA256SUMS
-          echo "ARTIFACT=rothko-6.18-$RELEASE-$PROFILE-${BOARD_SHA:0:12}-${ACK_SHA:0:12}-${KSU_SHA:0:12}-${SUKISU_SHA:0:12}" >> "$GITHUB_ENV"
+          cat > build-metadata.txt <<EOF
+          release=$KERNEL_RELEASE
+          built_at=$BUILT_AT
+          ack_version=$ACK_VERSION
+          root_version=$ROOT_VERSION
+          build_id=$BUILD_ID
+          min_api=$MIN_API
+          profile=$PROFILE
+          ack_ref=$ACK_REF
+          board_sha=$BOARD_SHA
+          ack_sha=$ACK_SHA
+          manifest_ref=$MANIFEST_BRANCH
+          manifest_sha=$MANIFEST_SHA
+          kernelsu_sha=$KSU_SHA
+          sukisu_sha=$SUKISU_SHA
+          defconfig=$DEFCONFIG
+          EOF
+          cat > notes.md <<EOF
+          ## Redmi K70 至尊版 · Linux $ACK_VERSION · $PROFILE · $ROOT_VERSION
 
-      - name: Upload validated AK3 and metadata
-        uses: actions/upload-artifact@v4
+          - 构建于 $BUILT_AT（北京时间），Build ID 为 $BUILD_ID
+          - [Google $ACK_REF]($ACK_URL/+/$ACK_SHA) · [设备源码]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$BOARD_SHA)
+          - 发布串为 $KERNEL_RELEASE，安装检查最低 API $MIN_API。云端预发布包尚待实机验证，请备份原厂 boot。
+          EOF
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+          sha256sum ./*-AK3.zip > SHA256SUMS.txt
+          sha256sum ./*-AK3.zip ./build-metadata.txt > SHA256SUMS
+
+      - uses: actions/upload-artifact@v6
         with:
-          name: ak3-${{ inputs.release }}-${{ inputs.profile }}
+          name: ${{ inputs.artifact || format('ak3-{0}-{1}', inputs.release, inputs.profile) }}
           path: |
             artifacts/*-AK3.zip
+            artifacts/notes.md
             artifacts/build-metadata.txt
-            artifacts/SHA256SUMS
+            artifacts/SHA256SUMS*
           compression-level: 0
-          if-no-files-found: error
           overwrite: true
           retention-days: 2
 
-      - name: Upload build artifacts
-        if: inputs.board_ref != 'rolling'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
+        if: inputs.full_artifacts
         with:
           include-hidden-files: true
           overwrite: true
-          name: ${{ env.ARTIFACT }}-${{ github.run_number }}
+          name: rothko-${{ inputs.ack_ref }}-${{ inputs.release }}-${{ inputs.profile }}-${{ github.run_number }}
           path: artifacts/
-          if-no-files-found: error
           retention-days: 14

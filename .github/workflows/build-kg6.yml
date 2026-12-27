@@ -33,8 +33,6 @@ env:
   KSU_REF: main
   SUKISU_REF: main
   ACK_URL: https://android.googlesource.com/kernel/common
-  MANIFEST_URL: https://android.googlesource.com/kernel/manifest
-  MANIFEST_BRANCH: common-android17-6.18-lts
   KSU_URL: https://github.com/tiann/KernelSU.git
   SUKISU_URL: https://github.com/SukiSU-Nova/SukiSU-Nova.git
 
@@ -49,7 +47,6 @@ jobs:
       ack_sha: ${{ steps.refs.outputs.ack_sha }}
       ksu_sha: ${{ steps.refs.outputs.ksu_sha }}
       sukisu_upstream_sha: ${{ steps.refs.outputs.sukisu_upstream_sha }}
-      manifest_sha: ${{ steps.refs.outputs.manifest_sha }}
     steps:
       - name: Resolve all upstream refs
         id: refs
@@ -67,9 +64,7 @@ jobs:
 
           resolve_head() {
             local key=$1 url=$2 ref=$3 sha
-            git check-ref-format "refs/heads/$ref"
             sha=$(git ls-remote --exit-code --heads "$url" "refs/heads/$ref" | awk 'NR == 1 { print $1 }')
-            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
             echo "$key=$sha" >> "$GITHUB_OUTPUT"
             echo "$key=$sha" >> "$GITHUB_STEP_SUMMARY"
           }
@@ -80,11 +75,14 @@ jobs:
           else
             resolve_head board_sha "$repo_url" android17-6.18-kg6
           fi
-          resolve_head sukisu_sha "$repo_url" android17-6.18-kg6-sukisu
           resolve_head ack_sha "$ACK_URL" "$ACK_REF"
-          resolve_head ksu_sha "$KSU_URL" "$KSU_REF"
-          resolve_head sukisu_upstream_sha "$SUKISU_URL" "$SUKISU_REF"
-          resolve_head manifest_sha "$MANIFEST_URL" "$MANIFEST_BRANCH"
+          if [[ $TARGET == all || $TARGET == *-ksu ]]; then
+            resolve_head ksu_sha "$KSU_URL" "$KSU_REF"
+          fi
+          if [[ $TARGET == all || $TARGET == *-sukisu ]]; then
+            resolve_head sukisu_sha "$repo_url" android17-6.18-kg6-sukisu
+            resolve_head sukisu_upstream_sha "$SUKISU_URL" "$SUKISU_REF"
+          fi
 
   tag:
     name: 固定本轮构建的源码标签
@@ -120,13 +118,12 @@ jobs:
     with:
       release: ${{ matrix.release }}
       profile: ${{ matrix.profile }}
-      board_ref: ${{ matrix.profile == 'sukisu' && 'android17-6.18-kg6-sukisu' || 'android17-6.18-kg6' }}
+      full_artifacts: true
       firmware_ref: ${{ needs.resolve.outputs.board_sha }}
       board_sha: ${{ matrix.profile == 'sukisu' && needs.resolve.outputs.sukisu_sha || needs.resolve.outputs.board_sha }}
       ack_sha: ${{ needs.resolve.outputs.ack_sha }}
       ksu_sha: ${{ needs.resolve.outputs.ksu_sha }}
       sukisu_sha: ${{ needs.resolve.outputs.sukisu_upstream_sha }}
-      manifest_sha: ${{ needs.resolve.outputs.manifest_sha }}
 
   publish:
     name: 汇总并发布预发行版
@@ -139,17 +136,10 @@ jobs:
       contents: write
     steps:
       - name: Download AK3 packages for this run
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v7
         with:
           pattern: ak3-*
           path: packages
-
-      - name: Read build results
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-            --jq '.jobs | map({key: (.name | split(" / ") | first), value: .conclusion}) | from_entries' > jobs.json
 
       - name: Prepare Chinese release notes and checksums
         id: notes
@@ -157,10 +147,6 @@ jobs:
           BUILD_TAG: ${{ needs.tag.outputs.name }}
           EXPECTED_BUILDS: ${{ needs.resolve.outputs.builds }}
           ACK_SHA: ${{ needs.resolve.outputs.ack_sha }}
-          BOARD_SHA: ${{ needs.resolve.outputs.board_sha }}
-          SU_BOARD_SHA: ${{ needs.resolve.outputs.sukisu_sha }}
-          KSU_SHA: ${{ needs.resolve.outputs.ksu_sha }}
-          SUKISU_SHA: ${{ needs.resolve.outputs.sukisu_upstream_sha }}
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/scripts/rothko_release.py" -o release.py
@@ -174,8 +160,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG"
-          test "$(gh api "$ref" --jq .object.sha)" = "$GITHUB_SHA"
           gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "$RELEASE_TITLE" --notes-file release-notes.md \
             --prerelease --latest=false

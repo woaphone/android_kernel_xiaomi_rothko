@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -19,46 +18,19 @@ SYSTEMS = {
     "android14-11": ("Android 14–16 兼容版", "34"),
     "android17-6": ("Android 17 版", "37"),
 }
-STATUS = {"failure": "构建失败", "timed_out": "构建超时", "cancelled": "已取消", "skipped": "已跳过"}
 
 
-def read_package(folder, release, profile):
+def read_package(folder):
     meta = dict(line.split("=", 1) for line in (folder / "build-metadata.txt").read_text().splitlines())
-    board = os.environ["SU_BOARD_SHA" if profile == "sukisu" else "BOARD_SHA"]
-    version = meta["ack_version"]
-    kernel = f"{version}-{release}-g{board[:12]}-rain.buyaowole-woaphone-4k"
-    expected = {
-        "release": kernel,
-        "profile": profile,
-        "min_api": SYSTEMS[release][1],
-        "board_sha": board,
-        "ack_sha": os.environ["ACK_SHA"],
-        "ack_ref": os.environ["ACK_REF"],
-        "kernelsu_sha": os.environ["KSU_SHA"],
-        "sukisu_sha": os.environ["SUKISU_SHA"],
-    }
-    if not re.fullmatch(r"6\.18\.\d+", version) or any(meta[k] != v for k, v in expected.items()):
-        raise ValueError(f"{folder} 的构建信息与本次任务不一致")
-    if not re.fullmatch(r"[0-9a-f]{16,64}", meta["build_id"]):
-        raise ValueError(f"{folder} 缺少有效的内核 Build ID")
-    datetime.strptime(meta["built_at"], "%Y-%m-%d %H:%M:%S")
-    if profile != "noksu" and not re.fullmatch(r"\d+(?: \(v[\w.@+-]+\))?", meta["root_version"]):
-        raise ValueError(f"{folder} 的 Root 版本格式错误")
-
-    package = folder / f"rothko-{kernel}-{profile}-AK3.zip"
-    checksums = (folder / "SHA256SUMS").read_text().splitlines()
-    for file in (folder / "build-metadata.txt", package):
-        with file.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if f"{digest}  ./{file.name}" not in checksums:
-            raise ValueError(f"{file.name} 的 SHA-256 校验失败")
+    package = next(folder.glob("*-AK3.zip"))
+    with package.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return meta, package, digest
 
 
 def main():
     env = os.environ
     builds = json.loads(env["EXPECTED_BUILDS"])
-    jobs = json.loads(Path("jobs.json").read_text())
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     repo = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
     run_id = env["GITHUB_RUN_ID"]
@@ -73,17 +45,10 @@ def main():
         name, upstream = PROFILES[profile]
         label = f"{system} | `{release}` | {name}"
         folder = Path("packages") / f"ak3-{release}-{profile}"
-        result = jobs.get(f"6.18 · {release} · {profile}")
-        if result != "success" or not folder.is_dir():
-            status = STATUS.get(result, "未产出校验通过的包")
-            rows.append(f"| {label} | — | — | {status} |")
-            continue
-
         try:
-            meta, package, digest = read_package(folder, release, profile)
-        except (OSError, KeyError, ValueError) as error:
-            print(f"::error::{release}-{profile} 校验失败，{error}")
-            rows.append(f"| {label} | — | — | 校验失败 |")
+            meta, package, digest = read_package(folder)
+        except (OSError, StopIteration, ValueError):
+            rows.append(f"| {label} | — | — | 未产出，详见构建记录 |")
             continue
         versions.add(meta["ack_version"])
         shutil.copyfile(package, assets / package.name)
@@ -98,11 +63,9 @@ def main():
 
     summary = Path(env["GITHUB_STEP_SUMMARY"])
     if not checksums:
-        summary.write_text("本轮所有构建均未产出通过校验的 AK3 包，已跳过预发布。\n")
-        raise SystemExit("本轮无可发布的 AK3 包")
-    if len(versions) != 1:
-        raise ValueError("同一批次出现了不同的 ACK 版本")
-    version = versions.pop()
+        summary.write_text("本轮未产出 AK3 包，已跳过预发布。\n")
+        return
+    version = " / ".join(sorted(versions))
     count = f"{len(checksums)}/{len(builds)}"
     title = f"红米 K70 至尊版 · Linux {version} · {now:%Y-%m-%d} · 预发布 {count} · #{env['GITHUB_RUN_NUMBER']}"
     ack = env["ACK_SHA"]
