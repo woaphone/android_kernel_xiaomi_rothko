@@ -44,6 +44,7 @@ env:
 
 jobs:
   resolve:
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     outputs:
       builds: ${{ steps.refs.outputs.builds }}
@@ -89,7 +90,7 @@ jobs:
     needs: resolve
     name: 6.18 · ${{ matrix.release }} · ${{ matrix.profile }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 345
     strategy:
       fail-fast: false
       matrix:
@@ -117,6 +118,7 @@ jobs:
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Prepare the complete Kleaf workspace
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/kleaf"
@@ -283,35 +285,51 @@ jobs:
         working-directory: kleaf/common
         run: |
           set -euo pipefail
+          if [[ "$PROFILE" == noksu ]]; then
+            test ! -e fs/nomount
+            exit 0
+          fi
+
+          upstream="$RUNNER_TEMP/root-source"
           if [[ "$PROFILE" == ksu ]]; then
-            git clone --depth=1 --branch "$KSU_REF" "$KSU_URL" "$RUNNER_TEMP/kernelsu"
-            test "$(git -C "$RUNNER_TEMP/kernelsu" rev-parse HEAD)" = "$KSU_SHA"
-            test -f "$RUNNER_TEMP/kernelsu/kernel/Kconfig"
-            mv drivers/kernelsu "$RUNNER_TEMP/board-kernelsu"
-            cp -a "$RUNNER_TEMP/kernelsu/kernel" drivers/kernelsu
-            test -f drivers/kernelsu/feature/selinux_hide.c
+            url=$KSU_URL ref=$KSU_REF expected=$KSU_SHA
+          else
+            url=$SUKISU_URL ref=$SUKISU_REF expected=$SUKISU_SHA
+          fi
+          # Upstream Kbuild counts commits. Keep history and fetch only needed blobs.
+          git clone --filter=blob:none --single-branch --branch "$ref" "$url" "$upstream"
+          test "$(git -C "$upstream" rev-parse HEAD)" = "$expected"
+          test -f "$upstream/kernel/Kconfig"
+          mv drivers/kernelsu "$RUNNER_TEMP/board-kernelsu"
+          # Both upstreams link kernel/include/uapi to the repository-level uapi directory.
+          cp -aL "$upstream/kernel" drivers/kernelsu
+          cmp "$upstream/uapi/app_profile.h" drivers/kernelsu/include/uapi/app_profile.h
+          test -f drivers/kernelsu/feature/selinux_hide.c
+
+          # Point version discovery at the verified upstream, not the board repository.
+          if [[ "$PROFILE" == ksu ]]; then
+            sed -i -e 's|^GIT := .*|GIT := /usr/bin/git|' \
+              -e "s|^GIT_ROOT := .*|GIT_ROOT := $upstream|" drivers/kernelsu/Kbuild
+            grep -Fx "GIT_ROOT := $upstream" drivers/kernelsu/Kbuild
             test ! -e drivers/kernelsu/extension/susfs_extension.c
-          elif [[ "$PROFILE" == sukisu ]]; then
-            git clone --depth=1 --branch "$SUKISU_REF" "$SUKISU_URL" "$RUNNER_TEMP/sukisu"
-            test "$(git -C "$RUNNER_TEMP/sukisu" rev-parse HEAD)" = "$SUKISU_SHA"
-            test -f "$RUNNER_TEMP/sukisu/kernel/Kconfig"
-            mv drivers/kernelsu "$RUNNER_TEMP/board-kernelsu"
-            cp -a "$RUNNER_TEMP/sukisu/kernel" drivers/kernelsu
+          else
+            sed -i "/^git_short_sha /i KSU_SRC := $upstream/kernel" drivers/kernelsu/Kbuild
+            grep -Fx "KSU_SRC := $upstream/kernel" drivers/kernelsu/Kbuild
             test -f drivers/kernelsu/extension/extension.c
             test -f drivers/kernelsu/extension/susfs_extension.c
             test -f drivers/kernelsu/feature/mount_hide.c
             test -d fs/nomount
-          else
-            test ! -e fs/nomount
           fi
 
       - name: Build Linux 6.18
+        timeout-minutes: 270
         working-directory: kleaf
         run: |
           set -euo pipefail
           tools/bazel run --config=fast --jobs=16 --lto=none \
             --defconfig_fragment="//common:$DEFCONFIG" \
-            //common:rothko_dist -- --destdir="$OUTPUT/dist"
+            //common:rothko_dist -- --destdir="$OUTPUT/dist" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          echo "BUILT_AT=$(TZ=Asia/Shanghai date '+%F %T')" >> "$GITHUB_ENV"
 
       - name: Validate configuration and binaries
         working-directory: kleaf/common
@@ -374,6 +392,26 @@ jobs:
           grep -aFq "Linux version $version " "$dist/Image"
           echo "$version" | tee "$OUTPUT/release.txt"
           echo "KERNEL_RELEASE=$version" >> "$GITHUB_ENV"
+          ack_sublevel=$(git show "$ACK_SHA:Makefile" | awk '$1 == "SUBLEVEL" {print $3}')
+          test "$ack_sublevel" = "$sublevel"
+          echo "ACK_VERSION=6.18.$ack_sublevel" >> "$GITHUB_ENV"
+
+          root_version=none
+          if [[ "$PROFILE" != noksu ]]; then
+            cmd=../out/cache/last_build/common/drivers/kernelsu/core/.init.o.cmd
+            if [[ -s "$cmd" ]]; then
+              root_version=$(grep -oE -- '-DKSU_VERSION=[0-9]+' "$cmd" | cut -d= -f2 | sort -u)
+            else
+              root_version=$(sed -nE 's/.*-- (KernelSU|SukiSU) version: ([0-9]+).*/\2/p' "$RUNNER_TEMP/build.log" | sort -u)
+            fi
+            [[ "$root_version" =~ ^[0-9]+$ && "$root_version" -gt 30000 ]]
+            if [[ "$PROFILE" == sukisu ]]; then
+              full=$(sed -nE 's/.*-- SukiSU version: [0-9]+ \[([^]]+)\].*/\1/p' "$RUNNER_TEMP/build.log" | sort -u)
+              [[ "$full" == v*"-${SUKISU_SHA:0:8}"*"@"* ]]
+              root_version="$root_version ($full)"
+            fi
+          fi
+          echo "ROOT_VERSION=$root_version" >> "$GITHUB_ENV"
 
       - name: Package AnyKernel3
         working-directory: kleaf
@@ -452,6 +490,10 @@ jobs:
           set -euo pipefail
           {
             echo "release=$KERNEL_RELEASE"
+            echo "built_at=$BUILT_AT"
+            echo "ack_version=$ACK_VERSION"
+            echo "root_version=$ROOT_VERSION"
+            echo "build_id=$(awk '/Build ID:/ {print $3; exit}' "$OUTPUT/build-id.txt")"
             echo "min_api=$MIN_API"
             echo "profile=$PROFILE"
             echo "ack_ref=$ACK_REF"
@@ -472,11 +514,74 @@ jobs:
           sha256sum -c SHA256SUMS
           echo "ARTIFACT=rothko-6.18-$RELEASE-$PROFILE-${BOARD_SHA:0:12}-${ACK_SHA:0:12}-${KSU_SHA:0:12}-${SUKISU_SHA:0:12}" >> "$GITHUB_ENV"
 
+      - name: Upload validated AK3 for the prerelease
+        uses: actions/upload-artifact@v4
+        with:
+          name: ak3-${{ matrix.release }}-${{ matrix.profile }}
+          path: |
+            artifacts/*-AK3.zip
+            artifacts/build-metadata.txt
+            artifacts/SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           include-hidden-files: true
+          overwrite: true
           name: ${{ env.ARTIFACT }}-${{ github.run_number }}
           path: artifacts/
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    name: 汇总并发布预发行版
+    needs: [resolve, build]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && github.ref == 'refs/heads/android17-6.18-kg6' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download AK3 packages for this run
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ak3-*
+          path: packages
+
+      - name: Read build results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs | map({key: .name, value: .conclusion}) | from_entries' > jobs.json
+
+      - name: Prepare Chinese release notes and checksums
+        id: notes
+        env:
+          EXPECTED_BUILDS: ${{ needs.resolve.outputs.builds }}
+          ACK_SHA: ${{ needs.resolve.outputs.ack_sha }}
+          BOARD_SHA: ${{ needs.resolve.outputs.board_sha }}
+          SU_BOARD_SHA: ${{ needs.resolve.outputs.sukisu_sha }}
+          KSU_SHA: ${{ needs.resolve.outputs.ksu_sha }}
+          SUKISU_SHA: ${{ needs.resolve.outputs.sukisu_upstream_sha }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/scripts/rothko_release.py" -o release.py
+          python3 release.py
+
+      - name: Publish GitHub prerelease
+        if: ${{ steps.notes.outputs.tag != '' }}
+        env:
+          RELEASE_TAG: ${{ steps.notes.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.notes.outputs.title }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --notes-file release-notes.md \
+            --prerelease --latest=false
