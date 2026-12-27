@@ -358,7 +358,7 @@ void *regulator_irq_helper(struct device *dev,
 	if (h->desc.irq_off_ms) {
 		if (h->desc.high_prio) {
 			h->wq = alloc_workqueue("regulator_irq_highpri",
-						WQ_FREEZABLE | WQ_HIGHPRI, 0);
+						WQ_PERCPU | WQ_FREEZABLE | WQ_HIGHPRI, 0);
 			if (!h->wq)
 				return ERR_PTR(-ENOMEM);
 		} else {

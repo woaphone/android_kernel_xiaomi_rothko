@@ -817,6 +817,10 @@ struct arm_smmu_impl {
 
 struct arm_smmu_device *arm_smmu_v3_impl_init(struct arm_smmu_device *smmu);
 struct arm_smmu_device *mtk_smmu_v3_impl_init(struct arm_smmu_device *smmu);
+int mtk_smmu_handle_irq(int irq, struct arm_smmu_device *smmu, bool count_irq);
+void mtk_smmu_irq_stop(struct arm_smmu_device *smmu);
+void mtk_smmu_debug_register(struct arm_smmu_device *smmu);
+void mtk_smmu_debug_unregister(struct arm_smmu_device *smmu);
 
 extern struct xarray arm_smmu_asid_xa;
 extern struct mutex arm_smmu_asid_lock;

@@ -75,12 +75,39 @@ jobs:
           }
 
           repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          resolve_head board_sha "$repo_url" android17-6.18-kg6
+          if [[ $GITHUB_REF == refs/heads/android17-6.18-kg6 ]]; then
+            echo "board_sha=$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+          else
+            resolve_head board_sha "$repo_url" android17-6.18-kg6
+          fi
           resolve_head sukisu_sha "$repo_url" android17-6.18-kg6-sukisu
           resolve_head ack_sha "$ACK_URL" "$ACK_REF"
           resolve_head ksu_sha "$KSU_URL" "$KSU_REF"
           resolve_head sukisu_upstream_sha "$SUKISU_URL" "$SUKISU_REF"
           resolve_head manifest_sha "$MANIFEST_URL" "$MANIFEST_BRANCH"
+
+  tag:
+    name: 固定本轮构建的源码标签
+    needs: resolve
+    if: github.ref == 'refs/heads/android17-6.18-kg6'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      name: ${{ steps.pin.outputs.name }}
+    steps:
+      # Tag the triggering commit while it is still the tip. The token may not
+      # create tags on older commits after a workflow change during the build.
+      - id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="rothko-$(TZ=Asia/Shanghai date +%Y%m%d)-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          echo "name=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
@@ -103,8 +130,8 @@ jobs:
 
   publish:
     name: 汇总并发布预发行版
-    needs: [resolve, build]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && github.ref == 'refs/heads/android17-6.18-kg6' }}
+    needs: [resolve, tag, build]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.tag.result == 'success' && github.ref == 'refs/heads/android17-6.18-kg6' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -112,7 +139,7 @@ jobs:
       contents: write
     steps:
       - name: Download AK3 packages for this run
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           pattern: ak3-*
           path: packages
@@ -127,6 +154,7 @@ jobs:
       - name: Prepare Chinese release notes and checksums
         id: notes
         env:
+          BUILD_TAG: ${{ needs.tag.outputs.name }}
           EXPECTED_BUILDS: ${{ needs.resolve.outputs.builds }}
           ACK_SHA: ${{ needs.resolve.outputs.ack_sha }}
           BOARD_SHA: ${{ needs.resolve.outputs.board_sha }}
@@ -146,6 +174,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG"
+          test "$(gh api "$ref" --jq .object.sha)" = "$GITHUB_SHA"
           gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --notes-file release-notes.md \
+            --verify-tag --title "$RELEASE_TITLE" --notes-file release-notes.md \
             --prerelease --latest=false

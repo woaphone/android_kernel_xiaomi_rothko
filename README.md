@@ -1,20 +1,48 @@
 # Redmi K70 至尊版（Redmi K70 Ultra）· Android17-6.18 ACK 单内核移植
 
-**`rothko` · 天玑 9300+（MT6989）· HyperOS 4.0 / Android 17**
+**`rothko` · 天玑 9300+（MT6989）· Linux 6.18.70 · Android 17 ACK · KMI 6**
 
 本项目将 Redmi K70 至尊版从原厂 Linux 6.1 迁移到 [Android17-6.18 ACK](https://android.googlesource.com/kernel/common/+/refs/heads/android17-6.18-lts)。平台驱动编入内核，沿用原厂 ROM 与固件，无需另刷 `vendor_boot` 或 `vendor_dlkm`。
 
-[功能与适配](#功能与适配) · [技术文档](#技术文档) · [构建方法](#构建方法) · [移植历程](#移植历程) · [实机记录](#实机记录) · [历代构建](#历代构建) · [使用说明](#使用说明)
+[下载预发布版](https://github.com/woaphone/android_kernel_xiaomi_rothko/releases) · [选择版本](#选择版本) · [功能与适配](#功能与适配) · [技术文档](#技术文档) · [构建方法](#构建方法) · [移植历程](#移植历程) · [实机记录](#实机记录) · [历代构建](#历代构建) · [使用说明](#使用说明)
 
 | 项目 | 说明 |
 |---|---|
 | 设备 | Redmi K70 至尊版 / `rothko`，不适用于 K70、K70 Pro 或其他机型 |
 | 上游 | `android17-6.18-lts` · Android17-6.18 ACK |
-| 公开源码 | `rothko-android17-6.18.66` · 正式可用于官方 OS4（`OS4.0.2.0.XNNCNXM`） |
-| 内核发布串 | 编译时按 Makefile 版本与当前 HEAD 12 位提交号自动生成：`6.18.xx-android14-7-g<12位SHA>-rain.buyaowole-woaphone-4k` |
+| 发布分支 | `android17-6.18-kg6` 提供 NoKSU 和 KernelSU，`android17-6.18-kg6-sukisu` 提供 SukiSU-Nova |
+| 每日构建发布串 | `6.18.<补丁号>-<系统标识>-g<板级提交前12位>-rain.buyaowole-woaphone-4k` |
 | 交付方式 | 单个 AnyKernel3（AK3）刷机包，更新 `boot` 中的内核 |
 
 > **刷机前请备份**：保留与当前系统版本匹配的原厂 `boot` 镜像，并确认可以恢复。下方的构建命令只生成内核产物，不会生成刷机包或写入手机。
+
+## 选择版本
+
+先按 ROM 选择系统标识，再选择一种 Root 方案。两个系列都基于 Android 17 的 6.18 ACK，系统标识用于适配 ROM。最低 API 只用于安装检查，各 ROM 仍需实机验证。
+
+| 手机系统 | 系统标识 | 最低 API | 可选方案 |
+|---|---|---|---|
+| Android 14、15、16 | `android14-11` | 34 | NoKSU、KernelSU、SukiSU-Nova |
+| Android 17（含 HyperOS 4.0） | `android17-6` | 37 | NoKSU、KernelSU、SukiSU-Nova |
+
+无需内置 Root 时选 `noksu`，使用原版 KernelSU 选 `ksu`，使用 SukiSU-Nova 选 `sukisu`。从同一条预发布记录下载一个 AK3 ZIP 和 `SHA256SUMS.txt`，在下载目录执行 `sha256sum --check --ignore-missing SHA256SUMS.txt`，确认目标文件显示 OK。
+
+### 自动构建和更新
+
+- [每日构建](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/build-kg6.yml) 按北京时间 04:00 排程。手动运行时在默认分支选择 `all` 或单个目标。单项任务上限 345 分钟，其中编译步骤上限 270 分钟。GitHub 可能延迟调度。
+- 构建开始时锁定板级源码、ACK、KernelSU 与 SukiSU-Nova 的提交。校验通过的包进入同一条中文预发布记录，列出构建时间、ACK、Root 版本和 Build ID。失败项标明状态。构建标签用于固定源码，是否有可下载的包以 Releases 为准。
+- [上游检查](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/rolling-kg6.yml) 每小时第 17 分钟检查 `android17-6.18-lts`。新版本在 `rolling` 上验证 Android 17 NoKSU，成功后向 KG6 提 PR，等待人工合并。失败后等下一版或手动重试。SukiSU 分支在每日构建时应用上游差异，不随此 PR 改写。
+
+### 本轮设备修复
+
+从 7.3.6 v9–v12 移植到 6.18.70，保留 6.18 的同步 remoteproc 挂接流程。以下改动仍需在 6.18 实机复验。
+
+| 部件 | 改动与复验重点 |
+|---|---|
+| APU 与 ADSP | 保留预加载 APU 的真实挂接状态，启动超时返回错误。修正工作队列标志，ADSP 仅在消息尚未发送且邮箱忙时重试。检查开机和唤醒后的音频。 |
+| MM-SMMU | 补齐 v69 的组合中断和限流恢复。根据 MMINFRA 状态限时等待，固件确认供电后才访问寄存器，空中断补处理不计入风暴。仍可能出现取电失败。 |
+| NTC6 与工作队列 | 仅跳过未被温区引用且 ADC 选择器不匹配的指定节点。明确 GPU 复位、显示心跳、传感器和稳压器中断队列的 CPU 归属。 |
+| Gamma | 按锁内 LUT 状态选择下一组 SRAM，避免上一帧尚未切换时误拒绝更新。重点检查亮灭屏、指纹和高刷切换。 |
 
 ## 功能与适配
 
@@ -25,7 +53,7 @@
 | 图形与调度 | Mali R44P1、SLC、GPU 调频、FPSGO、[sugov_ext](kernel/sched/cpufreq_schedutil.c) 与 Scene 限频接口 |
 | 充电与休眠 | [SC858x 双电荷泵](drivers/power/supply/sc858x_charger.c)、[4:1 PPS 充电控制](drivers/power/supply/rothko_pd_cp.c)、120 W 快充协议、OTG 互斥、s2idle 和 PCIe 唤醒 |
 | 连接与多媒体 | MT6639 Wi-Fi、蓝牙、CCCI 蜂窝通信、USB、MT6681 音频、相机供电与视频编解码 |
-| 内核工具 | 内置 KernelSU，保留 pstore / ramoops 和 pmsg，便于重启后查看上一次启动的记录 |
+| 内核工具 | 可选 Root 方案，保留 pstore / ramoops 和 pmsg，便于重启后查看上一次启动的记录 |
 
 120 W 指协议标称功率，实际功率取决于充电器、线材、电量和温度。高刷新率模式也受面板和系统策略限制，不等同于应用的渲染帧率。
 
@@ -43,9 +71,9 @@
 
 本仓库对应 Android ACK / Kleaf 工作区中的 `common/`，不能单独在此目录运行下方命令。工作区还需提供 `build/kernel`、`external`、`prebuilts` 和 `tools/bazel`。公开版使用 Android Clang 22.0.2（`r596125`）。板级配置见 [rothko_gki.fragment](arch/arm64/configs/rothko_gki.fragment)，构建目标见 [BUILD.bazel](BUILD.bazel)。
 
-### 2. 补齐本机固件
+### 2. 核对固件
 
-`CONFIG_EXTRA_FIRMWARE` 从 [common/firmware/rothko/](firmware/rothko/) 读取文件。仓库已有 `wifi.cfg`、`txpowerctrl.cfg`、`lib3a.ccu_dummy` 和 `remoteproc_scp`。另需从本机 `/vendor/firmware/` 或匹配的官方线刷包 `vendor.img` 提取以下 7 个文件，按原文件名放入同一目录：
+`CONFIG_EXTRA_FIRMWARE` 从 [common/firmware/rothko/](firmware/rothko/) 读取文件。默认 KG6 分支已包含全部 11 项。自动构建会从锁定的 KG6 提交补齐缺项并校验下列 7 个二进制固件。另有 `wifi.cfg`、`txpowerctrl.cfg`、`lib3a.ccu_dummy` 和 `remoteproc_scp`。
 
 | 用途 | 文件名 |
 |---|---|
@@ -57,7 +85,7 @@
 
 ### 3. 编译并核对产物
 
-在**工作区根目录**执行。`rothko_pmsg_ksu_v33_defconfigs` 是配置组合名，其中的 `v33` 不代表要编译的版本。
+以下以默认 KG6 分支的 KernelSU 兼容版为例，在**工作区根目录**执行。`rothko_pmsg_ksu_v33_defconfigs` 是配置组合名，其中的 `v33` 不代表要编译的版本。
 
 ```bash
 tools/bazel run --config=fast --jobs=16 --lto=none \
@@ -270,7 +298,7 @@ v68 开机后约 273 秒的日志中未见内核 panic、Oops 或 VCP 看门狗�
 | v67 | `7f4c713f6aab979f37606986bbb7e0fc546732c8` | 音频初始化与空闲 CPU 处理 |
 | v68 | `0ad704741d366c928ef4ad60117aab2b24673dfa` | 启动与悬浮窗实测 |
 | v69 | `b0e1a3cd086d09cea54f07167eeb4323475759af` | SMMU 组合中断与限流恢复，已通过离线验证 |
-| v71 | `cc491128df270574abae7ac3f98df12541bbbdde` | 正式可用于官方 OS4；动态内核版本名；Android17-6.18 ACK 与 Rust 1.91.1.p5 |
+| v71 | `cc491128df270574abae7ac3f98df12541bbbdde` | 官方 OS4 历史版，动态内核版本名，Android17-6.18 ACK 与 Rust 1.91.1.p5 |
 
 <details>
 <summary>上游版本与早期构建环境</summary>
@@ -284,4 +312,4 @@ v68 开机后约 273 秒的日志中未见内核 panic、Oops 或 VCP 看门狗�
 
 - 早期版本曾在 HyperOS 3 / Android 16 上测试。本文列出的近期实机记录来自 HyperOS 4.0 / Android 17，不代表其他 ROM 或面板版本的结果。
 - HyperOS 4.0 的 `iorapd` 依赖原厂 `lb.ko` 创建的 `/dev/iorap_dev`，本分支未包含该闭源模块。
-- v68 启动记录中有一次 Gamma 12 位 LUT 设置失败，部分 Android 内存分组写入仍待核查。相机 CCU 安全加载曾返回状态 `15`，此次启动测试未覆盖相应的拍摄场景。
+- v68 曾出现一次 Gamma 12 位 LUT 设置失败，本轮已调整处理逻辑。部分 Android 内存分组写入仍待核查。相机 CCU 安全加载曾返回状态 `15`，此次启动测试未覆盖相应的拍摄场景。

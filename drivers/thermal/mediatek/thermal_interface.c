@@ -2614,6 +2614,69 @@ static void therm_intf_remove(struct platform_device *pdev)
 #endif
 }
 
+#ifndef MODULE
+/*
+ * The rothko overlay leaves an unused generic ADC sensor enabled. It
+ * requests VIN3 with selector 0, but MT6373 exposes only VIN3-open (3).
+ * Never substitute a different pull-up or disable a referenced sensor.
+ */
+static int __init rothko_fix_unused_ntc6(void)
+{
+	static struct property disabled = {
+		.name = "status",
+		.length = sizeof("disabled"),
+		.value = "disabled",
+	};
+	struct device_node *ntc __free(device_node) = NULL;
+	struct device_node *adc __free(device_node) = NULL;
+	struct device_node *zones __free(device_node) = NULL;
+	u32 channel, selector, cell;
+	bool open = false;
+	int ret;
+
+	if (!of_machine_is_compatible("mediatek,MT6989"))
+		return 0;
+
+	ntc = of_find_node_by_path("/thermal-ntc6");
+	if (!ntc || !ntc->phandle || !of_device_is_compatible(ntc, "generic-adc-thermal") ||
+	    of_property_present(ntc, "status") ||
+	    of_property_count_u32_elems(ntc, "io-channels") != 2 ||
+	    of_property_read_u32_index(ntc, "io-channels", 1, &channel) || channel != 0x15)
+		return 0;
+
+	adc = of_parse_phandle(ntc, "io-channels", 0);
+	if (!adc || !of_device_is_compatible(adc, "mediatek,mt6373-auxadc"))
+		return 0;
+
+	for_each_child_of_node_scoped(adc, input) {
+		if (of_property_read_u32(input, "channel", &channel) || channel != 0x15)
+			continue;
+		if (of_property_read_u32(input, "pures", &selector) || selector != 3)
+			return 0;
+		open = true;
+	}
+
+	zones = of_find_node_by_path("/thermal-zones");
+	if (!open || !zones)
+		return 0;
+
+	/* Include disabled zones and avoid parsing other sensors' arguments. */
+	for_each_child_of_node_scoped(zones, zone) {
+		of_property_for_each_u32(zone, "thermal-sensors", cell) {
+			if (cell == ntc->phandle)
+				return 0;
+		}
+	}
+
+	ret = of_add_property(ntc, &disabled);
+	if (!ret)
+		pr_info("rothko: skipped unreferenced NTC6 with no matching VIN3 selector\n");
+	return ret;
+}
+/* Run before of_platform_default_populate_init() creates the ADC client. */
+arch_initcall(rothko_fix_unused_ntc6);
+#endif
+
 static struct platform_driver therm_intf_driver = {
 	.probe = therm_intf_probe,
 	.remove = therm_intf_remove,

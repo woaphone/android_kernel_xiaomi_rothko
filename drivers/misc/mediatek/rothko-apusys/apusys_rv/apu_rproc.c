@@ -70,7 +70,9 @@ static int __apu_run(struct rproc *rproc)
 
 	if ((apu->platdata->flags & F_FAST_ON_OFF) == 0)
 		hw_ops->power_on(apu);
-	hw_ops->start(apu);
+	ret = hw_ops->start(apu);
+	if (ret)
+		return ret;
 
 	/* check if boot success */
 	ktime_get_ts64(&begin);
@@ -84,19 +86,18 @@ static int __apu_run(struct rproc *rproc)
 
 	if (ret == 0) {
 		dev_info(dev, "APU initialization timeout!!\n");
-		/*
-		 * don't return error here ret = -ETIME;
-		 * and use APUSYS_RV_TIMEOUT instead of
-		 * APUSYS_RV_BOOT_TIMEOUT to dump more info *
-		 */
+		/* A stopped uP must not be reported as attached. */
+		ret = -ETIMEDOUT;
 		if ((apu->platdata->flags & F_BRINGUP) == 0)
 			apu_regdump();
 		apu->bypass_pwr_off_chk = true;
 		apusys_rv_aee_warn("APUSYS_RV", "APUSYS_RV_TIMEOUT");
 		goto stop;
 	}
-	if (ret == -ERESTARTSYS)
+	if (ret < 0) {
 		dev_info(dev, "wait APU interrupted by a signal!!\n");
+		goto stop;
+	}
 
 	delta = timespec64_sub(end, begin);
 	dev_info(dev,
@@ -533,8 +534,11 @@ static int apu_probe(struct platform_device *pdev)
 			goto remove_apu_ce_excep;
 	}
 
-	if (data->flags & F_PRELOAD_FIRMWARE)
+	if (data->flags & F_PRELOAD_FIRMWARE) {
+		/* rproc_add() attaches synchronously and owns the resulting state. */
 		rproc->state = RPROC_DETACHED;
+		rproc->sysfs_read_only = rproc->auto_boot;
+	}
 
 	if (hw_ops->init) {
 		ret = hw_ops->init(apu);
@@ -547,10 +551,6 @@ static int apu_probe(struct platform_device *pdev)
 		dev_info(dev, "boot fail ret:%d\n", ret);
 		goto remove_apu_excep;
 	}
-
-	/* to avoid running state being changed through rproc sysfs/debugfs */
-	if ((data->flags & F_PRELOAD_FIRMWARE) && (data->flags & F_AUTO_BOOT))
-		rproc->state = RPROC_OFFLINE;
 
 	if ((data->flags & F_FAST_ON_OFF) == 0) {
 		pm_runtime_put_sync(&pdev->dev);
@@ -627,10 +627,10 @@ static void apu_remove(struct platform_device *pdev)
 	struct mtk_apu *apu = platform_get_drvdata(pdev);
 	struct mtk_apu_hw_ops *hw_ops = &apu->platdata->ops;
 
+	rproc_del(apu->rproc);
+
 	if (hw_ops->exit)
 		hw_ops->exit(apu);
-
-	rproc_del(apu->rproc);
 
 	if (apu->platdata->flags & F_AUTO_BOOT)
 		apu_deepidle_exit(apu);

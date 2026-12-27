@@ -1062,7 +1062,7 @@ static int vis_heartbeat_thread_fn(void *data)
 void vis_heartbeat_start(struct vis_ctx *ctx)
 {
 	init_waitqueue_head(&ctx->hb_wait_wq);
-	ctx->hb_wq = alloc_workqueue("workqueue_335Heartbeat", 0, 0);
+	ctx->hb_wq = alloc_workqueue("workqueue_335Heartbeat", WQ_PERCPU, 0);
 	if (!ctx->hb_wq)
 		return;
 	INIT_WORK(&ctx->hb_work, vis_heartbeat_work_fn);

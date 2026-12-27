@@ -62,7 +62,7 @@ def main():
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     repo = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
     run_id = env["GITHUB_RUN_ID"]
-    tag = f"rothko-{now:%Y%m%d}-{run_id}-{env['GITHUB_RUN_ATTEMPT']}"
+    tag = env["BUILD_TAG"]
     assets = Path("release-assets")
     assets.mkdir()
     rows, details, checksums = [], [], []
@@ -74,7 +74,7 @@ def main():
         label = f"{system} | `{release}` | {name}"
         folder = Path("packages") / f"ak3-{release}-{profile}"
         result = jobs.get(f"6.18 · {release} · {profile}")
-        if result in STATUS or not folder.is_dir():
+        if result != "success" or not folder.is_dir():
             status = STATUS.get(result, "未产出校验通过的包")
             rows.append(f"| {label} | — | — | {status} |")
             continue
