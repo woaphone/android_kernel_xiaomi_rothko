@@ -196,7 +196,16 @@ if test -n "$rothko_release"; then
 	# CONFIG_ROTHKO_KERNEL_RELEASE is a suffix template: {GIT_SHA} is replaced
 	# with the 12-character HEAD SHA at build time, and KERNELVERSION comes
 	# from Makefile VERSION/PATCHLEVEL/SUBLEVEL.
-	if ! rothko_sha=$(cd "$srctree" && git rev-parse --verify --short=12 HEAD 2>/dev/null); then
+	# Kleaf sets a hermetic PATH without git, so use an absolute path fallback.
+	rothko_git=$(command -v git 2>/dev/null || true)
+	if test -z "$rothko_git" && test -x /usr/bin/git; then
+		rothko_git=/usr/bin/git
+	fi
+	if test -z "$rothko_git"; then
+		echo "Error: kernelrelease not valid - git not available" >&2
+		exit 1
+	fi
+	if ! rothko_sha=$(cd "$srctree" && "$rothko_git" rev-parse --verify --short=12 HEAD 2>/dev/null); then
 		echo "Error: kernelrelease not valid - cannot determine HEAD git SHA" >&2
 		exit 1
 	fi
