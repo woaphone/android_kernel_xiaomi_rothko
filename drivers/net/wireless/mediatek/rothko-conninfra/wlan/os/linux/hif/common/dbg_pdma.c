@@ -73,7 +73,7 @@ struct wfdma_ring_info {
  *                   F U N C T I O N   D E C L A R A T I O N S
  *******************************************************************************
  */
-static void halCheckHifState(struct ADAPTER *prAdapter);
+static bool halCheckHifState(struct ADAPTER *prAdapter);
 static void halDumpHifDebugLog(struct ADAPTER *prAdapter);
 static bool halIsTxTimeout(struct ADAPTER *prAdapter, uint32_t *u4Token);
 
@@ -88,10 +88,10 @@ void halPrintHifDbgInfo(struct ADAPTER *prAdapter)
 	struct CHIP_DBG_OPS *debug_ops = chip_info->prDebugOps;
 
 	if (!prAdapter->fgIsFwOwn) {
-		halCheckHifState(prAdapter);
-		halDumpHifDebugLog(prAdapter);
+		bool dump_pcr = halCheckHifState(prAdapter);
 
-		if (debug_ops && debug_ops->dumpwfsyscpupcr)
+		halDumpHifDebugLog(prAdapter);
+		if (dump_pcr && debug_ops && debug_ops->dumpwfsyscpupcr)
 			debug_ops->dumpwfsyscpupcr(prAdapter);
 	} else {
 		DBGLOG(HAL, ERROR, "Skip due to FW own.\n");
@@ -233,16 +233,21 @@ end:
 	return ret;
 }
 
-static void halCheckHifState(struct ADAPTER *prAdapter)
+static bool halCheckHifState(struct ADAPTER *prAdapter)
 {
 	struct CHIP_DBG_OPS *prDbgOps;
 	uint32_t u4TokenId = 0;
 	bool fgHifTxHangFullDump = FALSE;
+	/* A healthy periodic TX watchdog check needs no MCU register dump. */
+	bool dump_pcr = prAdapter->u4HifChkFlag != HIF_CHK_TX_HANG ||
+		prAdapter->u4HifDbgFlag ||
+		(READ_ONCE(aucDebugModule[DBG_HAL_IDX]) & DBG_CLASS_TRACE);
 
 	prDbgOps = prAdapter->chip_info->prDebugOps;
 
 	if (prAdapter->u4HifChkFlag & HIF_CHK_TX_HANG) {
 		if (halIsTxTimeout(prAdapter, &u4TokenId)) {
+			dump_pcr = true;
 			DBGLOG(HAL, ERROR,
 			       "Tx timeout, set hif debug info flag\n");
 
@@ -301,6 +306,7 @@ static void halCheckHifState(struct ADAPTER *prAdapter)
 
 	prAdapter->u4HifTxHangDumpIdx =
 		(prAdapter->u4HifTxHangDumpIdx + 1) % LOG_DUMP_COUNT_PERIOD;
+	return dump_pcr;
 }
 
 static void halDumpHifDebugLog(struct ADAPTER *prAdapter)

@@ -149,6 +149,8 @@ extern void mt_accdet_resume(void);
 extern void accdet_set_debounce(int state, unsigned int debounce);
 extern void mt6681_accdet_modify_vref_volt(void);
 extern int mt6681_accdet_init(struct snd_soc_component *component, struct snd_soc_card *card);
+struct snd_soc_pcm_runtime;
+void mt6681_accdet_exit(struct snd_soc_pcm_runtime *rtd);
 int mt6681_accdet_read_audio_res(unsigned int res_value);
 
 #endif

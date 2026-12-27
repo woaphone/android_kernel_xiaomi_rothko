@@ -178,6 +178,9 @@ struct mt63xx_accdet_data {
 	u32 moisture_eint_offset;
 };
 static struct mt63xx_accdet_data *accdet;
+static DEFINE_MUTEX(accdet_jack_lock);
+static struct snd_soc_jack *active_jack;
+static bool accdet_ready;
 
 static struct head_dts_data accdet_dts;
 struct pwm_deb_settings *cust_pwm_deb;
@@ -924,6 +927,13 @@ static u32 key_check(u32 v)
 	return NO_KEY;
 }
 
+static void accdet_report_jack(int report, int mask)
+{
+	guard(mutex)(&accdet_jack_lock);
+	if (active_jack)
+		snd_soc_jack_report(active_jack, report, mask);
+}
+
 static void send_key_event(u32 keycode, u32 flag)
 {
 	int report = 0;
@@ -950,22 +960,22 @@ static void send_key_event(u32 keycode, u32 flag)
 	case DW_KEY:
 		if (flag != 0)
 			report = SND_JACK_BTN_1;
-		snd_soc_jack_report(&accdet->jack, report, SND_JACK_BTN_1);
+		accdet_report_jack(report, SND_JACK_BTN_1);
 		break;
 	case UP_KEY:
 		if (flag != 0)
 			report = SND_JACK_BTN_2;
-		snd_soc_jack_report(&accdet->jack, report, SND_JACK_BTN_2);
+		accdet_report_jack(report, SND_JACK_BTN_2);
 		break;
 	case MD_KEY:
 		if (flag != 0)
 			report = SND_JACK_BTN_0;
-		snd_soc_jack_report(&accdet->jack, report, SND_JACK_BTN_0);
+		accdet_report_jack(report, SND_JACK_BTN_0);
 		break;
 	case AS_KEY:
 		if (flag != 0)
 			report = SND_JACK_BTN_3;
-		snd_soc_jack_report(&accdet->jack, report, SND_JACK_BTN_3);
+		accdet_report_jack(report, SND_JACK_BTN_3);
 		break;
 	}
 }
@@ -998,7 +1008,7 @@ static void send_accdet_status_event(u32 cable_type, u32 status)
 		}
 
 #endif
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_report_jack(report,
 				SND_JACK_HEADPHONE);
 		/* when plug 4-pole out, if both AB=3 AB=0 happen,3-pole plug
 		 * in will be incorrectly reported, then 3-pole plug-out is
@@ -1007,7 +1017,7 @@ static void send_accdet_status_event(u32 cable_type, u32 status)
 		 */
 		if (status == 0) {
 			report = 0;
-			snd_soc_jack_report(&accdet->jack, report,
+			accdet_report_jack(report,
 					SND_JACK_MICROPHONE);
 		}
 		pr_info("accdet HEADPHONE(3-pole) %s\n", status ? "PlugIn" : "PlugOut");
@@ -1018,7 +1028,7 @@ static void send_accdet_status_event(u32 cable_type, u32 status)
 		 */
 		if (status == 0) {
 			report = 0;
-			snd_soc_jack_report(&accdet->jack, report,
+			accdet_report_jack(report,
 					SND_JACK_HEADPHONE);
 		}
 		if (status)
@@ -1031,7 +1041,7 @@ static void send_accdet_status_event(u32 cable_type, u32 status)
 			b_mic_ground_switch = false;
 		}
 #endif
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_report_jack(report,
 				SND_JACK_MICROPHONE);
 		pr_info("accdet MICROPHONE(4-pole) %s\n", status ? "PlugIn" : "PlugOut");
 		break;
@@ -1041,7 +1051,7 @@ static void send_accdet_status_event(u32 cable_type, u32 status)
 		else
 			report = 0;
 
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_report_jack(report,
 				SND_JACK_LINEOUT);
 		pr_info("accdet LineOut %s\n", status ? "PlugIn" : "PlugOut");
 		break;
@@ -3080,6 +3090,12 @@ int mt6681_accdet_init(struct snd_soc_component *component, struct snd_soc_card 
 {
 	int ret;
 
+	guard(mutex)(&accdet_jack_lock);
+	if (!accdet_ready || !accdet)
+		return -EPROBE_DEFER;
+	if (active_jack)
+		return active_jack->card == card ? 0 : -EBUSY;
+
 	/* Enable Headset and 4 Buttons Jack detection */
 	ret = snd_soc_card_jack_new(card,
 				    "Headset Jack",
@@ -3099,10 +3115,19 @@ int mt6681_accdet_init(struct snd_soc_component *component, struct snd_soc_card 
 	snd_jack_set_key(accdet->jack.jack, SND_JACK_BTN_3, KEY_VOICECOMMAND);
 
 	snd_soc_component_set_jack(component, &accdet->jack, NULL);
+	active_jack = &accdet->jack;
 
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mt6681_accdet_init);
+
+/* Also runs when a later link fails and ASoC retries the card. */
+void mt6681_accdet_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	guard(mutex)(&accdet_jack_lock);
+	if (active_jack && active_jack->card == rtd->card)
+		active_jack = NULL;
+}
 
 static void ipi_work_callback(struct work_struct *work)
 {
@@ -3255,6 +3280,17 @@ int oplus_force_eint_handler(int plug_state)
 EXPORT_SYMBOL(oplus_force_eint_handler);
 #endif /* CONFIG_OPLUS_MTK_HEADSET_RECHECK */
 
+static void accdet_release_data(void *data)
+{
+	struct mt63xx_accdet_data *det = data;
+
+	wakeup_source_unregister(det->gpio_wake_lock);
+	wakeup_source_unregister(det->timer_lock);
+	wakeup_source_unregister(det->wake_lock);
+	if (accdet == det)
+		accdet = NULL;
+}
+
 static int accdet_probe(struct platform_device *pdev)
 {
 	int ret = 0;
@@ -3275,6 +3311,10 @@ static int accdet_probe(struct platform_device *pdev)
 	accdet = devm_kzalloc(&pdev->dev, sizeof(*accdet), GFP_KERNEL);
 	if (!accdet)
 		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(&pdev->dev, accdet_release_data, accdet);
+	if (ret)
+		return ret;
 
 	accdet->data = (struct accdet_priv *)of_id->data;
 	accdet->pdev = pdev;
@@ -3447,6 +3487,9 @@ static int accdet_probe(struct platform_device *pdev)
 	}
 	atomic_set(&accdet_first, 1);
 	mod_timer(&accdet_init_timer, (jiffies + ACCDET_INIT_WAIT_TIMER));
+	mutex_lock(&accdet_jack_lock);
+	accdet_ready = true;
+	mutex_unlock(&accdet_jack_lock);
 
 	return 0;
 
@@ -3464,6 +3507,14 @@ err_chrdevregion:
 
 static void accdet_remove(struct platform_device *pdev)
 {
+	mutex_lock(&accdet_jack_lock);
+	accdet_ready = false;
+	active_jack = NULL;
+	mutex_unlock(&accdet_jack_lock);
+	atomic_set(&accdet_first, 0);
+#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+	mtk_ipi_unregister(&scp_ipidev, IPI_IN_AUDIO_ACCDET_1);
+#endif
 	timer_delete_sync(&accdet_init_timer);
 	timer_delete_sync(&micbias_timer);
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
@@ -3491,7 +3542,6 @@ static void accdet_remove(struct platform_device *pdev)
 		destroy_workqueue(accdet->delay_init_workqueue);
 	class_destroy(accdet->accdet_class);
 	unregister_chrdev_region(accdet->accdet_devno, 1);
-	devm_kfree(&pdev->dev, accdet);
 }
 
 static long mt_accdet_unlocked_ioctl(struct file *file, unsigned int cmd,

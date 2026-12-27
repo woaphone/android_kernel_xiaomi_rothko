@@ -453,6 +453,8 @@ static unsigned long long  max_blc_buffer_id;
 static int max_blc_stage;
 static unsigned int max_blc_cur;
 static struct fpsgo_loading max_blc_dep[MAX_DEP_NUM];
+/* Snapshot of a replacement renderer, serialized by fbt_mlock. */
+static struct fpsgo_loading replacement_dep[MAX_DEP_NUM];
 static int max_blc_dep_num;
 static int boosted_group;
 /* FBT-side equivalent of the 6.1 sugov FPSGO boost hook. */
@@ -794,37 +796,12 @@ static struct fbt_thread_blc *fbt_list_blc_add(int pid,
 	return obj;
 }
 
-void fbt_find_max_blc(unsigned int *temp_blc, int *temp_blc_pid,
-	unsigned long long *temp_blc_buffer_id,
-	int *temp_blc_dep_num, struct fpsgo_loading temp_blc_dep[])
-{
-	struct fbt_thread_blc *pos, *next;
-
-	*temp_blc = 0;
-	*temp_blc_pid = 0;
-	*temp_blc_buffer_id = 0;
-	*temp_blc_dep_num = 0;
-
-	mutex_lock(&blc_mlock);
-	list_for_each_entry_safe(pos, next, &blc_list, entry) {
-		if (pos->blc > *temp_blc) {
-			*temp_blc = pos->blc;
-			*temp_blc_pid = pos->pid;
-			*temp_blc_buffer_id = pos->buffer_id;
-			*temp_blc_dep_num = pos->dep_num;
-			memcpy(temp_blc_dep, pos->dep,
-				pos->dep_num * sizeof(struct fpsgo_loading));
-		}
-	}
-	mutex_unlock(&blc_mlock);
-}
-
-static void fbt_find_ex_max_blc(int pid, unsigned long long buffer_id,
+static void fbt_find_best_blc(bool exclude, int pid, unsigned long long buffer_id,
 	unsigned int *temp_blc, int *temp_blc_pid,
 	unsigned long long *temp_blc_buffer_id,
 	int *temp_blc_dep_num, struct fpsgo_loading temp_blc_dep[])
 {
-	struct fbt_thread_blc *pos, *next;
+	struct fbt_thread_blc *pos, *best = NULL;
 
 	*temp_blc = 0;
 	*temp_blc_pid = 0;
@@ -832,18 +809,29 @@ static void fbt_find_ex_max_blc(int pid, unsigned long long buffer_id,
 	*temp_blc_dep_num = 0;
 
 	mutex_lock(&blc_mlock);
-	list_for_each_entry_safe(pos, next, &blc_list, entry) {
+	list_for_each_entry(pos, &blc_list, entry) {
 		if (pos->blc > *temp_blc &&
-			(pid != pos->pid || buffer_id != pos->buffer_id)) {
+			(!exclude || pid != pos->pid || buffer_id != pos->buffer_id)) {
 			*temp_blc = pos->blc;
-			*temp_blc_pid = pos->pid;
-			*temp_blc_buffer_id = pos->buffer_id;
-			*temp_blc_dep_num = pos->dep_num;
-			memcpy(temp_blc_dep, pos->dep,
-				pos->dep_num * sizeof(struct fpsgo_loading));
+			best = pos;
 		}
 	}
+	if (best) {
+		*temp_blc_pid = best->pid;
+		*temp_blc_buffer_id = best->buffer_id;
+		*temp_blc_dep_num = best->dep_num;
+		if (temp_blc_dep)
+			memcpy(temp_blc_dep, best->dep, best->dep_num * sizeof(*temp_blc_dep));
+	}
 	mutex_unlock(&blc_mlock);
+}
+
+void fbt_find_max_blc(unsigned int *temp_blc, int *temp_blc_pid,
+	unsigned long long *temp_blc_buffer_id,
+	int *temp_blc_dep_num, struct fpsgo_loading temp_blc_dep[])
+{
+	fbt_find_best_blc(false, 0, 0, temp_blc, temp_blc_pid,
+			  temp_blc_buffer_id, temp_blc_dep_num, temp_blc_dep);
 }
 
 static int fbt_is_cl_isolated(int cluster)
@@ -912,7 +900,8 @@ void fbt_set_ceiling(struct cpu_ctrl_data *pld,
 			int pid, unsigned long long buffer_id)
 {
 	int i;
-	struct cpu_ctrl_data *pld_release;
+	struct cpu_ctrl_data local[3] = {};
+	struct cpu_ctrl_data *pld_release = local;
 
 	if (!pld)
 		return;
@@ -924,11 +913,11 @@ void fbt_set_ceiling(struct cpu_ctrl_data *pld,
 			fpsgo_systrace_c_fbt(pid, buffer_id, pld[i].max,
 					"cluster%d ceiling_freq", i);
 	} else {
-		pld_release =
-			kcalloc(cluster_num, sizeof(struct cpu_ctrl_data), GFP_KERNEL);
-
-		if (!pld_release)
-			return;
+		if (cluster_num > ARRAY_SIZE(local)) {
+			pld_release = kcalloc(cluster_num, sizeof(*pld_release), GFP_KERNEL);
+			if (!pld_release)
+				return;
+		}
 
 		for (i = 0; i < cluster_num; i++) {
 			pld_release[i].max = -1;
@@ -941,7 +930,8 @@ void fbt_set_ceiling(struct cpu_ctrl_data *pld,
 			fpsgo_systrace_c_fbt(pid, buffer_id, -2,
 					"cluster%d ceiling_freq", i);
 
-		kfree(pld_release);
+		if (pld_release != local)
+			kfree(pld_release);
 	}
 
 }
@@ -3867,9 +3857,9 @@ out:
 static void fbt_do_boost(unsigned int blc_wt, int pid,
 	unsigned long long buffer_id)
 {
-	struct cpu_ctrl_data *pld;
-	int *clus_opp;
-	unsigned int *clus_floor_freq;
+	struct cpu_ctrl_data local[3] = {};
+	struct cpu_ctrl_data *pld = local;
+	unsigned int floor_freq;
 	int tgt_opp = 0;
 	unsigned int mbhr;
 	int mbhr_opp;
@@ -3877,29 +3867,11 @@ static void fbt_do_boost(unsigned int blc_wt, int pid,
 	int min_ceiling = 0;
 
 	bhr_opp = clamp(bhr_opp, 0, nr_freq_cpu - 1);
-	pld =
-		kcalloc(cluster_num, sizeof(struct cpu_ctrl_data),
-				GFP_KERNEL);
-	if (!pld) {
-		FPSGO_LOGE("ERROR OOM %d\n", __LINE__);
-		return;
-	}
-
-	clus_opp =
-		kzalloc(cluster_num * sizeof(int), GFP_KERNEL);
-	if (!clus_opp) {
-		kfree(pld);
-		FPSGO_LOGE("ERROR OOM %d\n", __LINE__);
-		return;
-	}
-
-	clus_floor_freq =
-		kzalloc(cluster_num * sizeof(unsigned int), GFP_KERNEL);
-	if (!clus_floor_freq) {
-		kfree(pld);
-		kfree(clus_opp);
-		FPSGO_LOGE("ERROR OOM %d\n", __LINE__);
-		return;
+	/* MT6989 has three policies. Keep a fallback for larger topologies. */
+	if (cluster_num > ARRAY_SIZE(local)) {
+		pld = kcalloc(cluster_num, sizeof(*pld), GFP_KERNEL);
+		if (!pld)
+			return;
 	}
 
 	if (cpu_max_freq <= 1)
@@ -3909,17 +3881,16 @@ static void fbt_do_boost(unsigned int blc_wt, int pid,
 	for (cluster = 0 ; cluster < cluster_num; cluster++) {
 		tgt_opp = fbt_get_opp_by_normalized_cap(blc_wt, cluster);
 
-		clus_floor_freq[cluster] = fbt_cluster_X2Y(cluster, tgt_opp,
+		floor_freq = fbt_cluster_X2Y(cluster, tgt_opp,
 			OPP, FREQ, 1, __func__);
-		clus_opp[cluster] = tgt_opp;
 
 		if (cluster == min_cap_cluster
 			&& blc_wt <= fbt_cluster_X2Y(min_cap_cluster, 0, OPP, CAP, 1, __func__)) {
-			mbhr_opp = max((clus_opp[cluster] - MAX(bhr_opp, bhr_opp_l)), 0);
+			mbhr_opp = max((tgt_opp - MAX(bhr_opp, bhr_opp_l)), 0);
 		} else
-			mbhr_opp = max((clus_opp[cluster] - bhr_opp), 0);
+			mbhr_opp = max((tgt_opp - bhr_opp), 0);
 
-		mbhr = clus_floor_freq[cluster] * 100U;
+		mbhr = floor_freq * 100U;
 		mbhr = mbhr / cpu_max_freq;
 		mbhr = mbhr + (unsigned int)bhr;
 		mbhr = (min(mbhr, 100U) * cpu_max_freq);
@@ -3947,7 +3918,7 @@ static void fbt_do_boost(unsigned int blc_wt, int pid,
 		} else
 			pld[cluster].max = -1;
 
-		base_opp[cluster] = clus_opp[cluster];
+		base_opp[cluster] = tgt_opp;
 	}
 
 	if (cluster_num == 1 || pld[max_cap_cluster].max == -1
@@ -3965,9 +3936,8 @@ static void fbt_do_boost(unsigned int blc_wt, int pid,
 
 	fbt_set_ceiling(pld, pid, buffer_id);
 
-	kfree(pld);
-	kfree(clus_opp);
-	kfree(clus_floor_freq);
+	if (pld != local)
+		kfree(pld);
 }
 
 static void fbt_clear_state(struct render_info *thr)
@@ -3976,7 +3946,6 @@ static void fbt_clear_state(struct render_info *thr)
 	int temp_blc_pid = 0;
 	unsigned long long temp_blc_buffer_id = 0;
 	int temp_blc_dep_num = 0;
-	struct fpsgo_loading temp_blc_dep[MAX_DEP_NUM];
 
 	if (!thr || thr->boost_info.cur_stage == FPSGO_JERK_INACTIVE)
 		return;
@@ -3989,7 +3958,7 @@ static void fbt_clear_state(struct render_info *thr)
 		fbt_boost_dram(0);
 
 	fbt_find_max_blc(&temp_blc, &temp_blc_pid,
-		&temp_blc_buffer_id, &temp_blc_dep_num, temp_blc_dep);
+		&temp_blc_buffer_id, &temp_blc_dep_num, NULL);
 	if (temp_blc)
 		fbt_do_boost(temp_blc, temp_blc_pid, temp_blc_buffer_id);
 
@@ -4004,33 +3973,15 @@ void fbt_set_limit(int cur_pid, unsigned int blc_wt,
 	unsigned int final_blc = blc_wt;
 	int final_blc_pid = pid;
 	unsigned long long final_blc_buffer_id = buffer_id;
-	int final_blc_dep_num = dep_num;
+	int final_blc_dep_num = dep ? dep_num : 0;
+	const struct fpsgo_loading *final_blc_dep = dep;
 
-	struct fpsgo_loading *final_blc_dep, *temp_blc_dep;
-
-	final_blc_dep
-		= kcalloc(MAX_DEP_NUM, sizeof(struct fpsgo_loading), GFP_KERNEL);
-	temp_blc_dep
-		= kcalloc(MAX_DEP_NUM, sizeof(struct fpsgo_loading), GFP_KERNEL);
-
-	if (!final_blc_dep || !temp_blc_dep) {
-		FPSGO_LOGE("ERROR OOM %d\n", __LINE__);
-		goto EXIT;
-	}
-
-
+	lockdep_assert_held(&fbt_mlock);
 	if (!(blc_wt > max_blc ||
 		(pid == max_blc_pid && buffer_id == max_blc_buffer_id))) {
 		fbt_clear_state(thread_info);
-		goto EXIT;
+		return;
 	}
-
-	if (dep)
-		memcpy(final_blc_dep, dep,
-			final_blc_dep_num * sizeof(struct fpsgo_loading));
-	else
-		final_blc_dep_num = 0;
-
 
 	if (ultra_rescue)
 		fbt_boost_dram(0);
@@ -4042,9 +3993,9 @@ void fbt_set_limit(int cur_pid, unsigned int blc_wt,
 		unsigned long long temp_blc_buffer_id = 0;
 		int temp_blc_dep_num = 0;
 
-		fbt_find_ex_max_blc(pid, buffer_id, &temp_blc,
+		fbt_find_best_blc(true, pid, buffer_id, &temp_blc,
 				&temp_blc_pid, &temp_blc_buffer_id,
-				&temp_blc_dep_num, temp_blc_dep);
+				&temp_blc_dep_num, replacement_dep);
 		if (blc_wt && temp_blc > blc_wt && temp_blc_pid
 			&& (temp_blc_pid != pid ||
 				temp_blc_buffer_id != buffer_id)) {
@@ -4055,14 +4006,10 @@ void fbt_set_limit(int cur_pid, unsigned int blc_wt,
 			final_blc_pid = temp_blc_pid;
 			final_blc_buffer_id = temp_blc_buffer_id;
 			final_blc_dep_num = temp_blc_dep_num;
-			memcpy(final_blc_dep, temp_blc_dep,
-				temp_blc_dep_num * sizeof(struct fpsgo_loading));
-
-			goto BOOST;
+			final_blc_dep = replacement_dep;
 		}
 	}
 
-BOOST:
 	if (cur_pid != pid)
 		goto EXIT2;
 
@@ -4085,8 +4032,8 @@ EXIT2:
 	max_blc_buffer_id = final_blc_buffer_id;
 	max_blc_stage = FPSGO_JERK_INACTIVE;
 	max_blc_dep_num = final_blc_dep_num;
-	memcpy(max_blc_dep, final_blc_dep,
-		max_blc_dep_num * sizeof(struct fpsgo_loading));
+	if (max_blc_dep_num && final_blc_dep != max_blc_dep)
+		memcpy(max_blc_dep, final_blc_dep, max_blc_dep_num * sizeof(*max_blc_dep));
 
 	fpsgo_systrace_c_fbt_debug(-100, 0, max_blc, "max_blc");
 	fpsgo_systrace_c_fbt_debug(-100, 0, max_blc_pid, "max_blc_pid");
@@ -4096,10 +4043,6 @@ EXIT2:
 	print_dep(__func__, "max_blc_dep",
 		0, 0,
 		max_blc_dep, max_blc_dep_num);
-
-EXIT:
-	kfree(temp_blc_dep);
-	kfree(final_blc_dep);
 }
 
 static unsigned int fbt_get_max_userlimit_freq(void)
@@ -5351,14 +5294,10 @@ void fbt_check_max_blc_locked(int pid)
 	int temp_blc_pid = 0;
 	unsigned long long temp_blc_buffer_id = 0;
 	int temp_blc_dep_num = 0;
-	struct fpsgo_loading *temp_blc_dep = NULL;
 
-	temp_blc_dep = kcalloc(MAX_DEP_NUM, sizeof(struct fpsgo_loading), GFP_KERNEL);
-	if (!temp_blc_dep)
-		return;
-
+	lockdep_assert_held(&fbt_mlock);
 	fbt_find_max_blc(&temp_blc, &temp_blc_pid,
-		&temp_blc_buffer_id, &temp_blc_dep_num, temp_blc_dep);
+		&temp_blc_buffer_id, &temp_blc_dep_num, max_blc_dep);
 
 	max_blc = temp_blc;
 	max_blc_cur = temp_blc;
@@ -5366,9 +5305,6 @@ void fbt_check_max_blc_locked(int pid)
 	max_blc_buffer_id = temp_blc_buffer_id;
 	max_blc_stage = FPSGO_JERK_INACTIVE;
 	max_blc_dep_num = temp_blc_dep_num;
-	memcpy(max_blc_dep, temp_blc_dep,
-		max_blc_dep_num * sizeof(struct fpsgo_loading));
-	kfree(temp_blc_dep);
 
 	fpsgo_systrace_c_fbt_debug(-100, 0, max_blc, "max_blc");
 	fpsgo_systrace_c_fbt_debug(-100, 0, max_blc_pid, "max_blc_pid");

@@ -98,6 +98,10 @@ static int rothko_drain_cpu_stop(void *data)
 	struct rq *target_rq = cpu_rq(cpu);
 	unsigned int i;
 
+	/* A queued pause can be superseded while waiting for the stopper. */
+	if (!rothko_cpu_paused(cpu))
+		return 0;
+
 	rcu_read_lock();
 	for_each_process_thread(g, p) {
 		if (args->nr >= ROTHKO_DRAIN_MAX_TASKS) {
@@ -127,13 +131,18 @@ static int rothko_drain_cpu_stop(void *data)
 		struct rq *rq;
 		int dest;
 
+		if (!rothko_cpu_paused(cpu))
+			break;
 		rq = task_rq_lock(t, &rf);
 		if (task_rq(t) == target_rq && task_on_rq_queued(t) &&
 		    t != target_rq->curr && !is_migration_disabled(t) &&
 		    !is_per_cpu_kthread(t) && !(t->flags & PF_NO_SETAFFINITY)) {
 			dest = rothko_pick_dest_cpu(t, cpu);
-			if (dest >= 0)
+			if (dest >= 0) {
+				/* move_queued_task() dequeues with DEQUEUE_NOCLOCK. */
+				update_rq_clock(rq);
 				rq = __migrate_task(rq, &rf, t, dest);
+			}
 		}
 		task_rq_unlock(rq, t, &rf);
 	}
@@ -149,7 +158,8 @@ static int rothko_drain_one_cpu(int cpu)
 
 	if (!cpu_online(cpu) || !cpu_active(cpu))
 		return 0;
-	if (!cpumask_test_cpu(cpu, &__cpu_pause_mask))
+	/* Match MT6989 cpu_drain_rq(): do not wake an already idle CPU. */
+	if (!rothko_cpu_paused(cpu) || available_idle_cpu(cpu))
 		return 0;
 
 	memset(&args, 0, sizeof(args));
@@ -159,7 +169,10 @@ static int rothko_drain_one_cpu(int cpu)
 	if (!args.tasks)
 		return -ENOMEM;
 
-	ret = stop_one_cpu(cpu, rothko_drain_cpu_stop, &args);
+	/* Allocation can sleep past a resume or the last runnable task. */
+	ret = 0;
+	if (rothko_cpu_paused(cpu) && cpu_active(cpu) && !available_idle_cpu(cpu))
+		ret = stop_one_cpu(cpu, rothko_drain_cpu_stop, &args);
 	for (i = 0; i < args.nr; i++)
 		put_task_struct(args.tasks[i]);
 	kvfree(args.tasks);
@@ -204,6 +217,10 @@ int pause_cpus(struct cpumask *cpus)
 	if (!cpus)
 		return -EINVAL;
 
+	/* The synchronous fallback allocates and waits for a CPU stopper. */
+	if (IS_ERR_OR_NULL(rothko_pause_drain_thread) && (in_atomic() || irqs_disabled()))
+		return -EAGAIN;
+
 	cpumask_clear(&newly);
 	raw_spin_lock_irqsave(&rothko_sched_pause_lock, flags);
 	cpumask_andnot(&newly, cpus, &__cpu_pause_mask);
@@ -226,9 +243,10 @@ int pause_cpus(struct cpumask *cpus)
 
 	if (rothko_pause_drain_thread &&
 	    !IS_ERR(rothko_pause_drain_thread)) {
-		raw_spin_lock_irqsave(&rothko_drain_lock, flags);
+		/* IRQs are already disabled; preserve the outer saved state. */
+		raw_spin_lock(&rothko_drain_lock);
 		cpumask_or(&rothko_drain_cpus, &rothko_drain_cpus, &newly);
-		raw_spin_unlock_irqrestore(&rothko_drain_lock, flags);
+		raw_spin_unlock(&rothko_drain_lock);
 		wake_up(&rothko_drain_wq);
 		async = true;
 	}
@@ -261,6 +279,10 @@ int resume_cpus(struct cpumask *cpus)
 		cpumask_copy(cpus, &resumed);
 		cpumask_andnot(&__cpu_pause_mask, &__cpu_pause_mask,
 			       &resumed);
+		/* Cancel requests not yet claimed by the drain thread. */
+		raw_spin_lock(&rothko_drain_lock);
+		cpumask_andnot(&rothko_drain_cpus, &rothko_drain_cpus, &resumed);
+		raw_spin_unlock(&rothko_drain_lock);
 	}
 	raw_spin_unlock_irqrestore(&rothko_sched_pause_lock, flags);
 	return err;

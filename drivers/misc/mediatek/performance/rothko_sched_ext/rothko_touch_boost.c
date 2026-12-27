@@ -46,7 +46,7 @@
 #include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
-#include <linux/list.h>
+#include <linux/kfifo.h>
 #include <linux/input.h>
 #include <linux/cpufreq.h>
 #include <linux/pm_qos.h>
@@ -145,8 +145,7 @@ struct tb_boost_state {
 	atomic_t event;
 };
 
-struct tb_k_list {
-	struct list_head queue_list;
+struct tb_cmd {
 	int _cmd;
 	int _enable;
 	int _boost_duration;
@@ -224,8 +223,8 @@ static int fpsgo_callback_registered;
 static DEFINE_MUTEX(fpsgo_boost_lock);
 static struct proc_dir_entry *tb_dir;
 
-static LIST_HEAD(tb_cmd_head);
-static int condition_get_cmd;
+/* A slow or absent ioctl reader must not accumulate unbounded snapshots. */
+static DEFINE_KFIFO(tb_cmd_fifo, struct tb_cmd, 64);
 static DEFINE_MUTEX(tch2pwr_lock);
 static DECLARE_WAIT_QUEUE_HEAD(pwr_queue);
 
@@ -409,31 +408,27 @@ static int tb_update_min(int cid, int value)
 
 static void tb_send_boost_cmd(int enable_cmd)
 {
-	struct tb_k_list *node;
+	struct tb_cmd cmd;
 
 	mutex_lock(&tch2pwr_lock);
-	node = kzalloc(sizeof(*node), GFP_KERNEL);
-	if (!node)
-		goto out;
+	cmd._cmd = TOUCH_BOOST_CPU;
+	cmd._enable = enable_cmd;
+	cmd._active_time = active_time;
+	cmd._deboost_when_render = deboost_when_render;
+	cmd._boost_duration = boost_duration;
+	cmd._idleprefer_ta = idleprefer_ta;
+	cmd._idleprefer_fg = idleprefer_fg;
+	cmd._util_ta = boost_ta;
+	cmd._util_fg = boost_fg;
+	cmd._cpufreq_c0 = tb_cl[0].opp_cnt ? (int)tb_cl[0].max_khz : 0;
+	cmd._cpufreq_c1 = tb_cl[1].opp_cnt ? (int)tb_cl[1].max_khz : 0;
+	cmd._cpufreq_c2 = tb_cl[2].opp_cnt ? (int)tb_cl[2].max_khz : 0;
+	cmd._boost_up = boost_up;
+	cmd._boost_down = boost_down;
 
-	node->_cmd = TOUCH_BOOST_CPU;
-	node->_enable = enable_cmd;
-	node->_active_time = active_time;
-	node->_deboost_when_render = deboost_when_render;
-	node->_boost_duration = boost_duration;
-	node->_idleprefer_ta = idleprefer_ta;
-	node->_idleprefer_fg = idleprefer_fg;
-	node->_util_ta = boost_ta;
-	node->_util_fg = boost_fg;
-	node->_cpufreq_c0 = tb_cl[0].opp_cnt ? (int)tb_cl[0].max_khz : 0;
-	node->_cpufreq_c1 = tb_cl[1].opp_cnt ? (int)tb_cl[1].max_khz : 0;
-	node->_cpufreq_c2 = tb_cl[2].opp_cnt ? (int)tb_cl[2].max_khz : 0;
-	node->_boost_up = boost_up;
-	node->_boost_down = boost_down;
-
-	list_add_tail(&node->queue_list, &tb_cmd_head);
-	condition_get_cmd = 1;
-out:
+	if (kfifo_is_full(&tb_cmd_fifo))
+		kfifo_skip(&tb_cmd_fifo);
+	kfifo_put(&tb_cmd_fifo, cmd);
 	mutex_unlock(&tch2pwr_lock);
 	wake_up_interruptible(&pwr_queue);
 }
@@ -444,33 +439,31 @@ void touch_boost_get_cmd(int *cmd, int *enable_out,
 	int *util_fg_out, int *cpufreq_c0, int *cpufreq_c1, int *cpufreq_c2,
 	int *boost_up_out, int *boost_down_out)
 {
-	struct tb_k_list *node = NULL;
+	struct tb_cmd snapshot;
+	bool got_cmd;
 
-	wait_event_interruptible(pwr_queue, condition_get_cmd);
+	do {
+		if (wait_event_interruptible(pwr_queue, !kfifo_is_empty(&tb_cmd_fifo)))
+			return;
+		mutex_lock(&tch2pwr_lock);
+		got_cmd = kfifo_get(&tb_cmd_fifo, &snapshot);
+		mutex_unlock(&tch2pwr_lock);
+	} while (!got_cmd);
 
-	mutex_lock(&tch2pwr_lock);
-	if (!list_empty(&tb_cmd_head)) {
-		node = list_first_entry(&tb_cmd_head, struct tb_k_list, queue_list);
-		*cmd = node->_cmd;
-		*enable_out = node->_enable;
-		*active_time_out = node->_active_time;
-		*boost_duration_out = node->_boost_duration;
-		*deboost_out = node->_deboost_when_render;
-		*idleprefer_ta_out = node->_idleprefer_ta;
-		*idleprefer_fg_out = node->_idleprefer_fg;
-		*util_ta_out = node->_util_ta;
-		*util_fg_out = node->_util_fg;
-		*cpufreq_c0 = node->_cpufreq_c0;
-		*cpufreq_c1 = node->_cpufreq_c1;
-		*cpufreq_c2 = node->_cpufreq_c2;
-		*boost_up_out = node->_boost_up;
-		*boost_down_out = node->_boost_down;
-		list_del(&node->queue_list);
-		kfree(node);
-	}
-	if (list_empty(&tb_cmd_head))
-		condition_get_cmd = 0;
-	mutex_unlock(&tch2pwr_lock);
+	*cmd = snapshot._cmd;
+	*enable_out = snapshot._enable;
+	*active_time_out = snapshot._active_time;
+	*boost_duration_out = snapshot._boost_duration;
+	*deboost_out = snapshot._deboost_when_render;
+	*idleprefer_ta_out = snapshot._idleprefer_ta;
+	*idleprefer_fg_out = snapshot._idleprefer_fg;
+	*util_ta_out = snapshot._util_ta;
+	*util_fg_out = snapshot._util_fg;
+	*cpufreq_c0 = snapshot._cpufreq_c0;
+	*cpufreq_c1 = snapshot._cpufreq_c1;
+	*cpufreq_c2 = snapshot._cpufreq_c2;
+	*boost_up_out = snapshot._boost_up;
+	*boost_down_out = snapshot._boost_down;
 }
 EXPORT_SYMBOL_GPL(touch_boost_get_cmd);
 

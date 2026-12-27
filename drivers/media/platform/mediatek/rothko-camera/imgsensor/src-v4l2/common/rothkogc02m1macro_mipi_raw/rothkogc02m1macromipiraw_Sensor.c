@@ -20,6 +20,7 @@
  * Upper this line, this part is controlled by CC/CQ. DO NOT MODIFY!!
  *============================================================================
  ****************************************************************************/
+#include <linux/delay.h>
 #include "rothkogc02m1macromipiraw_Sensor.h"
 
 static void rothkogc02m1macro_set_dummy(struct subdrv_ctx *ctx);
@@ -467,41 +468,52 @@ static int  rothkogc02m1macro_streaming_control(struct subdrv_ctx *ctx, bool ena
 
 static int rothkogc02m1macro_close(struct subdrv_ctx *ctx)
 {
-	rothkogc02m1macro_streaming_control(ctx, FALSE);
+	if (ctx->is_streaming)
+		rothkogc02m1macro_streaming_control(ctx, FALSE);
 	DRV_LOG_MUST(ctx, "rothkogc02m1macro_close\n");
 	return ERROR_NONE;
 }
 static int rothkogc02m1macro_get_imgsensor_id(struct subdrv_ctx *ctx, u32 *sensor_id)
 {
-	u8 i = 0;
-	u8 retry = 2;
-	u32 addr_h = ctx->s_ctx.reg_addr_sensor_id.addr[0];
-	u32 addr_l = ctx->s_ctx.reg_addr_sensor_id.addr[1];
-	u32 addr_ll = ctx->s_ctx.reg_addr_sensor_id.addr[2];
+	const u16 *reg = ctx->s_ctx.reg_addr_sensor_id.addr;
+	unsigned int i, attempt;
+	int ret = -ENXIO;
+	u8 hi, lo;
 
-	while (ctx->s_ctx.i2c_addr_table[i] != 0xFF) {
-		ctx->i2c_write_id = ctx->s_ctx.i2c_addr_table[i];
-		do {
-			*sensor_id = (subdrv_i2c_rd_u8_u8(ctx, addr_h) << 8) |
-				subdrv_i2c_rd_u8_u8(ctx, addr_l);
-			if (addr_ll)
-				*sensor_id = ((*sensor_id) << 8) | subdrv_i2c_rd_u8_u8(ctx, addr_ll);
-			DRV_LOG_MUST(ctx, "i2c_write_id:0x%x sensor_id(cur/exp):0x%x/0x%x\n",
-				ctx->i2c_write_id, *sensor_id, ctx->s_ctx.sensor_id);
+	*sensor_id = U32_MAX;
+	for (i = 0; i < ARRAY_SIZE(ctx->s_ctx.i2c_addr_table); i++) {
+		u8 addr = ctx->s_ctx.i2c_addr_table[i];
 
-			if (*sensor_id == ctx->s_ctx.sensor_id)
-				return ERROR_NONE;
-			retry--;
-		} while (retry > 0);
-		i++;
-		retry = 2;
+		if (addr == 0xff)
+			break;
+		ctx->i2c_write_id = addr;
+		/* Keep the first read immediate. Space retries only after a NACK. */
+		for (attempt = 0; attempt < 3; attempt++) {
+			ret = adaptor_i2c_rd_u8_u8(ctx->i2c_client, addr >> 1, reg[0], &hi);
+			if (!ret)
+				ret = adaptor_i2c_rd_u8_u8(ctx->i2c_client, addr >> 1,
+							   reg[1], &lo);
+			if (!ret) {
+				u32 id = (hi << 8) | lo;
+
+				if (id == ctx->s_ctx.sensor_id) {
+					*sensor_id = id;
+					return ERROR_NONE;
+				}
+				ret = ERROR_SENSOR_CONNECT_FAIL;
+				if (attempt)
+					break;
+				continue;
+			}
+			if (ret != -ENXIO)
+				return ret;
+			if (attempt < 2)
+				usleep_range(5000, 6000);
+		}
 	}
-	if (*sensor_id != ctx->s_ctx.sensor_id) {
-		*sensor_id = 0xFFFFFFFF;
-		return ERROR_SENSOR_CONNECT_FAIL;
-	}
-	return ERROR_NONE;
+	return ret;
 }
+
 static void rothkogc02m1macro_write_init_setting(void *arg)
 {
 	struct subdrv_ctx *ctx = (struct subdrv_ctx *)arg;

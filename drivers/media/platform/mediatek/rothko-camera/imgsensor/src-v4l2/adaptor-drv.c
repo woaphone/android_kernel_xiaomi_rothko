@@ -7,6 +7,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
+#include <linux/delay.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/thermal.h>
@@ -478,6 +479,20 @@ static int init_sensor_info(struct adaptor_ctx *ctx)
 	return 0;
 }
 
+static int adaptor_probe_id(struct adaptor_ctx *ctx, u32 *id)
+{
+	int ret;
+
+	ret = adaptor_hw_power_on(ctx);
+	if (ret)
+		return ret;
+	ret = subdrv_call(ctx, init_ctx, ctx->i2c_client, ctx->subctx.i2c_write_id);
+	if (!ret)
+		ret = subdrv_call(ctx, get_id, id);
+	adaptor_hw_power_off(ctx);
+	return ret;
+}
+
 static int search_sensor(struct adaptor_ctx *ctx)
 {
 	int ret, i, j, of_sensor_names_cnt, subdrvs_cnt;
@@ -544,13 +559,18 @@ static int search_sensor(struct adaptor_ctx *ctx)
 
 		ctx->subdrv = subdrvs[i];
 		ctx->subctx.i2c_client = ctx->i2c_client;
-		adaptor_hw_power_on(ctx);
-		subdrv_call(ctx, init_ctx, ctx->i2c_client,
-				ctx->subctx.i2c_write_id);
-		ret = subdrv_call(ctx, get_id, &sensor_id);
-
-
-		adaptor_hw_power_off(ctx);
+		ret = adaptor_probe_id(ctx, &sensor_id);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		if (ret == -ENXIO &&
+		    !strcmp(ctx->subdrv->name, "rothkogc02m1macro_mipi_raw")) {
+			/* Retry once with the stock power sequence. */
+			usleep_range(5000, 6000);
+			ret = adaptor_probe_id(ctx, &sensor_id);
+			if (ret == -EPROBE_DEFER)
+				return ret;
+			dev_info(ctx->dev, "GC02M1 power retry: ret=%d id=%#x\n", ret, sensor_id);
+		}
 		if (!ret) {
 			dev_info(ctx->dev,
 				"[%s] sensor:%s found\n",
@@ -1221,16 +1241,13 @@ static int imgsensor_get_temp(struct thermal_zone_device *tz, int *temperature)
 	struct adaptor_ctx *ctx = thermal_zone_device_priv(tz);
 
 #ifdef IMGSENSOR_USE_PM_FRAMEWORK
-	if (pm_runtime_get_if_in_use(ctx->dev) == 0) {
+	if (pm_runtime_get_if_in_use(ctx->dev) <= 0) {
 		*temperature = THERMAL_TEMP_INVALID;
 		return 0;
 	}
-#else
-	*temperature = 0;
 #endif
-	if (ctx->is_streaming && !ctx->is_i2c_bus_scp)
-		subdrv_call(ctx, get_temp, temperature);
-	else
+	if (!ctx->is_streaming || ctx->is_i2c_bus_scp ||
+	    subdrv_call(ctx, get_temp, temperature))
 		*temperature = THERMAL_TEMP_INVALID;
 
 #ifdef IMGSENSOR_USE_PM_FRAMEWORK
@@ -1660,6 +1677,49 @@ static DEVICE_ATTR_RW(sensor_setting_online_debug_ops);
 #endif
 
 
+/*
+ * The stock rothko overlay references the front OV20B from camera1 but
+ * omits its zero-cell declaration. Only complete that exact bare phandle
+ * after sensor detection. The property must live as long as the OF node.
+ */
+static void rothko_ov20b_thermal_binding(struct adaptor_ctx *ctx)
+{
+	static __be32 zero;
+	static struct property cells = {
+		.name = "#thermal-sensor-cells",
+		.length = sizeof(zero),
+		.value = &zero,
+	};
+	struct device_node *np = ctx->dev->of_node;
+	struct device_node *zone, *sensor;
+	int ret;
+
+	if (!np || !IS_BUILTIN(CONFIG_MTK_V4L2_IMGSENSOR) ||
+	    !ctx->subctx.s_ctx.temperature_support || !ctx->subctx.s_ctx.g_temp ||
+	    strcmp(ctx->subdrv->name, "rothkoov20bfront_mipi_raw") ||
+	    of_property_present(np, cells.name) || !of_machine_is_compatible("mediatek,MT6989"))
+		return;
+
+	sensor = of_find_node_by_path("/i2c@11d03000/sensor1@10");
+	if (sensor != np) {
+		of_node_put(sensor);
+		return;
+	}
+	of_node_put(sensor);
+	zone = of_find_node_by_path("/thermal-zones/camera1");
+	if (zone && of_device_is_available(zone) &&
+	    of_property_count_u32_elems(zone, "thermal-sensors") == 1) {
+		sensor = of_parse_phandle(zone, "thermal-sensors", 0);
+		if (sensor == np) {
+			ret = of_add_property(np, &cells);
+			if (ret)
+				dev_warn(ctx->dev, "camera1 thermal binding failed: %d\n", ret);
+		}
+		of_node_put(sensor);
+	}
+	of_node_put(zone);
+}
+
 static int imgsensor_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -1827,6 +1887,7 @@ static int imgsensor_probe(struct i2c_client *client)
 	device_enable_async_suspend(dev);
 
 	/* register thermal device */
+	rothko_ov20b_thermal_binding(ctx);
 	if (ctx->subdrv->ops->get_temp &&
 	    of_property_present(dev->of_node, "#thermal-sensor-cells")) {
 		struct thermal_zone_device *tzdev;

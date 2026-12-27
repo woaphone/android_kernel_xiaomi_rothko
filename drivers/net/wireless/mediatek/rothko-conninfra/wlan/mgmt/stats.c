@@ -328,7 +328,7 @@ void statsParseARPInfo(void *pvPacket, uint8_t *pucEthBody,
 				u2SSN);
 		break;
 	case EVENT_TX:
-		DBGLOG(TX, INFO,
+		DBGLOG(TX, TRACE,
 			"ARP %s SRC MAC/IP["
 			MACSTR "]/[" IPV4STR "], TAR MAC/IP["
 			MACSTR "]/[" IPV4STR "], SeqNo: %d\n",

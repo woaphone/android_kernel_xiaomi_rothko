@@ -2,6 +2,41 @@
 
 **Redmi K70 Ultra / `rothko` / 天玑 9300+（MT6989）** · 从原厂 Linux 6.1 到 Android Common Kernel 6.18.66 的单内核移植。
 
+## v68 · 悬浮窗闪屏修复，开机动画结束时间从 25.01 秒降至 17.99 秒
+
+**2026-12-27 · HyperOS 4.0 实机验证。** 在原来容易触发闪屏的横屏游戏场景中，再次调出 Scene 悬浮窗，用户确认画面不再闪烁。系统仍启用硬件叠加，内核保留 N12 165 Hz 高刷支持。
+
+### 悬浮窗为什么会闪？
+
+横屏游戏上方的半透明界面曾被送进 MML 的独立合成路径。v68 只改了 [MT6989 MML 的 `tp_query_mode()`](drivers/gpu/drm/mediatek/mt6989/mml/mtk-mml-tp-mt6989.c)：自动选路时，带 Alpha 的图层返回 `MML_MODE_NOT_SUPPORT`，让硬件合成器（HWC）另选路径。非透明图层和显式指定的 `mml_path_mode` 保持原样。
+
+用 v67、v68 的 ARM64 `Image` 做了 5,184 组模拟执行对照。原来触发问题的 AFBC 透明图层，返回值从 `3`（MML 解耦合成）变为 `-1`（交回 HWC）。本次没有修改面板、DSI 或 Gamma。
+
+### 开机快了 7.02 秒，时间省在哪？
+
+同一台手机、同一版 ROM，各取一次启动记录。下表的**时间点**从内核启动算起，**耗时**只统计对应阶段。开机动画结束统一取 BOOTPROF 的 `wm_boot_animation_done`，不是从按下电源键开始计时。
+
+| 指标 | 原厂 6.1 | v67 | v68 |
+|---|---:|---:|---:|
+| 内核随机数生成器就绪（时间点） | 未采到 | 4.327 s | **0.460 s** |
+| `/metadata` 文件系统检查（耗时） | 未采到 | 1,816 ms | **35 ms** |
+| KernelSU `post-fs-data` 同步等待（耗时） | 28 ms | 5,620 ms | **536 ms** |
+| Zygote 启动（时间点） | 6.306 s | 15.004 s | **8.079 s** |
+| 开机动画结束（时间点） | 14.319 s | 25.013 s | **17.990 s** |
+
+**v68 比 v67 缩短约 28.1%，是内核更新和停用旧高刷模块的共同结果。** 原厂 6.1 的早期日志已滚出缓冲区，用户态模块执行路径也不同。v68 这次仍比原厂晚约 3.67 秒结束动画。
+
+- **内核侧**：新增 [MT6989 固件硬件随机源](drivers/char/hw_random/mt6989-sec-rng.c)，实机确认 `mt6989-sec-rng` 已绑定，系统选用 `hwrng`，质量参数为 `900`。随机数生成器在检查 `/metadata` 前就已就绪，这次检查少用 **1.78 秒**。没有跳过文件系统检查，也不把随机数提前就绪的时间重复计入收益。
+- **用户态**：面板驱动已经内置，不会出现在 `/proc/modules`。旧高刷模块仍轮询这份列表，等约 5 秒后才放弃。停用该模块后，`post-fs-data` 同步等待减少 **5.08 秒**，内置高刷功能仍然保留。
+
+### 当前实机基线
+
+- **版本**：v68 · `rothko-android17-6.18.66`，基于 [ACK `android17-6.18-lts`](https://android.googlesource.com/kernel/common/+/841e14e620234600bd125d0a860a7a8039446620)。
+- **内核发布串**：`6.18.66-android17-6-g841e14e62023-ab17127459-woaphone-4k`
+- **实机 ELF Build ID**：`0ad704741d366c928ef4ad60117aab2b24673dfa`。手机 `/sys/kernel/notes` 与构建产物一致，`/proc/config.gz` 解压后与构建配置逐字节一致。
+- **运行记录**：开机后约 273 秒内未见内核 panic、Oops 或 `WARNING: CPU`，VCP 看门狗未触发。CPU7 完成 31 次暂停和恢复，MT6681 耳机接口注册成功。
+- **交付形态**：单包 AnyKernel3，无需刷写 `vendor_boot` 或 `vendor_dlkm`。保留 KernelSU、Scene 限频、Mali SLC、120W 双电荷泵和 pstore。相比 v67，`Module.symvers` 逐字节一致，内置模块清单只新增 `mt6989-sec-rng`。
+
 ## v65 · 拿掉全局 `clk_ignore_unused`，第二屏正常点亮
 
 **2026-12-27 实机通过。** 在 HyperOS 4.0 上，内核正常清理闲置时钟，手机顺利进入桌面，SurfaceFlinger 报告 **1220 × 2712、120 Hz**。此前一到第二屏就花屏的同一台设备，v65 启动后近 5 分钟内四次采样，显示中断持续增长，**VCP 看门狗一次都没触发**。
@@ -25,13 +60,7 @@ v58、v59、v64 都在显示驱动归还 7 个启动引用后约 **103 ms** 触�
 
 [v65 的核心改动](drivers/clk/mediatek/clk-mt6989-mdpsys.c)只动这一个驱动：在匹配的 HWV 设备树上，保留 47 号的名字和编号，让它以 1:1 从时钟复用 2 号的控制路径。**不改原厂固件，不常开七个电源域，不靠延时绕过交接。** 实机启动仍记录了 267 次闲置清理，原来那条重复关门路径消失了。
 
-### 当前实机基线
-
-- **版本**：v65 · `rothko-android17-6.18.66`，基于 [ACK `android17-6.18-lts`](https://android.googlesource.com/kernel/common/+/841e14e620234600bd125d0a860a7a8039446620)
-- **内核发布串**：`6.18.66-android17-6-g841e14e62023-ab17127459-woaphone-4k`
-- **实机 ELF Build ID**：`4a9aaad49814cd71a7e0487bacb355c4c1bfb938`，手机 `/sys/kernel/notes` 与构建产物一致，`/proc/config.gz` 与构建配置逐字节一致。
-- **交付形态**：单包 AnyKernel3，平台驱动内置，无需刷写 `vendor_boot` 或 `vendor_dlkm`。v64 → v65 的 `Module.symvers` 22,246 项、内置模块清单均保持一致。
-- **下一轮**：优先修复 CPU7 暂停迁移的队列时钟告警，继续复测多次冷启动、亮灭屏、165/185 Hz 模式、相机视频与深度待机。
+v65 实机 ELF Build ID：`4a9aaad49814cd71a7e0487bacb355c4c1bfb938`。v64 → v65 的 `Module.symvers` 22,246 项和内置模块清单均保持一致。
 
 > **文档导航**：
 > - **[最终收官文档-rothko-6.18.66-v49.md](最终收官文档-rothko-6.18.66-v49.md)** —— 全周期移植总结、红线铁律、编译验收规范
@@ -87,7 +116,7 @@ v58、v59、v64 都在显示驱动归还 7 个启动引用后约 **103 ms** 触�
 
 ---
 
-## 从首次盲启到 v65 · Build ID 里程碑（2026-11-22 → 2026-12-27）
+## 从首次盲启到 v68 · Build ID 里程碑（2026-11-22 → 2026-12-27）
 
 > 截至 v49，项目已累计产出 **278 个构建交付目录、150 个 AK3 实机包**。下表按阶段保留关键构建，短号取自各版 ELF Build ID。
 
@@ -162,19 +191,27 @@ v58、v59、v64 都在显示驱动归还 7 个启动引用后约 **103 ms** 触�
 | v64 | `8926e54c` | 平衡共享 MMINFRA 投票、DRM 顶层时钟和中断引用；抓到 VCP 固件断言，保留为故障对照 |
 | **v65** | **`4a9aaad4`** | **统一 MML1 SMI0 物理门的控制路径，正常清钟、实机进入桌面，恢复 120 Hz 显示** |
 
+### 阶段七：v66 → v68 · 调度、音频、启动与悬浮窗（2026-12-27）
+
+| 版本 | Build ID 前缀 | 关键进展 |
+|---|---|---|
+| v66 | `e6c4b6d0` | 修正 [CPU7 迁移时的队列时钟与中断处理](kernel/sched/rothko_sched.c)、CPUFreq 缓存和触控加速队列；减少 FPSGO 分配与 WLAN、CMDQ 诊断开销，修正前摄温度读取 |
+| v67 | `7f4c713f` | 修复 [MT6681 耳机检测](sound/soc/mediatek/rothko-mt6989/codecs/mt6681-accdet.c)初始化顺序和空指针问题，跳过已空闲 CPU 的不必要迁移，完善微距探测重试与 I²C 短传输检查 |
+| **v68** | **`0ad70474`** | 恢复 MT6989 硬件随机源，修复 MML 透明悬浮窗闪屏；修正[相机供电](drivers/media/platform/mediatek/rothko-camera/imgsensor/src-v4l2/adaptor-hw.c)电压取整和上电失败回滚，补齐 [CCU](drivers/media/platform/mediatek/rothko-camera/ccusys/mtk_ccu_isp71.c) 电源与资源释放 |
+
 ---
 
-## 构建 v65
+## 构建 v68
 
-将本分支检出为配套 Android ACK / Kleaf 工作区中的 `common/`。工作区需提供 `build/kernel`、`external`、`prebuilts` 和 `tools/bazel`。v65 使用 Clang `r596125`，GBL 由 Kleaf 自带的开发模块提供。按下方清单准备 `CONFIG_EXTRA_FIRMWARE` 需要的本机文件，然后在**工作区根目录**执行：
+将本分支检出为配套 Android ACK / Kleaf 工作区中的 `common/`。工作区需提供 `build/kernel`、`external`、`prebuilts` 和 `tools/bazel`。v68 使用 Clang `r596125`，GBL 由 Kleaf 自带的开发模块提供。按下方清单准备 `CONFIG_EXTRA_FIRMWARE` 需要的本机文件，然后在**工作区根目录**执行：
 
 ```bash
 tools/bazel run --config=fast --jobs=16 --lto=none \
   --defconfig_fragment=//common:rothko_pmsg_ksu_v33_defconfigs \
-  //common:rothko_dist -- --destdir="$PWD/out/v65-dist"
+  //common:rothko_dist -- --destdir="$PWD/out/v68-dist"
 ```
 
-`v33_defconfigs` 是沿用的配置组合名，不是发布版本号。构建完成后用 `readelf -n out/v65-dist/vmlinux` 查看本次 Build ID，用 `common/scripts/extract-ikconfig out/v65-dist/Image` 核对内嵌配置。
+`v33_defconfigs` 是沿用的配置组合名，不是发布版本号。构建完成后用 `readelf -n out/v68-dist/vmlinux` 查看本次 Build ID，用 `common/scripts/extract-ikconfig out/v68-dist/Image` 核对内嵌配置。
 
 > 公开源码树按开源规范不包含 7 个闭源专有二进制固件（`*.bin` 已被 `.gitignore` 忽略，仓库仅保留 `wifi.cfg` / `txpowerctrl.cfg` / `lib3a.ccu_dummy` / `remoteproc_scp` 4 个配置）。如需从零编译，请从本机 `/vendor/firmware/`（或官方线刷包 `vendor.img`）提取以下 7 个文件放入 `common/firmware/rothko/`（合计约 3.1 MB）：
 > - `mali_csffw.bin`（Mali GPU CSF 固件）
@@ -191,5 +228,6 @@ tools/bazel run --config=fast --jobs=16 --lto=none \
 
 - HyperOS 4.0 的 `iorapd` 依赖原厂 6.1 闭源 `lb.ko` 创建的 `/dev/iorap_dev`，未移植该闭源模块不影响日用。
 - v65 已从两份启动配置中移除全局 `clk_ignore_unused`。SCP、GPUEB 和 DSI0 的局部时钟保护仍保留。早期架构与功耗测试见 [v49 体检报告](历史文档/20261221-rothko-6.18.66-v49终极体检与v45至v49功耗优化实锤报告.md)。
-- 后续跟踪：CPU7 暂停迁移时的 `assert_clock_updated()`、部分 Android 内存分组写入、相机温度节点及启动阶段的 Gamma LUT 配置。
+- **相机**：v68 实机已探测到主摄 IMX906、超广角 IMX355 和前摄 OV20B。微距 GC02M1 在这台设备的原厂 6.1 和 v68 上均未响应 I²C 请求，原因未定。CCU 安全加载曾返回状态 `15`，本轮未触发该路径，仍需拍摄复测。
+- **显示与系统**：本次确认修复的是悬浮窗闪屏。启动日志仍有一次 Gamma 12 位 LUT 设置失败，部分 Android 内存分组写入也需继续跟踪。
 - 刷机存在风险，请务必提前备份原厂 `boot` 分区；本仓库源码与全部技术文档仅供学习、研究与开源交流使用。

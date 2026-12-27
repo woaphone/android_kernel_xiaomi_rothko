@@ -45,6 +45,7 @@ static int init_ctx(
 	struct subdrv_ctx *ctx, struct i2c_client *i2c_client, u8 i2c_write_id);
 static int vsync_notify(struct subdrv_ctx *ctx,	unsigned int sof_cnt);
 static int get_sensor_temperature(void *arg);
+static int ov20b_get_temp(struct subdrv_ctx *ctx, int *temp);
 static u16 get_gain2reg(u32 gain);
 static void set_group_hold(void *arg, u8 en);
 #if EEPROM_READY
@@ -624,7 +625,7 @@ static struct subdrv_ops ops = {
 	.get_id = common_get_imgsensor_id,
 	.vsync_notify = vsync_notify,
 	.get_csi_param = common_get_csi_param,
-	.get_temp = common_get_temp,
+	.get_temp = ov20b_get_temp,
 	.get_info = common_get_info,
 	.get_resolution = common_get_resolution,
 	.control = common_control,
@@ -681,25 +682,28 @@ static int vsync_notify(struct subdrv_ctx *ctx,	unsigned int sof_cnt)
 
 }
 
+static int ov20b_get_temp(struct subdrv_ctx *ctx, int *temp)
+{
+	u8 raw;
+	int ret;
+
+	/* Do not report the byte-read helper's error sentinel as -1 C. */
+	ret = adaptor_i2c_rd_u8(ctx->i2c_client, ctx->i2c_write_id >> 1,
+				ctx->s_ctx.reg_addr_temp_read, &raw);
+	if (ret)
+		return ret;
+
+	*temp = clamp_t(int, (s8)raw, -30, 97) * 1000;
+	return 0;
+}
+
 static int get_sensor_temperature(void *arg)
 {
-	struct subdrv_ctx *ctx = (struct subdrv_ctx *)arg;
-	u8 temperature = 0;
-	int temperature_convert = 0;
+	int temp;
 
-	temperature = subdrv_i2c_rd_u8(ctx, ctx->s_ctx.reg_addr_temp_read);
-
-	if (temperature <= 0x60)
-		temperature_convert = temperature;
-	else if (temperature >= 0x61 && temperature <= 0x7F)
-		temperature_convert = 97;
-	else if (temperature >= 0x80 && temperature <= 0xE2)
-		temperature_convert = -30;
-	else
-		temperature_convert = (char)temperature | 0xFFFFFF0;
-
-	DRV_LOG_MUST(ctx, "temperature: %d degrees\n", temperature_convert);
-	return temperature_convert;
+	if (ov20b_get_temp(arg, &temp))
+		return -1;
+	return temp / 1000;
 }
 
 static u16 get_gain2reg(u32 gain)

@@ -581,7 +581,9 @@ int adaptor_i2c_rd_u8_u8(struct i2c_client *i2c_client,
 	msg[1].len = 1;
 
 	ret = i2c_transfer(i2c_client->adapter, msg, 2);
-	if (ret < 0) {
+	if (ret != ARRAY_SIZE(msg)) {
+		if (ret >= 0)
+			ret = -EIO;
 		dev_info(&i2c_client->dev, "i2c transfer failed (%d)\n", ret);
 		return ret;
 	}

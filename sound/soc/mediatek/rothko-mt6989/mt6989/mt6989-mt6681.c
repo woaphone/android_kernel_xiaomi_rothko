@@ -16,6 +16,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -614,7 +615,7 @@ static int mt6989_mt6681_init(struct snd_soc_pcm_runtime *rtd)
 	/* disable ext amp connection */
 	snd_soc_dapm_disable_pin(dapm, EXT_SPK_AMP_W_NAME);
 #if IS_ENABLED(CONFIG_SND_SOC_MT6681_ACCDET)
-	mt6681_accdet_init(codec_component, rtd->card);
+	return mt6681_accdet_init(codec_component, rtd->card);
 #endif
 	return 0;
 }
@@ -1649,6 +1650,9 @@ static struct snd_soc_dai_link mt6989_mt6681_dai_links[] = {
 		.capture_only = 0,
 		.ignore_suspend = 1,
 		.init = mt6989_mt6681_init,
+#if IS_ENABLED(CONFIG_SND_SOC_MT6681_ACCDET)
+		.exit = mt6681_accdet_exit,
+#endif
 		SND_SOC_DAILINK_REG(adda),
 	},
 	{
@@ -2126,6 +2130,33 @@ static struct snd_soc_card mt6989_mt6681_soc_card = {
 };
 
 
+#if IS_ENABLED(CONFIG_SND_SOC_MT6681_ACCDET)
+/* SCP, the codec and the ACCDET MFD child can all finish probing separately. */
+static int mt6989_link_accdet(struct device *dev)
+{
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "mediatek,mt6681-accdet");
+	struct platform_device *pdev;
+	int ret = 0;
+
+	if (!np || !of_device_is_available(np))
+		return -ENODEV;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+
+	/* Serialize the bound check and managed link against supplier unbind. */
+	device_lock(&pdev->dev);
+	if (!device_is_bound(&pdev->dev))
+		ret = -EPROBE_DEFER;
+	else if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+		ret = -EINVAL;
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+	return ret;
+}
+#endif
+
 static int mt6989_mt6681_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6989_mt6681_soc_card;
@@ -2144,6 +2175,12 @@ static int mt6989_mt6681_dev_probe(struct platform_device *pdev)
 	    mtk_spk_get_type() == MTK_SPK_NOT_SMARTPA)
 		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
 				     "waiting for the speaker amplifier\n");
+
+#if IS_ENABLED(CONFIG_SND_SOC_MT6681_ACCDET)
+	ret = mt6989_link_accdet(&pdev->dev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "MT6681 ACCDET supplier unavailable\n");
+#endif
 
 	/* update speaker type */
 	ret = mtk_spk_update_info(card, pdev);

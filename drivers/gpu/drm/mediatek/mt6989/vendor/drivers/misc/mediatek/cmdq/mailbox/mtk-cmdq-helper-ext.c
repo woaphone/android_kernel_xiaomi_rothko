@@ -4109,14 +4109,14 @@ EXPORT_SYMBOL(cmdq_sec_helper_set_fp);
 #endif
 #endif
 
-static int cmdq_record_buffer_usage(void *data)
+static void cmdq_record_buffer_usage(struct work_struct *work)
 {
-	while (!kthread_should_stop()) {
-		cmdq_util_buff_track(&BUF_SIZE_THRD_MAX[0][0], CMDQ_HW_MAX, CMDQ_THR_MAX_COUNT);
-		msleep(1000 * 60);
-	}
-	return 0;
+	cmdq_util_buff_track(&BUF_SIZE_THRD_MAX[0][0], CMDQ_HW_MAX, CMDQ_THR_MAX_COUNT);
+	schedule_delayed_work(to_delayed_work(work), 60 * HZ);
 }
+
+/* Diagnostic high-water marks need not wake an idle CPU. */
+static DECLARE_DEFERRABLE_WORK(cmdq_buffer_usage, cmdq_record_buffer_usage);
 
 int cmdq_helper_init(void)
 {
@@ -4133,9 +4133,9 @@ int cmdq_helper_init(void)
 	cmdq_pkt_destroy_wq = create_singlethread_workqueue(
 		"cmdq_pkt_destroy_wq");
 
-	kthread_run(cmdq_record_buffer_usage, NULL, "cmdq_buffer_usage");
 	mutex_init(&buffer_size_mutex);
 	mutex_init(&pkt_size_mutex);
+	schedule_delayed_work(&cmdq_buffer_usage, 0);
 
 	return 0;
 }

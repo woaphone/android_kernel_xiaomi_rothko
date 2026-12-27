@@ -10198,9 +10198,9 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 
 	perf->rLastUpdateTime = now;
 
-	period = ((int32_t) now - (int32_t) last) * MSEC_PER_SEC / KAL_HZ;
-	if (period < 0) {
-		/* overflow should not happen */
+	/* Boot time includes suspend. Subtract wrapping ticks before scaling. */
+	period = kal_div64_u64((uint64_t)(now - last) * MSEC_PER_SEC, KAL_HZ);
+	if (period <= 0) {
 		DBGLOG(SW4, WARN, "wrong period: now=%u, last=%u, period=%d\n",
 			now, last, period);
 		ret = WLAN_STATUS_FAILURE;
@@ -10306,6 +10306,10 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 		* MSEC_PER_SEC;
 	do_div(perf->ulThroughputInPPS, period);
 	perf->ulThroughputInPPS <<= 3;
+
+	/* Skip the diagnostic allocation, second netdev walk and formatting. */
+	if (!(READ_ONCE(aucDebugModule[DBG_SW4_IDX]) & DBG_CLASS_TRACE))
+		goto trace_tput;
 
 	/* The length should include
 	 * 1. "[%ld:%ld:%ld:%ld]" for each bss, %ld range is
@@ -10479,7 +10483,7 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 	tputMbps = perf->ulThroughput;
 	tputMbpsRem = do_div(tputMbps, 1000000);
 #endif
-	DBGLOG(SW4, INFO, TEMP_LOG_TEMPLATE,
+	DBGLOG(SW4, TRACE, TEMP_LOG_TEMPLATE,
 		period,	(unsigned long long) perf->ulThroughput,
 		(unsigned long long) tputMbps,
 		(unsigned long long) (tputMbpsRem / 1000),
@@ -10610,7 +10614,7 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 	"%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu," \
 	"%lu,%lu,%lu,%lu,%lu,%lu\n" \
 
-	DBGLOG(SW4, INFO, TEMP_LOG_TEMPLATE,
+	DBGLOG(SW4, TRACE, TEMP_LOG_TEMPLATE,
 		head3,
 		RX_GET_CNT(&prAdapter->rRxCtrl, RX_INTR_COUNT),
 		RX_GET_CNT(&prAdapter->rRxCtrl, RX_TASKLET_COUNT),
@@ -10719,6 +10723,7 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 #undef RX_PENDING_TEMPLATE
 #undef NAPI_DELAY_TEMPLATE
 
+trace_tput:
 	kalTraceEvent("Tput: %llu.%03llumbps",
 		(unsigned long long) (perf->ulThroughput >> 20),
 		(unsigned long long) ((perf->ulThroughput >> 10) & BITS(0, 9)));
@@ -11004,6 +11009,8 @@ void kalPerMonHandler(struct ADAPTER *prAdapter,
 			wlan_perf_monitor_force_enable, wlan_fb_power_down,
 			prGlueInfo->fgIsInSuspendMode, keep_alive);
 		kalPerMonStop(prGlueInfo);
+		/* Do not queue a final link query or HIF check after stopping. */
+		return;
 	} else {
 		uint32_t u4PrevTputLv, u4CurrTputLv;
 
