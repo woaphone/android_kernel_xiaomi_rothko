@@ -92,7 +92,7 @@ void __init smp_setup_processor_id(void)
 	u64 mpidr = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
 	set_cpu_logical_map(0, mpidr);
 
-	pr_info("Booting Linux on physical CPU 0x%010lx [0x%08x]\n",
+	pr_info("Booting Windows on Arm on virtual CPU 0x%010lx [0x%08x]\n",
 		(unsigned long)mpidr, read_cpuid_id());
 }
 
@@ -289,7 +289,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	    (id_aa64mmfr1_override.mask & ID_AA64MMFR1_EL1_HCX_MASK)) {
 		u64 mmfr1 = read_sysreg(id_aa64mmfr1_el1);
 
-		pr_info("Rothko NoGZ HCRX test: EL2 entry, raw HCX=%lu, HCRX untouched\n",
+		pr_info("You r on EL2 now raw HCX=%lu, HCRX untouched\n",
 			FIELD_GET(ID_AA64MMFR1_EL1_HCX_MASK, mmfr1));
 	}
 
