@@ -1,0 +1,200 @@
+name: Rothko KG6 上游自动更新
+run-name: KG6 · 检查 android17-6.18-lts → rolling
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: rothko-kg6-rolling
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: android17-6.18-kg6
+  ACK_URL: https://android.googlesource.com/kernel/common
+  ACK_REF: android17-6.18-lts
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/android17-6.18-kg6'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      start: ${{ steps.plan.outputs.start }}
+      tip: ${{ steps.plan.outputs.tip }}
+      ack: ${{ steps.plan.outputs.ack }}
+      manifest: ${{ steps.plan.outputs.manifest }}
+    steps:
+      - name: 检查上游与待审核的 PR
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          wait_for_update() {
+            echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          repo="repos/$GITHUB_REPOSITORY"
+          prs=$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:rolling" --jq 'length')
+          [[ $prs == 0 ]] || wait_for_update 'rolling 已有待审核的 PR，保留已验证的提交。'
+          ack=$(git ls-remote --exit-code --heads "$ACK_URL" "refs/heads/$ACK_REF" | cut -f1)
+          tip=$(gh api "$repo/git/ref/heads/rolling" --jq .object.sha)
+          [[ $ack =~ ^[0-9a-f]{40}$ && $tip =~ ^[0-9a-f]{40}$ ]]
+          marker() {
+            gh api "$repo/contents/.rothko-ack?ref=$1" --jq .content | base64 --decode
+          }
+          base_ack=$(marker "$GITHUB_SHA")
+          previous=$(marker "$tip")
+          [[ $base_ack =~ ^[0-9a-f]{40}$ && $previous =~ ^[0-9a-f]{40}$ ]]
+          echo "KG6 $base_ack · rolling $previous · ACK $ack" >> "$GITHUB_STEP_SUMMARY"
+          [[ $ack != "$base_ack" ]] || wait_for_update '默认分支已是当前 ACK，无需编译。'
+          if [[ $ack == "$previous" && $GITHUB_EVENT_NAME == schedule && $GITHUB_RUN_ATTEMPT == 1 ]]; then
+            wait_for_update '此 ACK 已进入 rolling，等待下一版或手动重试。'
+          fi
+          constants=$(curl -fsSL --retry 3 "$ACK_URL/+/$ack/bazel/constants.scl?format=TEXT" | base64 --decode)
+          grep -Fx 'BRANCH="android17-6.18"' <<< "$constants"
+          grep -Fx 'KMI_GENERATION=6' <<< "$constants" || wait_for_update '上游已离开 KG6，暂停更新。'
+          start=$GITHUB_SHA
+          if [[ $tip != "$GITHUB_SHA" ]]; then
+            status=$(gh api "$repo/compare/$GITHUB_SHA...$tip?per_page=1" --jq .status)
+            case "$status" in
+              ahead) start=$tip ;;
+              behind) start=$GITHUB_SHA ;;
+              *) echo '::error::rolling 与默认分支已分叉，请人工处理。不会强推。'; exit 1 ;;
+            esac
+          fi
+          manifest=$(git ls-remote --exit-code --heads https://android.googlesource.com/kernel/manifest refs/heads/common-android17-6.18-lts | cut -f1)
+          [[ $manifest =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "start=$start"
+            echo "tip=$tip"
+            echo "ack=$ack"
+            echo "manifest=$manifest"
+          } >> "$GITHUB_OUTPUT"
+
+  prepare:
+    needs: check
+    if: needs.check.outputs.start != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      candidate: ${{ steps.sync.outputs.candidate }}
+      version: ${{ steps.sync.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.start }}
+          fetch-depth: 1
+      - name: 仅快进 rolling 并记录 ACK
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START: ${{ needs.check.outputs.start }}
+          TIP: ${{ needs.check.outputs.tip }}
+          ACK: ${{ needs.check.outputs.ack }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$START"
+          prior=$(cat .rothko-ack)
+          [[ $prior =~ ^[0-9a-f]{40}$ && $ACK =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 "$ACK_URL" "$prior"
+          if [[ $prior != "$ACK" ]]; then
+            since=$(git show -s --format=%ct "$prior")
+            git fetch --no-tags --shallow-since="@$((since - 172800))" "$ACK_URL" "$ACK"
+            git merge-base --is-ancestor "$prior" "$ACK" || { echo '::error::上游历史不连续'; exit 1; }
+            git diff --quiet "$prior" "$ACK" -- .github .rothko-ack .gitmodules || {
+              echo '::error::上游涉及自动化配置或子模块，请人工审核。'; exit 1
+            }
+            git diff --binary --no-renames "$prior" "$ACK" > "$RUNNER_TEMP/ack.patch"
+            if [[ -s $RUNNER_TEMP/ack.patch ]]; then
+              git apply --index --check "$RUNNER_TEMP/ack.patch"
+              git apply --index "$RUNNER_TEMP/ack.patch"
+            fi
+            printf '%s\n' "$ACK" > .rothko-ack
+            git add -- .rothko-ack
+          fi
+          git show "$ACK:bazel/constants.scl" > "$RUNNER_TEMP/ack.constants"
+          cmp bazel/constants.scl "$RUNNER_TEMP/ack.constants"
+          grep -Fx 'BRANCH="android17-6.18"' bazel/constants.scl
+          grep -Fx 'KMI_GENERATION=6' bazel/constants.scl
+          grep -Fx 'VERSION = 6' Makefile
+          grep -Fx 'PATCHLEVEL = 18' Makefile
+          sublevel=$(awk '$1 == "SUBLEVEL" { print $3 }' Makefile)
+          [[ $sublevel =~ ^[0-9]+$ ]]
+          test "$sublevel" = "$(git show "$ACK:Makefile" | awk '$1 == "SUBLEVEL" { print $3 }')"
+          version="6.18.$sublevel"
+          if [[ $prior != "$ACK" ]]; then
+            git diff --cached --stat
+            git diff --cached --check
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "rothko: update KG6 to ACK $version (${ACK:0:12})" -m "$ACK_REF $prior..$ACK"
+            repo="repos/$GITHUB_REPOSITORY"
+            test "$(gh api "$repo/git/ref/heads/$BASE" --jq .object.sha)" = "$GITHUB_SHA"
+            test "$(gh api "$repo/git/ref/heads/rolling" --jq .object.sha)" = "$TIP"
+            test "$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:rolling" --jq length)" = 0
+            git push origin HEAD:refs/heads/rolling
+          fi
+          echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: [check, prepare]
+    uses: ./.github/workflows/kg6-kernel.yml
+    with:
+      release: android17-6
+      profile: noksu
+      board_ref: rolling
+      board_sha: ${{ needs.prepare.outputs.candidate }}
+      firmware_ref: ${{ github.sha }}
+      ack_sha: ${{ needs.check.outputs.ack }}
+      manifest_sha: ${{ needs.check.outputs.manifest }}
+
+  propose:
+    needs: [check, prepare, verify]
+    if: success() && needs.verify.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: 仅为已验证的 rolling 提交创建 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ACK: ${{ needs.check.outputs.ack }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/heads/$BASE" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "$repo/git/ref/heads/rolling" --jq .object.sha)" = "$CANDIDATE"
+          test "$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:rolling" --jq length)" = 0
+          cat > notes.md <<EOF
+          将 $ACK_REF 的 KG6 更新同步到 $BASE，等待人工审核。
+
+          - ACK [$VERSION · ${ACK:0:12}]($ACK_URL/+/$ACK)
+          - 已验证的源码 [$CANDIDATE]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$CANDIDATE)
+          - Android 17 NoKSU 编译、配置、二进制和 AK3 校验通过。[构建记录和测试包]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          - 尚未实机测试，未验证 Android 14、KernelSU 或 SukiSU。
+
+          请使用普通合并保留 rolling 的提交历史，合并后保留该分支。
+          EOF
+          gh api "$repo/pulls" --method POST -f base="$BASE" -f head=rolling \
+            -f title="[KG6] 同步 Android 17 ACK $VERSION · ${ACK:0:12}" \
+            -f body="$(cat notes.md)" --jq .html_url | tee -a "$GITHUB_STEP_SUMMARY"
