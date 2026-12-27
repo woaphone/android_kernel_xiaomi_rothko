@@ -39,8 +39,7 @@ env:
   SUKISU_URL: https://github.com/SukiSU-Nova/SukiSU-Nova.git
   AK3_URL: https://github.com/osm0sis/AnyKernel3.git
   AK3_SHA: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
-  ACK_BASE: 841e14e620234600bd125d0a860a7a8039446620
-  ACK_REVIEWED: 8591b9b10dc02509971fa67932853ada7342e29a
+  ACK_BASE: 8591b9b10dc02509971fa67932853ada7342e29a
 
 jobs:
   resolve:
@@ -165,11 +164,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$BOARD_SHA"
-          grep -Fx 'SUBLEVEL = 66' Makefile
-          git fetch --no-tags --depth=1 "$ACK_URL" "$ACK_BASE" "$ACK_REVIEWED"
-          if [[ $ACK_SHA != "$ACK_REVIEWED" ]]; then
+          grep -Fx 'SUBLEVEL = 70' Makefile
+          if [[ $ACK_SHA == "$ACK_BASE" ]]; then
+            git fetch --no-tags --depth=1 "$ACK_URL" "$ACK_BASE"
+          else
+            # The reviewed 6.18.70 merge is dated 2026-12-22 UTC.
             git fetch --no-tags --shallow-since=2026-12-21 "$ACK_URL" "$ACK_SHA"
-            git merge-base --is-ancestor "$ACK_REVIEWED" "$ACK_SHA" || {
+            git merge-base --is-ancestor "$ACK_BASE" "$ACK_SHA" || {
               echo '::error::ACK must descend from the reviewed Android 17 LTS 6.18.70 baseline'
               exit 1
             }
@@ -177,74 +178,14 @@ jobs:
           git show "$ACK_SHA:bazel/constants.scl" > "$RUNNER_TEMP/ack.constants"
           grep -Fx 'BRANCH="android17-6.18"' "$RUNNER_TEMP/ack.constants"
           grep -Fx 'KMI_GENERATION=6' "$RUNNER_TEMP/ack.constants"
-          apply_delta() {
-            local patch="$RUNNER_TEMP/ack.patch"
-            git diff --binary --no-renames "$@" > "$patch"
+          if [[ $ACK_SHA != "$ACK_BASE" ]]; then
+            patch="$RUNNER_TEMP/ack.patch"
+            git diff --binary --no-renames "$ACK_BASE" "$ACK_SHA" > "$patch"
             if [[ -s $patch ]]; then
               git apply --check "$patch"
               git apply "$patch"
             fi
-          }
-          apply_delta "$ACK_BASE" "$ACK_REVIEWED" -- . \
-            ':!drivers/cpufreq/cpufreq.c' ':!drivers/usb/mtu3/mtu3_dr.c' \
-            ':!drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c' ':!kernel/cgroup/cpuset.c'
-
-          # Reproduce the four reviewed board-specific resolutions. Both ends must match.
-          python3 - <<'PY'
-          import hashlib, os, subprocess
-          from pathlib import Path
-
-          def check(text, expected, path):
-              data = text.encode()
-              blob = hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
-              if blob != expected:
-                  raise SystemExit(f'Unreviewed KG6 conflict in {path}: {blob}')
-
-          def board(path, expected):
-              text = Path(path).read_text()
-              check(text, expected, path)
-              return text
-
-          def upstream(path):
-              return subprocess.check_output(['git', 'show', os.environ['ACK_REVIEWED'] + ':' + path], text=True)
-
-          def save(path, text, expected):
-              check(text, expected, path)
-              Path(path).write_text(text)
-
-          def between(text, start, end):
-              begin = text.index(start)
-              return text[begin:text.index(end, begin)]
-
-          # The MTK pinctrl error check was already backported.
-          board('drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c', '2a3119c9eca7ac24c64f9a711b35dcb2fb28f34a')
-          usb = 'drivers/usb/mtu3/mtu3_dr.c'
-          old = board(usb, '8189dde5af9d1057ad219e79afb974dd4b3cb59f')
-          save(usb, old.replace('cancel_work_sync(&otg_sx->dr_work);', 'disable_work_sync(&otg_sx->dr_work);'),
-               '7f8992019490bee5ae4790150d199627cff3643e')
-
-          cpuset = 'kernel/cgroup/cpuset.c'
-          old = board(cpuset, '14213d56ca153b670b88de066161e6eab1fb4fb6')
-          new = upstream(cpuset)
-          for start, end in [('#include <linux/sched.h>', '#include <linux/sched/deadline.h>'),
-                             ('trace_android_rvh_cpuset_fork(', 'set_cpus_allowed_ptr(task, current->cpus_ptr);')]:
-              new = new.replace(between(new, start, end), between(old, start, end))
-          save(cpuset, new, 'e754f18a2fc8dfaf6706cef7e97b8c2f56e8546a')
-
-          cpu = 'drivers/cpufreq/cpufreq.c'
-          old = board(cpu, '72feecd38713172b3fc13fab4b550c1a2bcd4f6b')
-          new = upstream(cpu)
-          end = 'EXPORT_SYMBOL_GPL(cpufreq_driver_resolve_freq);'
-          wrapper = between(old, 'unsigned int cpufreq_driver_resolve_freq_relation(', end)
-          cache = between(new, '\tpolicy->cached_target_freq = __resolve_freq(', '\n}')
-          wrapper = wrapper.replace('\treturn __resolve_freq(policy, target_freq, min, max, relation);',
-                                    cache.replace('CPUFREQ_RELATION_LE,', 'relation,'))
-          new = new.replace(between(new, '/**\n * cpufreq_driver_resolve_freq - ', end), wrapper)
-          start, end = 'unsigned int cpufreq_driver_fast_switch(', 'trace_android_vh_cpufreq_fast_switch('
-          new = new.replace(between(new, start, end), between(old, start, end))
-          save(cpu, new, '53a525fd8c64d102711e5340ba524920df1237d7')
-          PY
-          apply_delta "$ACK_REVIEWED" "$ACK_SHA"
+          fi
           cmp bazel/constants.scl "$RUNNER_TEMP/ack.constants"
           grep -Fx 'VERSION = 6' Makefile
           grep -Fx 'PATCHLEVEL = 18' Makefile
