@@ -902,7 +902,7 @@ config REGULATOR_MT6315
 
 config REGULATOR_MT6316
 	tristate "MT6316 SPMI PMIC regulator driver"
-	depends on SPMI
+	depends on (SPMI) || MFD_MTK_SPMI_PMIC
 	select REGMAP_SPMI
 	help
 	  Say Y here to enable support for 2+2, 3+1 and 4 phase regulators
@@ -975,7 +975,7 @@ config REGULATOR_MT6360
 
 config REGULATOR_MT6363
 	tristate "MT6363 SPMI PMIC regulator driver"
-	depends on SPMI
+	depends on (SPMI) || MFD_MTK_SPMI_PMIC
 	select REGMAP_SPMI
 	select IRQ_DOMAIN
 	help
@@ -1896,5 +1896,27 @@ config REGULATOR_QCOM_LABIBB
 	  based PMIC implementations. LAB can be used as positive
 	  boost regulator and IBB can be used as a negative boost regulator
 	  for LCD display panel.
+
+
+config REGULATOR_MT6373
+	tristate "MT6373 SPMI Regulator driver"
+	depends on MFD_MTK_SPMI_PMIC
+	help
+	  Say y here to select this option to enable the power regulator of
+	  MediaTek MT6373 PMIC.
+
+config REGULATOR_MT6681
+	tristate "MT6681 I2C Regulator driver"
+	depends on MFD_MT6681
+	help
+	  Say y here to select this option to enable the power regulator of
+	  MediaTek MT6681 PMIC.
+
+config REGULATOR_ROTHKO_WL2868C
+	tristate "Xiaomi rothko WL2868C camera regulators"
+	depends on I2C && OF
+	select REGMAP_I2C
+	help
+	  Enable the seven WL2868C outputs using the Xiaomi factory binding.
 
 endif

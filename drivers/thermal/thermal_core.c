@@ -894,6 +894,16 @@ static const struct class thermal_class = {
 };
 static bool thermal_class_unavailable __ro_after_init = true;
 
+struct device *thermal_class_device_register(const char *name, void *drvdata,
+					     const struct attribute_group **groups)
+{
+	if (thermal_class_unavailable)
+		return ERR_PTR(-ENODEV);
+
+	return device_create_with_groups(&thermal_class, NULL, 0, drvdata, groups,
+					 "%s", name);
+}
+
 static inline
 void print_bind_err_msg(struct thermal_zone_device *tz,
 			const struct thermal_trip_desc *td,

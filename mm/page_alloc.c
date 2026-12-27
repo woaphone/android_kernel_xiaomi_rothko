@@ -4936,6 +4936,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	bool compact_first = false;
 	bool can_retry_reserves = true;
 	unsigned long alloc_start_time = jiffies;
+	bool pfmemalloc_drained = false;
 
 	/*
 	 * Costly __GFP_NORETRY callers have a cheap fallback, so don't stall
@@ -5078,8 +5079,25 @@ retry:
 	}
 
 	/* Avoid recursion of direct reclaim */
-	if (current->flags & PF_MEMALLOC)
+	if (current->flags & PF_MEMALLOC) {
+		/*
+		 * Blocking PF_MEMALLOC callers (e.g. zram swapout zs_malloc
+		 * and swap_cluster_alloc_table in kswapd/direct reclaim) bypass
+		 * __alloc_pages_direct_reclaim(), so drain remote PCPs and
+		 * unreserve highatomic pageblocks once before failing with
+		 * -ENOMEM (which causes Write-error on swap-device).
+		 */
+		if (reserve_flags && !pfmemalloc_drained) {
+			pfmemalloc_drained = true;
+			unreserve_highatomic_pageblock(ac, false);
+			drain_all_pages(NULL);
+			page = get_page_from_freelist(gfp_mask, order,
+						      alloc_flags, ac);
+			if (page)
+				goto got_pg;
+		}
 		goto nopage;
+	}
 
 	/* If allocation has taken excessively long, warn about it */
 	check_alloc_stall_warn(gfp_mask, ac->nodemask, order, alloc_start_time);

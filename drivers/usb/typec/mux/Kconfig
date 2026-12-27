@@ -95,4 +95,12 @@ config TYPEC_MUX_WCD939X_USBSS
 	  common USB Type-C connector.
 	  If compiled as a module, the module will be named wcd939x-usbss.
 
+config MTK_ET7480_AUDIOSWITCH
+	tristate "Etek ET7480 Type-C Analog Audio Switch Driver"
+	depends on I2C && TCPC_CLASS
+	select REGMAP_I2C
+	help
+	  Driver for the ET7480 (FSA4480-compatible) Type-C USB/Audio analog switch
+	  used on MediaTek MT6989 / Redmi K70 Ultra (rothko).
+
 endmenu

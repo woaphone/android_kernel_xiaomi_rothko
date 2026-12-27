@@ -5,19 +5,185 @@
  * Author: Chunfeng Yun <chunfeng.yun@mediatek.com>
  */
 
+#include <linux/arm-smccc.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/regmap.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/reset.h>
+#include <linux/soc/mediatek/mtk_sip_svc.h>
 
 #include "mtu3.h"
 #include "mtu3_dr.h"
 #include "mtu3_debug.h"
+
+/* MT6989 IPPC resource requests, from the vendor MTU3 driver. */
+#define U3D_SSUSB_SPM_CTRL	0x40
+#define U3D_SSUSB_SPM_CTRL_ACK	0x44
+#define SSUSB_SPM_EMI_EN		BIT(6)
+#define SSUSB_SPM_DDR_EN		BIT(4)
+#define SSUSB_SPM_VRF18_REQ	BIT(3)
+#define SSUSB_SPM_APSRC_REQ	BIT(2)
+#define SSUSB_SPM_INFRE_REQ	BIT(1)
+#define SSUSB_SPM_SRCCLKENA	BIT(0)
+#define SSUSB_SPM_REQ_MSK \
+	(SSUSB_SPM_SRCCLKENA | SSUSB_SPM_INFRE_REQ | SSUSB_SPM_APSRC_REQ | \
+	 SSUSB_SPM_VRF18_REQ | SSUSB_SPM_DDR_EN | SSUSB_SPM_EMI_EN)
+#define SSUSB_SPM_FORCE_HW_REQ_MSK	GENMASK(14, 8)
+#define MTK_SIP_KERNEL_USB_CONTROL	MTK_SIP_SMC_CMD(0x527)
+
+enum ssusb_smc_request {
+	SSUSB_SMC_HWRECS_RESUME = 2,
+	SSUSB_SMC_HWRECS_SUSPEND = 3,
+};
+
+int ssusb_set_power_state(struct ssusb_mtk *ssusb, enum mtu3_power_state state)
+{
+	struct arm_smccc_res res;
+	void __iomem *ibase = ssusb->ippc_base;
+	u32 request, value;
+	int smc_req = -1;
+	int ret;
+
+	if (!ssusb->clk_mgr || !ssusb->clk_enabled)
+		return 0;
+
+	if (state == MTU3_STATE_POWER_OFF && !ssusb->spm_powered)
+		return 0;
+	if (state == MTU3_STATE_POWER_ON && ssusb->spm_powered)
+		return 0;
+
+	request = mtu3_readl(ibase, U3D_SSUSB_SPM_CTRL);
+	request &= ~SSUSB_SPM_FORCE_HW_REQ_MSK;
+	switch (state) {
+	case MTU3_STATE_POWER_ON:
+		request |= SSUSB_SPM_REQ_MSK;
+		break;
+	case MTU3_STATE_POWER_OFF:
+		request &= ~SSUSB_SPM_REQ_MSK;
+		break;
+	case MTU3_STATE_RESUME:
+		request |= SSUSB_SPM_REQ_MSK;
+		smc_req = SSUSB_SMC_HWRECS_RESUME;
+		break;
+	case MTU3_STATE_SUSPEND:
+		request &= ~SSUSB_SPM_REQ_MSK;
+		smc_req = SSUSB_SMC_HWRECS_SUSPEND;
+		break;
+	}
+	mtu3_writel(ibase, U3D_SSUSB_SPM_CTRL, request);
+	ret = readl_poll_timeout_atomic(ibase + U3D_SSUSB_SPM_CTRL_ACK,
+		value, (value & SSUSB_SPM_REQ_MSK) ==
+		(request & SSUSB_SPM_REQ_MSK), 100, 20000);
+	if (ret) {
+		dev_err(ssusb->dev, "resource ACK timeout: request %#x, ACK %#x\n",
+			request, value);
+		return ret;
+	}
+	mdelay(2);
+	if (smc_req >= 0)
+		arm_smccc_smc(MTK_SIP_KERNEL_USB_CONTROL, smc_req,
+			     0, 0, 0, 0, 0, 0, &res);
+	ssusb->spm_powered = (state == MTU3_STATE_POWER_ON ||
+			      state == MTU3_STATE_RESUME);
+	return 0;
+}
+
+int ssusb_wait_power_state(struct ssusb_mtk *ssusb)
+{
+	unsigned long expire;
+	u32 val = 0;
+
+	if (IS_ERR_OR_NULL(ssusb->usb_mbist))
+		return 0;
+
+	expire = jiffies + msecs_to_jiffies(3000);
+	while (time_before(jiffies, expire)) {
+		if (regmap_read(ssusb->usb_mbist, USB_MBIST_STATUS_REG, &val))
+			return -EIO;
+		if (val & USB_MBIST_IDLE_BIT)
+			return 0;
+		dev_info_ratelimited(ssusb->dev,
+				     "[WARNING] USB bus not idle, usb-mbist: 0x%x\n",
+				     val);
+		usleep_range(5000, 10000);
+	}
+
+	dev_warn(ssusb->dev, "[WARNING] USB bus idle wait timeout, usb-mbist: 0x%x\n",
+		 val);
+	return -ETIMEDOUT;
+}
+
+void ssusb_set_txdeemph(struct ssusb_mtk *ssusb)
+{
+	u32 txdeemph;
+
+	if (!ssusb->gen1_txdeemph || !ssusb->mac_base)
+		return;
+
+	txdeemph = mtu3_readl(ssusb->mac_base, U3D_TXDEEMPH);
+	txdeemph &= ~PIPE_TXDEEMPH_MASK;
+	txdeemph |= PIPE_TXDEEMPH(0x1);
+	mtu3_writel(ssusb->mac_base, U3D_TXDEEMPH, txdeemph);
+
+	txdeemph = mtu3_readl(ssusb->mac_base, U3D_CP5_CP7_TXDEEMPH);
+	txdeemph &= ~PIPE_CP5_CP7_TXDEEMPH_MASK;
+	txdeemph |= PIPE_CP5_CP7_TXDEEMPH(0x1);
+	mtu3_writel(ssusb->mac_base, U3D_CP5_CP7_TXDEEMPH, txdeemph);
+}
+
+void ssusb_set_noise_still_tr(struct ssusb_mtk *ssusb)
+{
+	if (!ssusb->noise_still_tr || !ssusb->mac_base)
+		return;
+
+	mtu3_setbits(ssusb->mac_base, U3D_USB_BUS_PERFORMANCE,
+		     NOISE_STILL_TRANSFER);
+	mtu3_setbits(ssusb->ippc_base, U3D_SSUSB_IP_SPARE0,
+		     SSUSB_SOF_KEEP);
+}
+
+void ssusb_set_force_vbus(struct ssusb_mtk *ssusb, bool on)
+{
+	u32 u2ctl, misc;
+
+	if (!ssusb->force_vbus)
+		return;
+
+	u2ctl = mtu3_readl(ssusb->ippc_base, SSUSB_U2_CTRL(0));
+	misc = mtu3_readl(ssusb->mac_base, U3D_MISC_CTRL);
+	if (on) {
+		u2ctl &= ~SSUSB_U2_PORT_OTG_SEL;
+		misc |= VBUS_FRC_EN | VBUS_ON;
+	} else {
+		u2ctl |= SSUSB_U2_PORT_OTG_SEL;
+		misc &= ~(VBUS_FRC_EN | VBUS_ON);
+	}
+	mtu3_writel(ssusb->ippc_base, SSUSB_U2_CTRL(0), u2ctl);
+	mtu3_writel(ssusb->mac_base, U3D_MISC_CTRL, misc);
+}
+
+int ssusb_phy_set_mode(struct ssusb_mtk *ssusb, enum phy_mode mode)
+{
+	int i, ret;
+
+	if (!ssusb->mt6989)
+		return 0;
+	for (i = 0; i < ssusb->num_phys; i++) {
+		ret = phy_set_mode(ssusb->phys[i], mode);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
 
 /* u2-port0 should be powered on and enabled; */
 int ssusb_check_clocks(struct ssusb_mtk *ssusb, u32 ex_clks)
@@ -101,16 +267,42 @@ static int ssusb_phy_exit(struct ssusb_mtk *ssusb)
 	return 0;
 }
 
-static int ssusb_phy_power_on(struct ssusb_mtk *ssusb)
+int ssusb_clks_enable(struct ssusb_mtk *ssusb)
+{
+	int ret;
+
+	if (ssusb->clk_enabled)
+		return 0;
+
+	ret = clk_bulk_prepare_enable(BULK_CLKS_CNT, ssusb->clks);
+	if (!ret)
+		ssusb->clk_enabled = true;
+	return ret;
+}
+
+void ssusb_clks_disable(struct ssusb_mtk *ssusb)
+{
+	if (!ssusb->clk_enabled)
+		return;
+
+	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
+	ssusb->clk_enabled = false;
+}
+
+int ssusb_phy_power_on(struct ssusb_mtk *ssusb)
 {
 	int i;
 	int ret;
+
+	if (ssusb->phy_powered)
+		return 0;
 
 	for (i = 0; i < ssusb->num_phys; i++) {
 		ret = phy_power_on(ssusb->phys[i]);
 		if (ret)
 			goto power_off_phy;
 	}
+	ssusb->phy_powered = true;
 	return 0;
 
 power_off_phy:
@@ -120,12 +312,16 @@ power_off_phy:
 	return ret;
 }
 
-static void ssusb_phy_power_off(struct ssusb_mtk *ssusb)
+void ssusb_phy_power_off(struct ssusb_mtk *ssusb)
 {
 	unsigned int i;
 
+	if (!ssusb->phy_powered)
+		return;
+
 	for (i = 0; i < ssusb->num_phys; i++)
 		phy_power_off(ssusb->phys[i]);
+	ssusb->phy_powered = false;
 }
 
 static int ssusb_rscs_init(struct ssusb_mtk *ssusb)
@@ -138,7 +334,7 @@ static int ssusb_rscs_init(struct ssusb_mtk *ssusb)
 		goto vusb33_err;
 	}
 
-	ret = clk_bulk_prepare_enable(BULK_CLKS_CNT, ssusb->clks);
+	ret = ssusb_clks_enable(ssusb);
 	if (ret)
 		goto clks_err;
 
@@ -148,6 +344,13 @@ static int ssusb_rscs_init(struct ssusb_mtk *ssusb)
 		goto phy_init_err;
 	}
 
+	ret = ssusb_phy_set_mode(ssusb,
+		ssusb->dr_mode == USB_DR_MODE_PERIPHERAL ? PHY_MODE_USB_DEVICE :
+		ssusb->dr_mode == USB_DR_MODE_HOST ? PHY_MODE_USB_HOST : PHY_MODE_USB_OTG);
+	if (ret) {
+		dev_err(ssusb->dev, "failed to set PHY mode: %d\n", ret);
+		goto phy_err;
+	}
 	ret = ssusb_phy_power_on(ssusb);
 	if (ret) {
 		dev_err(ssusb->dev, "failed to power on phy\n");
@@ -159,7 +362,7 @@ static int ssusb_rscs_init(struct ssusb_mtk *ssusb)
 phy_err:
 	ssusb_phy_exit(ssusb);
 phy_init_err:
-	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
+	ssusb_clks_disable(ssusb);
 clks_err:
 	regulator_disable(ssusb->vusb33);
 vusb33_err:
@@ -168,13 +371,14 @@ vusb33_err:
 
 static void ssusb_rscs_exit(struct ssusb_mtk *ssusb)
 {
-	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
-	regulator_disable(ssusb->vusb33);
+	ssusb_set_power_state(ssusb, MTU3_STATE_POWER_OFF);
 	ssusb_phy_power_off(ssusb);
+	ssusb_clks_disable(ssusb);
+	regulator_disable(ssusb->vusb33);
 	ssusb_phy_exit(ssusb);
 }
 
-static void ssusb_ip_sw_reset(struct ssusb_mtk *ssusb)
+void ssusb_ip_sw_reset(struct ssusb_mtk *ssusb)
 {
 	/* reset whole ip (xhci & u3d) */
 	mtu3_setbits(ssusb->ippc_base, U3D_SSUSB_IP_PW_CTRL0, SSUSB_IP_SW_RST);
@@ -224,6 +428,8 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	int i;
 	int ret;
 
+	ssusb->mt6989 = of_machine_is_compatible("mediatek,MT6989");
+
 	ssusb->vusb33 = devm_regulator_get(dev, "vusb33");
 	if (IS_ERR(ssusb->vusb33)) {
 		dev_err(dev, "failed to get vusb33\n");
@@ -234,7 +440,9 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	clks[1].id = "ref_ck";
 	clks[2].id = "mcu_ck";
 	clks[3].id = "dma_ck";
-	clks[4].id = "xhci_ck";
+	clks[4].id = ssusb->mt6989 &&
+		    of_property_match_string(node, "clock-names", "host_ck") >= 0 ?
+			"host_ck" : "xhci_ck";
 	clks[5].id = "frmcnt_ck";
 	ret = devm_clk_bulk_get_optional(dev, BULK_CLKS_CNT, clks);
 	if (ret)
@@ -267,9 +475,32 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	if (ssusb->wakeup_irq == -EPROBE_DEFER)
 		return ssusb->wakeup_irq;
 
+	ssusb->force_vbus = ssusb->mt6989 &&
+			    of_property_read_bool(node, "mediatek,force-vbus");
+	ssusb->clk_mgr = ssusb->mt6989 &&
+			 of_property_read_bool(node, "mediatek,clk-mgr");
+	ssusb->noise_still_tr = of_property_read_bool(node, "mediatek,noise-still-tr");
+	ssusb->gen1_txdeemph = of_property_read_bool(node, "mediatek,gen1-txdeemph");
+	of_property_read_u32(node, "mediatek,hwrscs-vers", &ssusb->hwrscs_vers);
+	if (ssusb->clk_mgr && ssusb->hwrscs_vers != 1)
+		return dev_err_probe(dev, -EINVAL, "unsupported hwrscs version %u\n",
+				     ssusb->hwrscs_vers);
+
+	if (of_property_present(node, "mediatek,usb-mbist")) {
+		ssusb->usb_mbist = syscon_regmap_lookup_by_phandle(node, "mediatek,usb-mbist");
+		if (IS_ERR(ssusb->usb_mbist)) {
+			dev_warn(dev, "failed to get usb-mbist regmap: %ld\n",
+				 PTR_ERR(ssusb->usb_mbist));
+			ssusb->usb_mbist = NULL;
+		}
+	}
+
 	ssusb->dr_mode = usb_get_dr_mode(dev);
 	if (ssusb->dr_mode == USB_DR_MODE_UNKNOWN)
 		ssusb->dr_mode = USB_DR_MODE_OTG;
+	/* Apply the configured gadget-only mode before fetching host resources. */
+	if (IS_ENABLED(CONFIG_USB_MTU3_GADGET))
+		ssusb->dr_mode = USB_DR_MODE_PERIPHERAL;
 
 	of_property_read_u32(node, "mediatek,u3p-dis-msk", &ssusb->u3p_dis_msk);
 
@@ -287,10 +518,14 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	of_property_read_u32(node, "mediatek,u2p-dis-msk",
 			     &ssusb->u2p_dis_msk);
 
-	otg_sx->vbus = devm_regulator_get(dev, "vbus");
+	mutex_init(&otg_sx->vbus_lock);
+	/* Rothko's Type-C controller drives VBUS through extcon. */
+	otg_sx->vbus = devm_regulator_get_optional(dev, "vbus");
 	if (IS_ERR(otg_sx->vbus)) {
-		dev_err(dev, "failed to get vbus\n");
-		return PTR_ERR(otg_sx->vbus);
+		if (PTR_ERR(otg_sx->vbus) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(otg_sx->vbus),
+					     "failed to get vbus\n");
+		otg_sx->vbus = NULL;
 	}
 
 	if (ssusb->dr_mode == USB_DR_MODE_HOST)
@@ -356,7 +591,12 @@ static int mtu3_probe(struct platform_device *pdev)
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_set_autosuspend_delay(dev, 4000);
 	pm_runtime_enable(dev);
-	pm_runtime_get_sync(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret) {
+		pm_runtime_disable(dev);
+		ssusb_debugfs_remove_root(ssusb);
+		return dev_err_probe(dev, ret, "failed to power USB domain\n");
+	}
 
 	device_init_wakeup(dev, true);
 
@@ -381,6 +621,9 @@ static int mtu3_probe(struct platform_device *pdev)
 
 	ssusb_ip_sw_reset(ssusb);
 	ssusb_u3_drd_check(ssusb);
+	ret = ssusb_set_power_state(ssusb, MTU3_STATE_POWER_ON);
+	if (ret)
+		goto comm_exit;
 
 	if (IS_ENABLED(CONFIG_USB_MTU3_HOST))
 		ssusb->dr_mode = USB_DR_MODE_HOST;
@@ -514,13 +757,23 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 	struct ssusb_mtk *ssusb = dev_get_drvdata(dev);
 	int ret = 0;
 
+	/* Vendor clk-mgr manages peripheral/idle clocks and SPM votes directly. */
+	if (ssusb->clk_mgr && !ssusb->is_host)
+		return 0;
+
 	dev_dbg(dev, "%s\n", __func__);
+	WRITE_ONCE(ssusb->is_suspended, true);
+
+	/* Align with stock mtu3.ko: release SPM vote before host/gadget suspend. */
+	ret = ssusb_set_power_state(ssusb, MTU3_STATE_SUSPEND);
+	if (ret)
+		goto err;
 
 	switch (ssusb->dr_mode) {
 	case USB_DR_MODE_PERIPHERAL:
 		ret = ssusb_gadget_suspend(ssusb, msg);
 		if (ret)
-			goto err;
+			goto pwr_err;
 
 		break;
 	case USB_DR_MODE_HOST:
@@ -530,12 +783,13 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 		if (!ssusb->is_host) {
 			ret = ssusb_gadget_suspend(ssusb, msg);
 			if (ret)
-				goto err;
+				goto pwr_err;
 		}
 		ssusb_host_suspend(ssusb);
 		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
+		goto pwr_err;
 	}
 
 	ret = wait_for_ip_sleep(ssusb);
@@ -543,14 +797,17 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 		goto sleep_err;
 
 	ssusb_phy_power_off(ssusb);
-	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
+	ssusb_clks_disable(ssusb);
 	if (device_may_wakeup(dev) && (ssusb->is_host || PMSG_IS_AUTO(msg)))
 		ssusb_wakeup_set(ssusb, true);
 	return 0;
 
 sleep_err:
 	resume_ip_and_ports(ssusb, msg);
+pwr_err:
+	ssusb_set_power_state(ssusb, MTU3_STATE_RESUME);
 err:
+	WRITE_ONCE(ssusb->is_suspended, false);
 	return ret;
 }
 
@@ -559,10 +816,13 @@ static int mtu3_resume_common(struct device *dev, pm_message_t msg)
 	struct ssusb_mtk *ssusb = dev_get_drvdata(dev);
 	int ret;
 
+	if (ssusb->clk_mgr && !ssusb->is_host)
+		return 0;
+
 	dev_dbg(dev, "%s\n", __func__);
 
 	ssusb_wakeup_set(ssusb, false);
-	ret = clk_bulk_prepare_enable(BULK_CLKS_CNT, ssusb->clks);
+	ret = ssusb_clks_enable(ssusb);
 	if (ret)
 		goto clks_err;
 
@@ -570,11 +830,17 @@ static int mtu3_resume_common(struct device *dev, pm_message_t msg)
 	if (ret)
 		goto phy_err;
 
-	return resume_ip_and_ports(ssusb, msg);
+	ret = resume_ip_and_ports(ssusb, msg);
+
+	/* Align with stock mtu3.ko: restore SPM vote after resume_ip_and_ports(). */
+	ssusb_set_power_state(ssusb, MTU3_STATE_RESUME);
+	WRITE_ONCE(ssusb->is_suspended, false);
+	return ret;
 
 phy_err:
-	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
+	ssusb_clks_disable(ssusb);
 clks_err:
+	WRITE_ONCE(ssusb->is_suspended, false);
 	return ret;
 }
 

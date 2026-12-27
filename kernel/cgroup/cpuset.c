@@ -28,6 +28,7 @@
 #include <linux/memory.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/rothko_sched.h>
 #include <linux/sched/deadline.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
@@ -3978,7 +3979,8 @@ static void cpuset_fork(struct task_struct *task)
 		if (cs == &top_cpuset)
 			return;
 
-		set_cpus_allowed_ptr(task, current->cpus_ptr);
+		if (!rothko_cpuset_inherit_cpus(task))
+			set_cpus_allowed_ptr(task, current->cpus_ptr);
 		task->mems_allowed = current->mems_allowed;
 		return;
 	}

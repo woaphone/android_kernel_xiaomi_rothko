@@ -1318,6 +1318,52 @@ static struct device_node *parse_##fname(struct device_node *np,	  \
 	return parse_prop_cells(np, prop_name, index, name, cells);	  \
 }
 
+/*
+ * parse_interconnects - fw_devlink supplier parser for "interconnects"
+ *
+ * MediaTek interconnect providers (e.g. the MMQoS provider) expose
+ * "#mtk-interconnect-cells" instead of the standard "#interconnect-cells".
+ * parse_prop_cells() passes a zero cell_count fallback, so when the standard
+ * property is absent the iterator assumes zero arguments and the endpoint IDs
+ * in "interconnects" get mistaken for phandles ("could not find phandle").
+ * Detect that naming on the referenced provider and parse with the MediaTek
+ * cells property instead.  Providers without either property keep the
+ * upstream behaviour (no guessing), and all real parsing/error reporting is
+ * still delegated to __of_parse_phandle_with_args().
+ */
+static struct device_node *parse_interconnects(struct device_node *np,
+					       const char *prop_name, int index)
+{
+	const char *cells_name = "#interconnect-cells";
+
+	if (strcmp(prop_name, "interconnects"))
+		return NULL;
+
+	if (IS_ENABLED(CONFIG_INTERCONNECT_MTK)) {
+		const __be32 *list;
+		int size;
+
+		list = of_get_property(np, "interconnects", &size);
+		if (list && size >= sizeof(*list)) {
+			u32 p = be32_to_cpup(list);
+			struct device_node *provider = p ?
+				of_find_node_by_phandle(p) : NULL;
+
+			if (provider) {
+				if (!of_property_present(provider,
+							 "#interconnect-cells") &&
+				    of_property_present(provider,
+							"#mtk-interconnect-cells"))
+					cells_name = "#mtk-interconnect-cells";
+				of_node_put(provider);
+			}
+		}
+	}
+
+	return parse_prop_cells(np, prop_name, index, "interconnects",
+				cells_name);
+}
+
 /**
  * parse_suffix_prop_cells - Suffix property parsing function for suppliers
  *
@@ -1392,7 +1438,6 @@ struct supplier_bindings {
 };
 
 DEFINE_SIMPLE_PROP(clocks, "clocks", "#clock-cells")
-DEFINE_SIMPLE_PROP(interconnects, "interconnects", "#interconnect-cells")
 DEFINE_SIMPLE_PROP(iommus, "iommus", "#iommu-cells")
 DEFINE_SIMPLE_PROP(mboxes, "mboxes", "#mbox-cells")
 DEFINE_SIMPLE_PROP(io_channels, "io-channels", "#io-channel-cells")
@@ -1620,6 +1665,15 @@ static int of_link_property(struct device_node *con_np, const char *prop_name)
 
 			matched = true;
 			i++;
+			/* Rothko's NoGZ ImgSys only uses the normal GCE queues. */
+			if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST) &&
+			    of_device_is_compatible(con_np, "mediatek,imgsys-isp7sp-mt6989") &&
+			    of_node_name_eq(phandle, "gce-mbox-m-sec") &&
+			    of_device_is_compatible(phandle, "mediatek,mailbox-gce-sec") &&
+			    (!strcmp(prop_name, "mboxes") || !strcmp(prop_name, "imgsys-supply"))) {
+				of_node_put(phandle);
+				continue;
+			}
 			of_link_to_phandle(con_dev_np, phandle, s->fwlink_flags);
 			of_node_put(phandle);
 		}

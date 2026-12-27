@@ -107,7 +107,9 @@ obj-$(CONFIG_REGULATOR_MP886X) += mp886x.o
 obj-$(CONFIG_REGULATOR_MPQ7920) += mpq7920.o
 obj-$(CONFIG_REGULATOR_MT6311) += mt6311-regulator.o
 obj-$(CONFIG_REGULATOR_MT6315) += mt6315-regulator.o
+ifeq ($(CONFIG_MFD_MTK_SPMI_PMIC),)
 obj-$(CONFIG_REGULATOR_MT6315)  += mt6316-regulator.o
+endif
 obj-$(CONFIG_REGULATOR_MT6323)	+= mt6323-regulator.o
 obj-$(CONFIG_REGULATOR_MT6331)	+= mt6331-regulator.o
 obj-$(CONFIG_REGULATOR_MT6332)	+= mt6332-regulator.o
@@ -115,7 +117,9 @@ obj-$(CONFIG_REGULATOR_MT6357)	+= mt6357-regulator.o
 obj-$(CONFIG_REGULATOR_MT6358)	+= mt6358-regulator.o
 obj-$(CONFIG_REGULATOR_MT6359)	+= mt6359-regulator.o
 obj-$(CONFIG_REGULATOR_MT6360) += mt6360-regulator.o
+ifeq ($(CONFIG_MFD_MTK_SPMI_PMIC),)
 obj-$(CONFIG_REGULATOR_MT6363) += mt6363-regulator.o
+endif
 obj-$(CONFIG_REGULATOR_MT6370) += mt6370-regulator.o
 obj-$(CONFIG_REGULATOR_MT6380)	+= mt6380-regulator.o
 obj-$(CONFIG_REGULATOR_MT6397)	+= mt6397-regulator.o
@@ -220,3 +224,8 @@ obj-$(CONFIG_REGULATOR_WM8400) += wm8400-regulator.o
 obj-$(CONFIG_REGULATOR_WM8994) += wm8994-regulator.o
 
 ccflags-$(CONFIG_REGULATOR_DEBUG) += -DDEBUG
+
+obj-$(CONFIG_MFD_MTK_SPMI_PMIC) += rothko/
+obj-$(CONFIG_REGULATOR_MT6373) += mt6373-regulator.o
+obj-$(CONFIG_REGULATOR_MT6681) += mt6681-regulator.o
+obj-$(CONFIG_REGULATOR_ROTHKO_WL2868C) += rothko-wl2868c.o

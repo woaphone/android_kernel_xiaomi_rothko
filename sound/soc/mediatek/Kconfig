@@ -392,5 +392,6 @@ config SND_SOC_MT8196_NAU8825
 	  boards with the NAU8825 and other I2S audio codecs.
 	  Select Y if you have such device.
 	  If unsure select "N".
+source "sound/soc/mediatek/rothko-mt6989/Kconfig"
 
 endmenu

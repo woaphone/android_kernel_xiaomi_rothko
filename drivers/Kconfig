@@ -69,6 +69,8 @@ source "drivers/char/Kconfig"
 
 source "drivers/i2c/Kconfig"
 
+source "drivers/nfc/rothko_thn31/Kconfig"
+
 source "drivers/i3c/Kconfig"
 
 source "drivers/spi/Kconfig"
@@ -216,6 +218,8 @@ source "drivers/ras/Kconfig"
 source "drivers/thunderbolt/Kconfig"
 
 source "drivers/android/Kconfig"
+source "drivers/rekernel_x/Kconfig"
+source "drivers/millet/Kconfig"
 
 source "drivers/nvdimm/Kconfig"
 
@@ -252,5 +256,6 @@ source "drivers/hte/Kconfig"
 source "drivers/cdx/Kconfig"
 
 source "drivers/resctrl/Kconfig"
+source "drivers/kernelsu/Kconfig"
 
 endmenu

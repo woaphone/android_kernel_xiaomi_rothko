@@ -111,6 +111,17 @@ DECLARE_HOOK(android_vh_lock_task_exit,
 	TP_PROTO(struct task_struct *p),
 	TP_ARGS(p));
 
+struct rt_mutex;
+DECLARE_HOOK(android_vh_mutex_lock_released,
+	TP_PROTO(struct mutex *lock),
+	TP_ARGS(lock));
+DECLARE_HOOK(android_vh_rtmutex_lock_released,
+	TP_PROTO(struct rt_mutex *lock),
+	TP_ARGS(lock));
+DECLARE_HOOK(android_vh_rwsem_lock_released,
+	TP_PROTO(struct rw_semaphore *sem),
+	TP_ARGS(sem));
+
 #endif /* _TRACE_HOOK_DTASK_H */
 /* This part must be outside protection */
 #include <trace/define_trace.h>

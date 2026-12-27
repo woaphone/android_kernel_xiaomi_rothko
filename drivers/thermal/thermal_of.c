@@ -144,8 +144,8 @@ static struct device_node *of_thermal_zone_find(struct device_node *sensor, int 
 		count = of_count_phandle_with_args(child, "thermal-sensors",
 						   "#thermal-sensor-cells");
 		if (count <= 0) {
-			pr_err("%pOFP: missing thermal sensor\n", child);
-			return ERR_PTR(-EINVAL);
+			pr_err("%pOFP: invalid thermal sensor list: %d\n", child, count);
+			continue;
 		}
 
 		for (i = 0; i < count; i++) {
@@ -157,7 +157,7 @@ static struct device_node *of_thermal_zone_find(struct device_node *sensor, int 
 							 i, &sensor_specs);
 			if (ret < 0) {
 				pr_err("%pOFP: Failed to read thermal-sensors cells: %d\n", child, ret);
-				return ERR_PTR(ret);
+				break;
 			}
 
 			of_node_put(sensor_specs.np);

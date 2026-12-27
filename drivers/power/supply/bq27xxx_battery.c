@@ -42,7 +42,10 @@
  * https://www.ti.com/product/bq78z100
  */
 
+#include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/math64.h>
 #include <linux/devm-helpers.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -842,6 +845,7 @@ static enum power_supply_property bq28z610_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_TEMP,
@@ -1897,7 +1901,7 @@ static int bq27xxx_battery_current_and_status(
 	}
 
 	if (val_curr)
-		val_curr->intval = curr;
+		val_curr->intval = di->invert_current ? -curr : curr;
 
 	if (val_status) {
 		if (bq27xxx_battery_is_full(di, flags))
@@ -1913,6 +1917,43 @@ static int bq27xxx_battery_current_and_status(
 	return 0;
 }
 
+struct rothko_bq28z610_cal {
+	u32 full_rsoc;
+	u32 normal_shutdown_vbat_mv;
+	u32 critical_shutdown_vbat_mv;
+	bool enabled;
+};
+
+static struct rothko_bq28z610_cal rothko_fg_cal = {
+	.full_rsoc = 9500,
+	.normal_shutdown_vbat_mv = 3400,
+	.critical_shutdown_vbat_mv = 3340,
+};
+
+static int rothko_bq28z610_calibrate_soc(struct bq27xxx_device_info *di, int raw_soc)
+{
+	int soc, volt_mv;
+	u32 full_rsoc;
+
+	if (di->chip != BQ28Z610 || !rothko_fg_cal.enabled || raw_soc < 0)
+		return raw_soc;
+
+	full_rsoc = rothko_fg_cal.full_rsoc;
+	soc = min(100, (raw_soc * 10000) / (int)full_rsoc);
+
+	volt_mv = bq27xxx_read(di, BQ27XXX_REG_VOLT, false);
+	if (volt_mv > 0) {
+		if (volt_mv <= (int)rothko_fg_cal.critical_shutdown_vbat_mv)
+			soc = 0;
+		else if (soc == 0 && volt_mv > (int)rothko_fg_cal.normal_shutdown_vbat_mv)
+			soc = 1;
+		else if (volt_mv <= (int)rothko_fg_cal.normal_shutdown_vbat_mv && soc == 1)
+			soc = 1;
+	}
+
+	return clamp(soc, 0, 100);
+}
+
 static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 {
 	union power_supply_propval status = di->last_status;
@@ -1923,7 +1964,8 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 	if (di->chip == BQ27000 && (cache.flags & 0xff) == 0xff)
 		cache.flags = -ENODEV; /* bq27000 hdq read error */
 	if (cache.flags >= 0) {
-		cache.capacity = bq27xxx_battery_read_soc(di);
+		cache.capacity = rothko_bq28z610_calibrate_soc(
+				di, bq27xxx_battery_read_soc(di));
 
 		/*
 		 * On gauges with signed current reporting the current must be
@@ -2119,6 +2161,8 @@ static int bq27xxx_simple_value(int value,
 	return 0;
 }
 
+#define BQ28Z610_REG_CURRENT	0x0c
+
 static int bq27xxx_battery_get_property(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -2145,6 +2189,19 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		val->intval = di->cache.flags < 0 ? 0 : 1;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		if (di->chip == BQ28Z610) {
+			int curr;
+
+			/* The BQ28Z610 Current() command is separate from AverageCurrent(). */
+			ret = di->bus.read(di, BQ28Z610_REG_CURRENT, false);
+			if (ret < 0)
+				return ret;
+			curr = (int)((s16)ret) * 1000;
+			val->intval = di->invert_current ? -curr : curr;
+			return 0;
+		}
+		fallthrough;
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		ret = bq27xxx_battery_current_and_status(di, val, NULL, NULL);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
@@ -2225,8 +2282,249 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
 }
 
+/*
+ * The legacy bq28z610 DT binding also covers the original NFG1000A gauge.
+ * Xiaomi's driver exposes these attributes on the external meter, not on
+ * the MT6375 charger or Android's main battery power supply.
+ */
+#define ROTHKO_FG_MAC		0x3e
+#define ROTHKO_FG_CHECKSUM	0x60
+#define ROTHKO_FG_LENGTH	0x61
+#define ROTHKO_FG_SOH		0x007b
+#define ROTHKO_FG_FAST_ENABLE	0x003e
+#define ROTHKO_FG_FAST_DISABLE	0x003f
+#define ROTHKO_FG_RESISTANCE_UOHM	100000
+
+static ssize_t resistance_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	/* Stock bq28z610.ko exposes the pack model's fixed compensation value. */
+	return sysfs_emit(buf, "%u\n", ROTHKO_FG_RESISTANCE_UOHM);
+}
+static DEVICE_ATTR_RO(resistance);
+
+static int rothko_fg_read_soh(struct bq27xxx_device_info *di)
+{
+	u8 block[ROTHKO_FG_LENGTH - ROTHKO_FG_MAC + 1];
+	u8 sum = 0;
+	int ret, i, length;
+
+	ret = di->bus.write(di, ROTHKO_FG_MAC, ROTHKO_FG_SOH & 0xff, true);
+	if (ret)
+		return ret;
+	ret = di->bus.write(di, ROTHKO_FG_MAC + 1, ROTHKO_FG_SOH >> 8, true);
+	if (ret)
+		return ret;
+
+	usleep_range(4000, 5000);
+	for (i = 0; i < ARRAY_SIZE(block); i++) {
+		ret = di->bus.read(di, ROTHKO_FG_MAC + i, true);
+		if (ret < 0)
+			return ret;
+		block[i] = ret;
+	}
+
+	length = block[ROTHKO_FG_LENGTH - ROTHKO_FG_MAC];
+	if (length < 5 || length > ARRAY_SIZE(block) ||
+	    block[0] != (ROTHKO_FG_SOH & 0xff) ||
+	    block[1] != ROTHKO_FG_SOH >> 8)
+		return -EBADMSG;
+	for (i = 0; i < length - 2; i++)
+		sum += block[i];
+	if ((u8)(0xff - sum) != block[ROTHKO_FG_CHECKSUM - ROTHKO_FG_MAC] ||
+	    block[2] > 100)
+		return -EBADMSG;
+
+	return block[2];
+}
+
+static atomic_t rothko_bms_authentic = ATOMIC_INIT(1);
+
+static ssize_t soh_new_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+	int soh;
+
+	mutex_lock(&di->lock);
+	soh = di->removed ? -ENODEV : rothko_fg_read_soh(di);
+	mutex_unlock(&di->lock);
+	return soh < 0 ? soh : sysfs_emit(buf, "%d\n", soh);
+}
+static DEVICE_ATTR_RO(soh_new);
+
+static ssize_t soh_show(struct device *dev,
+			struct device_attribute *attr, char *buf)
+{
+	return soh_new_show(dev, attr, buf);
+}
+static DEVICE_ATTR_RO(soh);
+
+static ssize_t authentic_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", atomic_read(&rothko_bms_authentic));
+}
+
+static ssize_t authentic_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	int val, ret;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	atomic_set(&rothko_bms_authentic, val ? 1 : 0);
+	return count;
+}
+static DEVICE_ATTR(authentic, 0664, authentic_show, authentic_store);
+
+static ssize_t soc_decimal_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+	int rc, fcc, soc, decimal;
+
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	if (di->cache.capacity < 0)
+		return di->cache.capacity;
+	soc = bq27xxx_battery_read_soc(di);
+	if (soc < 0)
+		return soc;
+	if (soc > 100)
+		return -ERANGE;
+	rc = bq27xxx_read(di, BQ27XXX_REG_RC, false);
+	if (rc < 0)
+		return rc;
+	fcc = bq27xxx_read(di, BQ27XXX_REG_FCC, false);
+	if (fcc < 0)
+		return fcc;
+	if (!fcc)
+		return -ENODATA;
+
+	decimal = di->cache.capacity > soc ? 0 : (rc * 10000 / fcc) % 100;
+	return sysfs_emit(buf, "%d\n", decimal);
+}
+static DEVICE_ATTR_RO(soc_decimal);
+
+static ssize_t soc_decimal_rate_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+	const struct property *property;
+	const __be32 *rates;
+	u32 rate = 0, previous = 0;
+	int soc, index;
+
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	property = of_find_property(di->dev->of_node, "soc_decimal_rate", NULL);
+	if (!property)
+		return sysfs_emit(buf, "0\n");
+	if (!property->value || property->length <= 0 ||
+	    property->length % (2 * sizeof(*rates)))
+		return -EINVAL;
+	rates = property->value;
+	soc = bq27xxx_battery_read_soc(di);
+	if (soc < 0)
+		return soc;
+	if (soc > 100)
+		return -ERANGE;
+
+	for (index = 0; index < property->length / sizeof(*rates); index += 2) {
+		u32 threshold = be32_to_cpup(&rates[index]);
+
+		if (threshold > 100 || (!index && threshold) ||
+		    (index && threshold <= previous))
+			return -EINVAL;
+		previous = threshold;
+		if (soc >= threshold)
+			rate = be32_to_cpup(&rates[index + 1]);
+	}
+	return sysfs_emit(buf, "%u\n", rate);
+}
+static DEVICE_ATTR_RO(soc_decimal_rate);
+
+static ssize_t chip_ok_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+	bool ok;
+
+	mutex_lock(&di->lock);
+	ok = !di->removed;
+	mutex_unlock(&di->lock);
+	return sysfs_emit(buf, "%d\n", ok ? 1 : 0);
+}
+static DEVICE_ATTR_RO(chip_ok);
+
+static ssize_t fastcharge_mode_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(di->rothko_fastcharge));
+}
+
+static ssize_t fastcharge_mode_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+	u8 command[4] = {};
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+	command[0] = enable ? ROTHKO_FG_FAST_ENABLE : ROTHKO_FG_FAST_DISABLE;
+	command[2] = enable;
+
+	mutex_lock(&di->lock);
+	if (di->removed) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (enable == di->rothko_fastcharge)
+		goto out;
+
+	ret = di->bus.write_bulk(di, ROTHKO_FG_MAC, command, sizeof(command));
+	if (ret)
+		goto out;
+	ret = di->bus.write(di, ROTHKO_FG_CHECKSUM,
+			    0xff - command[0] - command[2], true);
+	if (ret)
+		goto out;
+	ret = di->bus.write(di, ROTHKO_FG_LENGTH, sizeof(command) + 2, true);
+	if (!ret)
+		WRITE_ONCE(di->rothko_fastcharge, enable);
+out:
+	mutex_unlock(&di->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(fastcharge_mode);
+
+static struct attribute *rothko_bms_attrs[] = {
+	&dev_attr_resistance.attr,
+	&dev_attr_soh.attr,
+	&dev_attr_soh_new.attr,
+	&dev_attr_authentic.attr,
+	&dev_attr_soc_decimal.attr,
+	&dev_attr_soc_decimal_rate.attr,
+	&dev_attr_chip_ok.attr,
+	&dev_attr_fastcharge_mode.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(rothko_bms);
+
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 {
+	static char *bms_supplied_to[] = { "battery" };
 	struct power_supply_desc *psy_desc;
 	struct power_supply_config psy_cfg = {
 		.fwnode = dev_fwnode(di->dev),
@@ -2250,6 +2548,30 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 
 	psy_desc->name = di->name;
 	psy_desc->type = POWER_SUPPLY_TYPE_BATTERY;
+	if (of_device_is_compatible(di->dev->of_node, "bq28z610")) {
+		/* Keep Android's primary battery supply separate from the gauge. */
+		psy_desc->type = POWER_SUPPLY_TYPE_UNKNOWN;
+		psy_cfg.supplied_to = bms_supplied_to;
+		psy_cfg.num_supplicants = ARRAY_SIZE(bms_supplied_to);
+		/* Stock Xiaomi HyperOS expects negative current when charging. */
+		di->invert_current = true;
+		if (di->dev->of_node) {
+			u32 val;
+
+			if (!of_property_read_u32(di->dev->of_node, "report_full_rsoc_1s", &val) &&
+			    val >= 5000 && val <= 10000)
+				rothko_fg_cal.full_rsoc = val;
+			if (!of_property_read_u32(di->dev->of_node, "normal_shutdown_vbat_1s", &val) &&
+			    val >= 3000 && val <= 3800)
+				rothko_fg_cal.normal_shutdown_vbat_mv = val;
+			if (!of_property_read_u32(di->dev->of_node, "critical_shutdown_vbat_1s", &val) &&
+			    val >= 2800 && val <= rothko_fg_cal.normal_shutdown_vbat_mv)
+				rothko_fg_cal.critical_shutdown_vbat_mv = val;
+		}
+		rothko_fg_cal.enabled = true;
+		if (di->bus.write && di->bus.write_bulk)
+			psy_cfg.attr_grp = rothko_bms_groups;
+	}
 	psy_desc->properties = bq27xxx_chip_data[di->chip].props;
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	psy_desc->get_property = bq27xxx_battery_get_property;

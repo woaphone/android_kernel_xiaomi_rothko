@@ -42,6 +42,7 @@ config MTK_MFG_PM_DOMAIN
 
 	  This driver is required for the Mali GPU to work at all on MT8196 and
 	  MT6991.
+source "drivers/pmdomain/mediatek/mt6989/Kconfig"
 
 endmenu
 

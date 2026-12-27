@@ -496,19 +496,9 @@ static unsigned int __resolve_freq(struct cpufreq_policy *policy,
 	return policy->freq_table[idx].frequency;
 }
 
-/**
- * cpufreq_driver_resolve_freq - Map a target frequency to a driver-supported
- * one.
- * @policy: associated policy to interrogate
- * @target_freq: target frequency to resolve.
- *
- * The target to driver frequency mapping is cached in the policy.
- *
- * Return: Lowest driver-supported frequency greater than or equal to the
- * given target_freq, subject to policy (min/max) and driver limitations.
- */
-unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
-					 unsigned int target_freq)
+unsigned int cpufreq_driver_resolve_freq_relation(struct cpufreq_policy *policy,
+						  unsigned int target_freq,
+						  unsigned int relation)
 {
 	unsigned int min = READ_ONCE(policy->min);
 	unsigned int max = READ_ONCE(policy->max);
@@ -524,7 +514,25 @@ unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 	if (unlikely(min > max))
 		min = max;
 
-	return __resolve_freq(policy, target_freq, min, max, CPUFREQ_RELATION_LE);
+	return __resolve_freq(policy, target_freq, min, max, relation);
+}
+
+/**
+ * cpufreq_driver_resolve_freq - Map a target frequency to a driver-supported
+ * one.
+ * @policy: associated policy to interrogate
+ * @target_freq: target frequency to resolve.
+ *
+ * The target to driver frequency mapping is cached in the policy.
+ *
+ * Return: Lowest driver-supported frequency greater than or equal to the
+ * given target_freq, subject to policy (min/max) and driver limitations.
+ */
+unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
+					 unsigned int target_freq)
+{
+	return cpufreq_driver_resolve_freq_relation(policy, target_freq,
+						    CPUFREQ_RELATION_LE);
 }
 EXPORT_SYMBOL_GPL(cpufreq_driver_resolve_freq);
 
@@ -2218,9 +2226,13 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
 {
 	unsigned int freq;
 	unsigned int old_target_freq = target_freq;
+	unsigned int min_freq = READ_ONCE(policy->min);
+	unsigned int max_freq = READ_ONCE(policy->max);
 	int cpu;
 
-	target_freq = clamp_val(target_freq, policy->min, policy->max);
+	if (unlikely(min_freq > max_freq))
+		min_freq = max_freq;
+	target_freq = clamp_val(target_freq, min_freq, max_freq);
 	trace_android_vh_cpufreq_fast_switch(policy, &target_freq, old_target_freq);
 	freq = cpufreq_driver->fast_switch(policy, target_freq);
 

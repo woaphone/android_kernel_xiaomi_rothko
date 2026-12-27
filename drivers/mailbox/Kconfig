@@ -409,4 +409,22 @@ config AXIADO_MAILBOX
 	  Axiado SoCs.
 	  If unsure, say N.
 
+source "drivers/mailbox/Kconfig.tinysys"
+
+config MTK_ISE_MBOX
+	bool "MT6989 iSE hardware mailbox"
+	depends on ARM64 && OF
+
+config MTK_MBOX
+	bool "MT6989 Tinysys shared mailbox"
+	depends on ARM64 && OF
+
+config MTK_IPI
+	bool "MT6989 Tinysys IPI"
+	depends on MTK_MBOX
+
+config RPMSG_MTK
+	bool "MT6989 Tinysys RPMSG transport"
+	depends on RPMSG && MTK_IPI
+
 endif

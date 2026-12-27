@@ -36,6 +36,7 @@
 
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/dtask.h>
+#include <linux/rothko_sched.h>
 
 #ifndef CONFIG_PREEMPT_RT
 #include "mutex.h"
@@ -199,6 +200,32 @@ static inline void __mutex_clear_flag(struct mutex *lock, unsigned long flag)
 {
 	atomic_long_andnot(flag, &lock->owner);
 }
+
+#ifdef CONFIG_ROTHKO_TASK_TURBO
+bool rothko_mutex_insert(struct mutex *lock, struct mutex_waiter *waiter,
+			 bool (*priority)(struct task_struct *))
+	__must_hold(&lock->wait_lock)
+{
+	struct mutex_waiter *first = lock->first_waiter;
+	struct mutex_waiter *pos = first;
+
+	/* Keep stamp ordering and an in-flight transfer to the first waiter. */
+	if (!first || waiter->ww_ctx)
+		return false;
+	if (atomic_long_read(&lock->owner) & (MUTEX_FLAG_HANDOFF | MUTEX_FLAG_PICKUP))
+		return false;
+	do {
+		if (!pos->ww_ctx && !priority(pos->task)) {
+			list_add_tail(&waiter->list, &pos->list);
+			if (pos == first)
+				lock->first_waiter = waiter;
+			return true;
+		}
+		pos = list_next_entry(pos, list);
+	} while (pos != first);
+	return false;
+}
+#endif
 
 /*
  * Add @waiter to the @lock wait_list and set the FLAG_WAITERS flag if it's
@@ -583,10 +610,13 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 void __sched mutex_unlock(struct mutex *lock)
 {
 #ifndef CONFIG_DEBUG_LOCK_ALLOC
-	if (__mutex_unlock_fast(lock))
+	if (__mutex_unlock_fast(lock)) {
+		trace_android_vh_mutex_lock_released(lock);
 		return;
+	}
 #endif
 	__mutex_unlock_slowpath(lock, _RET_IP_);
+	trace_android_vh_mutex_lock_released(lock);
 }
 EXPORT_SYMBOL(mutex_unlock);
 
@@ -677,8 +707,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 
 	debug_mutex_lock_common(lock, &waiter);
 	waiter.task = current;
-	if (use_ww_ctx)
-		waiter.ww_ctx = ww_ctx;
+	waiter.ww_ctx = ww_ctx;
 
 	lock_contended(&lock->dep_map, ip);
 

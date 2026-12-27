@@ -1,0 +1,4 @@
+config REKERNEL_X
+	bool "ReKernel-X freezer notifications and Binder queue rules"
+	depends on ANDROID_BINDER_IPC && ANDROID_VENDOR_HOOKS
+	depends on NETFILTER && INET && IPV6 && CGROUP_FREEZER

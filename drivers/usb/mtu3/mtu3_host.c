@@ -26,6 +26,9 @@
 
 /* mt8183 */
 #define PERI_WK_CTRL0	0x0
+#define PERI_WK_CTRL2	0x8
+#define UWK_MT6989_CTRL0_MASK	0x3
+#define UWK_MT6989_CTRL2_MASK	0x699
 #define WC0_IS_C(x)	((u32)(((x) & 0xf) << 28))  /* cycle debounce */
 #define WC0_IS_P	BIT(12)	/* polarity */
 #define WC0_IS_EN	BIT(6)
@@ -97,6 +100,16 @@ static void ssusb_wakeup_ip_sleep_set(struct ssusb_mtk *ssusb, bool enable)
 		val = enable ? msk : 0;
 		break;
 	case SSUSB_UWK_V1_3:
+		if (ssusb->mt6989) {
+			reg = ssusb->uwk_reg_base + PERI_WK_CTRL0;
+			msk = UWK_MT6989_CTRL0_MASK;
+			val = enable ? msk : 0;
+			regmap_update_bits(ssusb->uwk, reg, msk, val);
+			reg = ssusb->uwk_reg_base + PERI_WK_CTRL2;
+			msk = UWK_MT6989_CTRL2_MASK;
+			val = enable ? msk : 0;
+			break;
+		}
 		reg = ssusb->uwk_reg_base + PERI_WK_CTRL1_8195;
 		msk = WC1_IS_EN_P0_95 | WC1_IS_C_95(0xf) | WC1_IS_P_95;
 		val = enable ? (WC1_IS_EN_P0_95 | WC1_IS_C_95(0x1)) : 0;
@@ -182,7 +195,7 @@ static void host_ports_num_get(struct ssusb_mtk *ssusb)
 }
 
 /* only configure ports will be used later */
-static int ssusb_host_enable(struct ssusb_mtk *ssusb)
+int ssusb_host_enable(struct ssusb_mtk *ssusb)
 {
 	void __iomem *ibase = ssusb->ippc_base;
 	int num_u3p = ssusb->u3_ports;
@@ -204,7 +217,8 @@ static int ssusb_host_enable(struct ssusb_mtk *ssusb)
 		}
 
 		value = mtu3_readl(ibase, SSUSB_U3_CTRL(i));
-		value &= ~(SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS);
+		value &= ~(SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS |
+			   SSUSB_U3_PORT_DUAL_MODE);
 		value |= SSUSB_U3_PORT_HOST_SEL;
 		mtu3_writel(ibase, SSUSB_U3_CTRL(i), value);
 	}
@@ -215,7 +229,8 @@ static int ssusb_host_enable(struct ssusb_mtk *ssusb)
 			continue;
 
 		value = mtu3_readl(ibase, SSUSB_U2_CTRL(i));
-		value &= ~(SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS);
+		value &= ~(SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS |
+			   SSUSB_U2_PORT_OTG_SEL);
 		value |= SSUSB_U2_PORT_HOST_SEL;
 		mtu3_writel(ibase, SSUSB_U2_CTRL(i), value);
 	}
@@ -224,10 +239,13 @@ static int ssusb_host_enable(struct ssusb_mtk *ssusb)
 	if (num_u3p > u3_ports_disabled)
 		check_clk = SSUSB_U3_MAC_RST_B_STS;
 
-	return ssusb_check_clocks(ssusb, check_clk);
+	if (ssusb_check_clocks(ssusb, check_clk))
+		return -ETIMEDOUT;
+	ssusb_set_txdeemph(ssusb);
+	return 0;
 }
 
-static int ssusb_host_disable(struct ssusb_mtk *ssusb)
+int ssusb_host_disable(struct ssusb_mtk *ssusb)
 {
 	void __iomem *ibase = ssusb->ippc_base;
 	int num_u3p = ssusb->u3_ports;
@@ -381,6 +399,7 @@ int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn)
 		return ret;
 	}
 
+	ssusb_set_noise_still_tr(ssusb);
 	dev_info(parent_dev, "xHCI platform device register success...\n");
 
 	return 0;

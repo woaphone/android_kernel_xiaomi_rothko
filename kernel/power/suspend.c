@@ -24,6 +24,9 @@
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/suspend.h>
+#include <linux/of.h>
+#include <linux/rothko_pstore.h>
+#include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/syscore_ops.h>
 #include <linux/swait.h>
 #include <linux/ftrace.h>
@@ -32,6 +35,10 @@
 #include <linux/moduleparam.h>
 #include <linux/fs.h>
 #include <linux/wakeup_reason.h>
+#include <linux/sched/debug.h>
+#include <linux/sched/signal.h>
+#include <linux/stacktrace.h>
+#include <linux/workqueue.h>
 
 #include "power.h"
 
@@ -63,6 +70,223 @@ static DECLARE_SWAIT_QUEUE_HEAD(s2idle_wait_head);
 enum s2idle_states __read_mostly s2idle_state;
 static DEFINE_RAW_SPINLOCK(s2idle_lock);
 
+/*
+ * Runtime override for s2idle testing:
+ *   0 = keep SPM readiness gate (default safe mode)
+ *   1 = bypass SPM gate and enter s2idle with pstore noirq tracing
+ *   2 = bypass SPM gate and force synchronous noirq suspend for exact fault isolation
+ */
+static unsigned int rothko_s2idle_force;
+module_param(rothko_s2idle_force, uint, 0644);
+
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+static unsigned int s2idle_attempt;
+static bool s2idle_recording;
+static unsigned int s2idle_record_round; /* protected by s2idle_lock */
+static void __iomem *rothko_vlp_mminfra_sta;
+static void __iomem *rothko_spm_mm_hfrp_sta;
+
+static int __init rothko_vlp_mminfra_init(void)
+{
+	if (!of_machine_is_compatible("mediatek,MT6989"))
+		return 0;
+	rothko_vlp_mminfra_sta = ioremap(0x1c00091c, 4);
+	rothko_spm_mm_hfrp_sta = ioremap(0x1c001ea8, 8);
+	return 0;
+}
+late_initcall(rothko_vlp_mminfra_init);
+
+static int rothko_read_vcp_ready_sta(void)
+{
+	if (!rothko_vlp_mminfra_sta)
+		return -ENODEV;
+	return (int)readl_relaxed(rothko_vlp_mminfra_sta);
+}
+
+static int rothko_read_spm_mtcmos_ack(u32 ofs)
+{
+	if (!rothko_spm_mm_hfrp_sta)
+		return -ENODEV;
+	return (int)(readl_relaxed(rothko_spm_mm_hfrp_sta + ofs) >> 28);
+}
+
+#if defined(CONFIG_DRM_ROTHKO_N12) && defined(CONFIG_PSTORE_CONSOLE) && \
+    defined(CONFIG_PSTORE_RAM)
+unsigned int rothko_s2idle_attempt(void)
+{
+	return READ_ONCE(s2idle_recording) ? READ_ONCE(s2idle_attempt) : 0;
+}
+
+bool rothko_s2idle_force_sync_noirq(void)
+{
+	return READ_ONCE(s2idle_recording) && READ_ONCE(rothko_s2idle_force) >= 2;
+}
+#endif
+
+static void s2idle_record(const char *stage, int status)
+{
+	if (s2idle_recording)
+		rothko_pstore_suspend_stage(s2idle_attempt, stage, status);
+}
+#else
+static inline int rothko_read_vcp_ready_sta(void) { return 0; }
+static inline int rothko_read_spm_mtcmos_ack(u32 ofs) { return 0; }
+static inline void s2idle_record(const char *stage, int status) { }
+
+#if defined(CONFIG_DRM_ROTHKO_N12) && defined(CONFIG_PSTORE_CONSOLE) && \
+    defined(CONFIG_PSTORE_RAM)
+unsigned int rothko_s2idle_attempt(void)
+{
+	return 0;
+}
+
+bool rothko_s2idle_force_sync_noirq(void)
+{
+	return false;
+}
+#endif
+#endif /* CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC */
+
+#if defined(CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC) && \
+    defined(CONFIG_DRM_ROTHKO_N12) && defined(CONFIG_PM_SLEEP_DEBUG)
+/* The owner cancels the sample before dropping system_transition_mutex. */
+static struct task_struct *s2idle_resume_owner;
+static const char *s2idle_resume_origin;
+static const char *s2idle_resume_stage;
+static bool s2idle_resume_sampled;
+
+static void s2idle_persist_task(struct task_struct *task, unsigned int attempt)
+{
+#ifdef CONFIG_STACKTRACE
+	unsigned long entries[12];
+	unsigned int count, i;
+	char comm[TASK_COMM_LEN], line[72];
+	pid_t pid = task_pid_nr(task);
+
+	get_task_comm(comm, task);
+	count = task_is_running(task) ? 0 :
+		stack_trace_save_tsk(task, entries, ARRAY_SIZE(entries), 0);
+	scnprintf(line, sizeof(line), "blocked sample pid=%d comm=%s frames=%u",
+		  pid, comm, count);
+	rothko_pstore_suspend_stage(attempt, line, 0);
+	for (i = 0; i < count; i++) {
+		scnprintf(line, sizeof(line), "stack pid=%d %pS", pid, (void *)entries[i]);
+		rothko_pstore_suspend_stage(attempt, line, 0);
+	}
+#endif
+}
+
+static void s2idle_resume_dump(struct work_struct *work)
+{
+	struct task_struct *owner = READ_ONCE(s2idle_resume_owner);
+	struct task_struct *p, *t;
+	unsigned int attempt = READ_ONCE(s2idle_attempt);
+	unsigned int count = 0;
+	char line[72];
+
+	WRITE_ONCE(s2idle_resume_sampled, true);
+	scnprintf(line, sizeof(line), "stalled at %s", READ_ONCE(s2idle_resume_stage));
+	rothko_pstore_suspend_stage(attempt, line, 0);
+	s2idle_persist_task(owner, attempt);
+	pr_warn("s2idle resume stalled: origin=%s stage=%s pid=%d\n",
+		s2idle_resume_origin, READ_ONCE(s2idle_resume_stage),
+		task_pid_nr(owner));
+	sched_show_task(owner);
+
+	rcu_read_lock();
+	for_each_process_thread(p, t) {
+		unsigned int state = READ_ONCE(t->__state);
+
+		if (t == owner || !(READ_ONCE(t->flags) & PF_WQ_WORKER) ||
+		    !(state & TASK_UNINTERRUPTIBLE) || (state & TASK_NOLOAD))
+			continue;
+		s2idle_persist_task(t, attempt);
+		sched_show_task(t);
+		if (++count == 8)
+			goto unlock;
+	}
+unlock:
+	rcu_read_unlock();
+	pr_warn("s2idle resume stack dump complete: workers=%u\n", count);
+}
+
+static DECLARE_DELAYED_WORK(s2idle_resume_work, s2idle_resume_dump);
+
+void rothko_s2idle_vcp_wait(const char *operation, int feature, unsigned long caller)
+{
+	char stage[70];
+
+	if (!READ_ONCE(s2idle_recording))
+		return;
+
+	scnprintf(stage, sizeof(stage), "VCP %s feature=%d pid=%d %ps",
+		  operation, feature, task_pid_nr(current), (void *)caller);
+	rothko_pstore_suspend_stage(READ_ONCE(s2idle_attempt), stage, 0);
+}
+EXPORT_SYMBOL_GPL(rothko_s2idle_vcp_wait);
+
+void rothko_s2idle_resume_stage(const char *stage)
+{
+	s2idle_record(stage, 0);
+	if (READ_ONCE(s2idle_resume_owner) == current &&
+	    READ_ONCE(s2idle_resume_stage))
+		WRITE_ONCE(s2idle_resume_stage, stage);
+}
+
+static void s2idle_resume_arm(const char *origin, const char *stage)
+{
+	if (READ_ONCE(s2idle_resume_owner) != current ||
+	    READ_ONCE(s2idle_resume_sampled) || READ_ONCE(s2idle_resume_stage))
+		return;
+
+	s2idle_resume_origin = origin;
+	WRITE_ONCE(s2idle_resume_stage, stage);
+	queue_delayed_work(system_dfl_wq, &s2idle_resume_work, 10 * HZ);
+}
+
+static void s2idle_sample_before_wait(void)
+{
+	if (READ_ONCE(s2idle_resume_owner) != current ||
+	    !READ_ONCE(s2idle_resume_stage))
+		return;
+
+	cancel_delayed_work_sync(&s2idle_resume_work);
+	WRITE_ONCE(s2idle_resume_stage, NULL);
+}
+
+static void s2idle_resume_track(suspend_state_t state)
+{
+	if (state == PM_SUSPEND_TO_IDLE && READ_ONCE(pm_debug_messages_on) &&
+	    !READ_ONCE(s2idle_resume_sampled))
+		WRITE_ONCE(s2idle_resume_owner, current);
+}
+
+static void s2idle_resume_stop(void)
+{
+	if (READ_ONCE(s2idle_resume_owner) != current)
+		return;
+	s2idle_sample_before_wait();
+	if (READ_ONCE(s2idle_resume_sampled))
+		pr_info("s2idle transition completed after diagnostic sample\n");
+	WRITE_ONCE(s2idle_resume_owner, NULL);
+}
+#else
+#if defined(CONFIG_DRM_ROTHKO_N12) && defined(CONFIG_PM_SLEEP_DEBUG)
+void rothko_s2idle_vcp_wait(const char *operation, int feature, unsigned long caller)
+{
+}
+EXPORT_SYMBOL_GPL(rothko_s2idle_vcp_wait);
+
+void rothko_s2idle_resume_stage(const char *stage)
+{
+}
+#endif
+static inline void s2idle_resume_arm(const char *origin, const char *stage) { }
+static inline void s2idle_resume_track(suspend_state_t state) { }
+static inline void s2idle_sample_before_wait(void) { }
+static inline void s2idle_resume_stop(void) { }
+#endif
+
 /**
  * pm_suspend_default_s2idle - Check if suspend-to-idle is the default suspend.
  *
@@ -89,8 +313,31 @@ static void s2idle_begin(void)
 	s2idle_state = S2IDLE_STATE_NONE;
 }
 
-static void s2idle_enter(void)
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+static void s2idle_wait_record(unsigned int attempt, unsigned int round,
+			       const char *stage, int status)
 {
+	char line[48];
+
+	if (!attempt || !round || round > 3)
+		return;
+	scnprintf(line, sizeof(line), "wait loop=%u %s", round, stage);
+	rothko_pstore_suspend_stage(attempt, line, status);
+}
+#else
+static inline void s2idle_wait_record(unsigned int attempt, unsigned int round,
+				      const char *stage, int status) { }
+#endif
+
+static void s2idle_enter(unsigned int round)
+{
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	unsigned int attempt = s2idle_recording ? s2idle_attempt : 0;
+	bool entered = false;
+#else
+	unsigned int attempt = 0;
+	bool entered __maybe_unused = false;
+#endif
 	trace_suspend_resume(TPS("machine_suspend"), PM_SUSPEND_TO_IDLE, true);
 
 	/*
@@ -108,13 +355,19 @@ static void s2idle_enter(void)
 		goto out;
 
 	s2idle_state = S2IDLE_STATE_ENTER;
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	s2idle_record_round = attempt && round <= 3 ? round : 0;
+#endif
+	entered = true;
 	raw_spin_unlock_irq(&s2idle_lock);
+	s2idle_wait_record(attempt, round, "enter armed", 0);
 
 	/* Push all the CPUs into the idle loop. */
 	wake_up_all_idle_cpus();
 	/* Make the current CPU wait so it can enter the idle loop too. */
 	swait_event_exclusive(s2idle_wait_head,
 		    s2idle_state == S2IDLE_STATE_WAKE);
+	s2idle_wait_record(attempt, round, "wait returned irq", pm_wakeup_irq());
 
 	/*
 	 * Kick all CPUs to ensure that they resume their timers and restore
@@ -126,13 +379,22 @@ static void s2idle_enter(void)
 
  out:
 	s2idle_state = S2IDLE_STATE_NONE;
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	s2idle_record_round = 0;
+#endif
 	raw_spin_unlock_irq(&s2idle_lock);
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	if (!entered)
+		s2idle_wait_record(attempt, round, "locked pending irq", pm_wakeup_irq());
+#endif
 
 	trace_suspend_resume(TPS("machine_suspend"), PM_SUSPEND_TO_IDLE, false);
 }
 
 static void s2idle_loop(void)
 {
+	unsigned int round = 0;
+
 	pm_pr_dbg("suspend-to-idle\n");
 
 	/*
@@ -145,10 +407,13 @@ static void s2idle_loop(void)
 	 * to avoid them upfront.
 	 */
 	for (;;) {
+		if (round < 4)
+			round++;
 		if (s2idle_ops && s2idle_ops->wake) {
 			if (s2idle_ops->wake())
 				break;
 		} else if (pm_wakeup_pending()) {
+			s2idle_record("wait loop pending irq", pm_wakeup_irq());
 			break;
 		}
 
@@ -157,7 +422,7 @@ static void s2idle_loop(void)
 		if (s2idle_ops && s2idle_ops->check)
 			s2idle_ops->check();
 
-		s2idle_enter();
+		s2idle_enter(round);
 	}
 
 	pm_pr_dbg("resume from suspend-to-idle\n");
@@ -165,14 +430,27 @@ static void s2idle_loop(void)
 
 void s2idle_wake(void)
 {
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	unsigned int attempt = 0, round = 0, irq = 0;
+#endif
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&s2idle_lock, flags);
 	if (s2idle_state > S2IDLE_STATE_NONE) {
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+		if (s2idle_state == S2IDLE_STATE_ENTER && s2idle_record_round) {
+			attempt = READ_ONCE(s2idle_attempt);
+			round = s2idle_record_round;
+			irq = pm_wakeup_irq();
+		}
+#endif
 		s2idle_state = S2IDLE_STATE_WAKE;
 		swake_up_one(&s2idle_wait_head);
 	}
 	raw_spin_unlock_irqrestore(&s2idle_lock, flags);
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	s2idle_wait_record(attempt, round, "wake notify irq", irq);
+#endif
 }
 EXPORT_SYMBOL_GPL(s2idle_wake);
 
@@ -432,11 +710,14 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	if (error)
 		goto Platform_finish;
 
+	rothko_s2idle_resume_stage("device suspend late");
 	error = dpm_suspend_late(PMSG_SUSPEND);
+	s2idle_record("devices late done", error);
 	if (error) {
 		last_dev = suspend_stats.last_failed_dev + REC_FAILED_NUM - 1;
 		last_dev %= REC_FAILED_NUM;
 		pr_err("late suspend of devices failed\n");
+		s2idle_resume_arm("late suspend abort", "late abort reason");
 		log_suspend_abort_reason("late suspend of %s device failed",
 					 suspend_stats.failed_devs[last_dev]);
 		goto Platform_finish;
@@ -445,7 +726,9 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	if (error)
 		goto Devices_early_resume;
 
+	rothko_s2idle_resume_stage("device suspend noirq");
 	error = dpm_suspend_noirq(PMSG_SUSPEND);
+	s2idle_record("devices noirq done", error);
 	if (error) {
 		last_dev = suspend_stats.last_failed_dev + REC_FAILED_NUM - 1;
 		last_dev %= REC_FAILED_NUM;
@@ -462,7 +745,19 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		goto Platform_wake;
 
 	if (state == PM_SUSPEND_TO_IDLE) {
+		s2idle_sample_before_wait();
+		s2idle_record("vcp_sta before wait", rothko_read_vcp_ready_sta());
+		s2idle_record("mm_hfrp_ack before wait",
+			      (rothko_read_spm_mtcmos_ack(0) << 4) |
+			      (rothko_read_spm_mtcmos_ack(4) & 0xf));
+		s2idle_record("platform wait start", 0);
 		s2idle_loop();
+		s2idle_record("platform wait done", 0);
+		s2idle_record("vcp_sta after wait", rothko_read_vcp_ready_sta());
+		s2idle_record("mm_hfrp_ack after wait",
+			      (rothko_read_spm_mtcmos_ack(0) << 4) |
+			      (rothko_read_spm_mtcmos_ack(4) & 0xf));
+		s2idle_resume_arm("s2idle loop returned", "wakeup irq report");
 		pm_print_wakeup_irq();
 		goto Platform_wake;
 	}
@@ -504,17 +799,25 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	pm_sleep_enable_secondary_cpus();
 
  Platform_wake:
+	rothko_s2idle_resume_stage("platform resume noirq");
 	platform_resume_noirq(state);
+	rothko_s2idle_resume_stage("device resume noirq");
 	dpm_resume_noirq(PMSG_RESUME);
+	s2idle_record("resume noirq done", 0);
 
  Platform_early_resume:
+	rothko_s2idle_resume_stage("platform resume early");
 	platform_resume_early(state);
 
  Devices_early_resume:
+	rothko_s2idle_resume_stage("device resume early");
 	dpm_resume_early(PMSG_RESUME);
+	s2idle_record("resume early done", 0);
 
  Platform_finish:
+	rothko_s2idle_resume_stage("platform resume finish");
 	platform_resume_finish(state);
+	rothko_s2idle_resume_stage("wakeup irq report");
 	pm_print_wakeup_irq();
 	return error;
 }
@@ -540,9 +843,14 @@ int suspend_devices_and_enter(suspend_state_t state)
 	if (error)
 		goto Close;
 
+	s2idle_resume_arm("s2idle device suspend", "console suspend");
+	s2idle_record("console suspend start", 0);
 	console_suspend_all();
+	s2idle_record("console suspend done", 0);
+	rothko_s2idle_resume_stage("device suspend dispatch");
 	suspend_test_start();
 	error = dpm_suspend_start(PMSG_SUSPEND);
+	s2idle_record("devices suspend done", error);
 	if (error) {
 		pr_err("Some devices failed to suspend, or early wake event detected\n");
 		log_suspend_abort_reason(
@@ -558,16 +866,22 @@ int suspend_devices_and_enter(suspend_state_t state)
 	} while (!error && !wakeup && platform_suspend_again(state));
 
  Resume_devices:
+	rothko_s2idle_resume_stage("resume begin hook");
 	suspend_test_start();
+	rothko_s2idle_resume_stage("device resume dispatch");
 	dpm_resume_end(PMSG_RESUME);
+	s2idle_record("resume devices done", 0);
 	suspend_test_finish("resume devices");
 	trace_suspend_resume(TPS("console_resume_all"), state, true);
+	rothko_s2idle_resume_stage("console resume");
 	console_resume_all();
 	trace_suspend_resume(TPS("console_resume_all"), state, false);
 
  Close:
+	rothko_s2idle_resume_stage("platform resume end");
 	platform_resume_end(state);
 	pm_suspend_target_state = PM_SUSPEND_ON;
+	rothko_s2idle_resume_stage("resume end hook");
 	return error;
 
  Recover_platform:
@@ -583,9 +897,14 @@ int suspend_devices_and_enter(suspend_state_t state)
  */
 static void suspend_finish(void)
 {
+	rothko_s2idle_resume_stage("thaw processes");
 	suspend_thaw_processes();
+	s2idle_record("thaw done", 0);
+	rothko_s2idle_resume_stage("thaw filesystems");
 	filesystems_thaw();
-	pm_notifier_call_chain(PM_POST_SUSPEND);
+	rothko_s2idle_resume_stage("post-suspend notifiers");
+	s2idle_record("POST done", pm_notifier_call_chain(PM_POST_SUSPEND));
+	rothko_s2idle_resume_stage("restore console");
 	pm_restore_console();
 }
 
@@ -615,8 +934,23 @@ static int enter_state(suspend_state_t state)
 	if (!mutex_trylock(&system_transition_mutex))
 		return -EBUSY;
 
-	if (state == PM_SUSPEND_TO_IDLE)
+	if (state == PM_SUSPEND_TO_IDLE) {
+		/*
+		 * The MT6989 firmware owns the SPM DRAM constraint. Entering
+		 * s2idle without it leaves the power-down sequence incomplete
+		 * and the board powers off. Keep the system awake instead.
+		 */
+		if (!mt6989_lpm_s2idle_allowed() && !READ_ONCE(rothko_s2idle_force)) {
+			pr_info_ratelimited("SPM s2idle gate not ready, staying awake");
+			error = -EBUSY;
+			goto Unlock;
+		}
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+		WRITE_ONCE(s2idle_attempt, s2idle_attempt + 1);
+		WRITE_ONCE(s2idle_recording, true);
+#endif
 		s2idle_begin();
+	}
 
 	if (sync_on_suspend_enabled) {
 		trace_suspend_resume(TPS("sync_filesystems"), 0, true);
@@ -639,13 +973,18 @@ static int enter_state(suspend_state_t state)
 
 	trace_suspend_resume(TPS("suspend_enter"), state, false);
 	pm_pr_dbg("Suspending system (%s)\n", mem_sleep_labels[state]);
+	s2idle_resume_track(state);
 	error = suspend_devices_and_enter(state);
 
  Finish:
 	events_check_enabled = false;
 	pm_pr_dbg("Finishing wakeup.\n");
 	suspend_finish();
+	s2idle_resume_stop();
  Unlock:
+#ifdef CONFIG_ROTHKO_PM_PSTORE_DIAGNOSTIC
+	WRITE_ONCE(s2idle_recording, false);
+#endif
 	mutex_unlock(&system_transition_mutex);
 	return error;
 }

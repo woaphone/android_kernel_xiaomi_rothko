@@ -614,4 +614,46 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
+source "drivers/misc/mediatek/ise_lpm/Kconfig"
+source "drivers/misc/mediatek/trusted_mem/Kconfig"
+source "drivers/gpu/drm/mediatek/mt6989/vendor/drivers/misc/mediatek/scp/Kconfig"
+source "drivers/misc/mediatek/rothko_modem/Kconfig"
+source "drivers/misc/mediatek/geniezone/Kconfig"
+source "drivers/misc/mediatek/rothko-sensorhub/Kconfig"
+source "drivers/misc/mediatek/sspm/Kconfig"
+source "drivers/misc/mediatek/cm_mgr/Kconfig"
+source "drivers/misc/mediatek/performance/Kconfig"
+source "drivers/misc/mediatek/rothko-irtx/Kconfig"
+source "drivers/misc/mediatek/c2ps/Kconfig"
+source "drivers/misc/mediatek/mdpm/Kconfig"
+source "drivers/misc/mediatek/dlpt/Kconfig"
+source "drivers/misc/mediatek/log_store/Kconfig"
+
+config MTPROF
+	tristate "MediaTek boot profiler"
+	depends on ARCH_MEDIATEK && PROC_FS && TRACEPOINTS
+	help
+	  Expose bootloader timings, kernel initcall timings and Android boot
+	  events through /proc/bootprof.
+
+config ROTHKO_HWID
+	bool "Xiaomi rothko bootloader hardware identity"
+	depends on ARCH_MEDIATEK
+	help
+	  Publish the product name and country variant supplied by the stock
+	  bootloader for the N12 display stack.
+
+config OPLUS_HANS_GENL
+	bool "Minimal oplus_hans generic netlink family"
+	depends on NET
+	help
+	  Register the "oplus_hans" generic netlink family so the ColorOS
+	  hans service can resolve it. The stock OPlus driver is not part of
+	  the published kernel trees; this stub keeps the client from
+	  exiting and being respawned in a loop. It does not freeze tasks.
+
+source "drivers/misc/mediatek/rothko-apusys/Kconfig"
+source "drivers/misc/mediatek/swpm/Kconfig"
+source "drivers/misc/xiaomi_nodes/Kconfig"
+
 endmenu

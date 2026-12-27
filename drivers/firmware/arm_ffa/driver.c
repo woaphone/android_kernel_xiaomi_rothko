@@ -155,6 +155,14 @@ static int ffa_version_check(u32 *version)
 	pr_info("Firmware version %d.%d found\n", FFA_MAJOR_VERSION(ver.a0),
 		FFA_MINOR_VERSION(ver.a0));
 	*version = ffa_compatible_version_find(ver.a0);
+	/* FFA_VERSION also tells firmware which ABI this endpoint will use. */
+	if (*version != FFA_DRIVER_VERSION) {
+		invoke_ffa_fn((ffa_value_t){
+			      .a0 = FFA_VERSION, .a1 = *version,
+			      }, &ver);
+		if ((s32)ver.a0 == FFA_RET_NOT_SUPPORTED)
+			return -EOPNOTSUPP;
+	}
 
 	return 0;
 }
@@ -221,6 +229,8 @@ static int ffa_features(u32 func_feat_id, u32 input_props,
 
 	if (id.a0 == FFA_ERROR)
 		return ffa_to_linux_errno((int)id.a2);
+	if ((s32)id.a0 == FFA_RET_NOT_SUPPORTED)
+		return -EOPNOTSUPP;
 
 	if (if_props_1)
 		*if_props_1 = id.a2;
@@ -401,7 +411,8 @@ ffa_partition_probe(const uuid_t *uuid, struct ffa_partition_info **buffer)
 	bool reg_mode = false;
 	struct ffa_partition_info *pbuf;
 
-	if (!ffa_features(FFA_PARTITION_INFO_GET_REGS, 0, NULL, NULL))
+	if (drv_info->version >= FFA_VERSION_1_2 &&
+	    !ffa_features(FFA_PARTITION_INFO_GET_REGS, 0, NULL, NULL))
 		reg_mode = true;
 
 	export_uuid((u8 *)uuid0_4, uuid);
@@ -1109,8 +1120,9 @@ static void ffa_drvinfo_flags_init(void)
 	    !ffa_features(FFA_FN_NATIVE(MEM_SHARE), 0, NULL, NULL))
 		drv_info->mem_ops_native = true;
 
-	if (!ffa_features(FFA_MSG_SEND_DIRECT_REQ2, 0, NULL, NULL) ||
-	    !ffa_features(FFA_MSG_SEND_DIRECT_RESP2, 0, NULL, NULL))
+	if (drv_info->version >= FFA_VERSION_1_2 &&
+	    (!ffa_features(FFA_MSG_SEND_DIRECT_REQ2, 0, NULL, NULL) ||
+	     !ffa_features(FFA_MSG_SEND_DIRECT_RESP2, 0, NULL, NULL)))
 		drv_info->msg_direct_req2_supp = true;
 }
 
@@ -1629,12 +1641,21 @@ void ffa_device_match_uuid(struct ffa_device *ffa_dev, const uuid_t *uuid)
 	struct ffa_partition_info *pbuf, *tpbuf;
 
 	count = ffa_partition_probe(uuid, &pbuf);
-	if (count <= 0)
+	if (count <= 0) {
+		if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST))
+			pr_info_ratelimited("NoGZ UUID %pUb discovery returned %d\n",
+					    uuid, count);
 		return;
+	}
 
-	for (idx = 0, tpbuf = pbuf; idx < count; idx++, tpbuf++)
-		if (tpbuf->id == ffa_dev->vm_id)
+	for (idx = 0, tpbuf = pbuf; idx < count; idx++, tpbuf++) {
+		if (tpbuf->id == ffa_dev->vm_id) {
 			uuid_copy(&ffa_dev->uuid, uuid);
+			if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST))
+				pr_info("NoGZ UUID %pUb matched partition %#x\n",
+					uuid, ffa_dev->vm_id);
+		}
+	}
 	kfree(pbuf);
 }
 
@@ -2048,6 +2069,9 @@ static void ffa_notifications_setup(void)
 {
 	int ret;
 
+	if (drv_info->version < FFA_VERSION_1_1)
+		return;
+
 	ret = ffa_features(FFA_NOTIFICATION_BITMAP_CREATE, 0, NULL, NULL);
 	if (!ret) {
 		ret = ffa_notification_bitmap_create();
@@ -2166,8 +2190,13 @@ static int ffa_probe(struct platform_device *pdev)
 	ffa_notifications_setup();
 
 	ret = ffa_setup_partitions();
-	if (!ret)
-		return ret;
+	if (!ret) {
+		if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST))
+			pr_info("NoGZ FF-A %u.%u: RX/TX mapped and partitions discovered\n",
+				FFA_MAJOR_VERSION(drv_info->version),
+				FFA_MINOR_VERSION(drv_info->version));
+		return 0;
+	}
 
 	pr_err("failed to setup partitions\n");
 	ffa_notifications_cleanup();
@@ -2197,10 +2226,23 @@ static void ffa_remove(struct platform_device *pdev)
 	drv_info = NULL;
 }
 
+static void ffa_shutdown(struct platform_device *pdev)
+{
+	struct ffa_drv_info *info = platform_get_drvdata(pdev);
+
+	/* Keep FF-A 1.0 active until hardware reset on Rothko NoGZ. */
+	if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST) &&
+	    !IS_ENABLED(CONFIG_KEXEC_CORE) &&
+	    info->version == FFA_VERSION_1_0)
+		return;
+
+	ffa_remove(pdev);
+}
+
 static struct platform_driver ffa_driver = {
 	.probe = ffa_probe,
 	.remove = ffa_remove,
-	.shutdown = ffa_remove,
+	.shutdown = ffa_shutdown,
 	.driver = {
 		.name = FFA_PLATFORM_NAME,
 	},

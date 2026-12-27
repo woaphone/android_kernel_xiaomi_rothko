@@ -209,6 +209,14 @@ config CPU_FREQ_GOV_SCHEDUTIL
 
 	  If in doubt, say N.
 
+config ROTHKO_CPU_FREQ_GOV_SUGOV_EXT
+	bool "MediaTek sugov_ext governor for Rothko"
+	depends on CPU_FREQ_GOV_SCHEDUTIL && ARM64 && ARCH_MEDIATEK && ARM_MEDIATEK_CPUFREQ_HW
+	help
+	  Map scheduler utilization proportionally onto the CPU frequency
+	  table and expose separate rate limits for raising and lowering
+	  frequency on MT6989.
+
 comment "CPU frequency scaling drivers"
 
 config CPUFREQ_DT

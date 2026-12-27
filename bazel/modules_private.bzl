@@ -191,6 +191,42 @@ def get_gki_modules_list(arch = None, map_each = None):
     })
 
     return ret
+def get_rothko_gki_modules_list():
+    """Return the arm64 GKI module outputs for the rothko kernel."""
+    return get_gki_modules_list(
+        "arm64",
+        map_each = lambda name: None if name in (
+            "drivers/block/zram/zram.ko",
+            "drivers/gnss/gnss.ko",
+            "drivers/net/mii.ko",
+            "drivers/net/ppp/ppp_generic.ko",
+            "drivers/net/ppp/pppox.ko",
+            "drivers/net/ppp/pptp.ko",
+            "drivers/net/slip/slhc.ko",
+            "drivers/net/usb/asix.ko",
+            "drivers/net/usb/ax88179_178a.ko",
+            "drivers/net/usb/cdc_ether.ko",
+            "drivers/net/usb/cdc_ncm.ko",
+            "drivers/net/usb/r8152.ko",
+            "drivers/net/usb/r8153_ecm.ko",
+            "drivers/net/usb/usbnet.ko",
+            "drivers/pps/pps_core.ko",
+            "drivers/ptp/ptp.ko",
+            "drivers/usb/class/cdc-acm.ko",
+            "drivers/usb/serial/ftdi_sio.ko",
+            "drivers/usb/serial/usbserial.ko",
+            "lib/crc/crc-ccitt.ko",
+            "mm/zsmalloc.ko",
+            "net/8021q/8021q.ko",
+            "net/bluetooth/bluetooth.ko",
+            "net/bluetooth/hidp/hidp.ko",
+            "net/bluetooth/rfcomm/rfcomm.ko",
+            "net/l2tp/l2tp_core.ko",
+            "net/l2tp/l2tp_ppp.ko",
+            "net/rfkill/rfkill.ko",
+            "net/wireless/cfg80211.ko",
+        ) else name,
+    )
 
 # buildifier: disable=unnamed-macro
 def get_gki_modules_superset(arch = None, map_each = None):

@@ -18,6 +18,7 @@
 #include <dt-bindings/reset/mt8188-resets.h>
 #include <dt-bindings/reset/mt8192-resets.h>
 #include <dt-bindings/reset/mt8195-resets.h>
+#include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/init.h>
@@ -27,6 +28,8 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/power_supply.h>
+#include <linux/reboot.h>
 #include <linux/reset-controller.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
@@ -59,6 +62,13 @@
 #define WDT_SWSYSRST		0x18U
 #define WDT_SWSYS_RST_KEY	0x88000000
 
+#define WDT_NONRST_REG2		0x24
+#define WDT_NONRST2_BOOT_MASK	0x0fU
+#define WDT_NONRST2_BOOT_CHARGER 0x01U
+#define WDT_NONRST2_BYPASS_PWR_KEY BIT(11)
+#define WDT_NONRST2_STAGE_MASK	GENMASK(31, 29)
+#define WDT_NONRST2_STAGE_KERNEL (3U << 29)
+
 #define WDT_SWSYSRST_EN		0xfc
 
 #define DRV_NAME		"mtk-wdt"
@@ -74,6 +84,7 @@ struct mtk_wdt_dev {
 	void __iomem *wdt_base;
 	spinlock_t lock; /* protects WDT_SWSYSRST reg */
 	struct reset_controller_dev rcdev;
+	struct notifier_block reboot_nb;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
@@ -229,15 +240,7 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 			   unsigned long action, void *data)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base;
-	u32 reg;
-
-	wdt_base = mtk_wdt->wdt_base;
-
-	/* Enable reset in order to issue a system reset instead of an IRQ */
-	reg = readl(wdt_base + WDT_MODE);
-	reg &= ~WDT_MODE_IRQ_EN;
-	writel(reg | WDT_MODE_KEY, wdt_base + WDT_MODE);
+	void __iomem *wdt_base = mtk_wdt->wdt_base;
 
 	while (1) {
 		writel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
@@ -395,6 +398,62 @@ static const struct watchdog_ops mtk_wdt_ops = {
 	.restart	= mtk_wdt_restart,
 };
 
+static bool mtk_wdt_usb_online(void)
+{
+#if IS_ENABLED(CONFIG_POWER_SUPPLY)
+	struct power_supply *psy = power_supply_get_by_name("usb");
+	union power_supply_propval val = { 0 };
+	bool online = false;
+
+	if (psy) {
+		if (!power_supply_get_property(psy,
+				IS_ENABLED(CONFIG_MTK_ROTHKO_USB_POWER_SUPPLY) ?
+				POWER_SUPPLY_PROP_PRESENT : POWER_SUPPLY_PROP_ONLINE, &val))
+			online = val.intval > 0;
+		power_supply_put(psy);
+	}
+	return online;
+#else
+	return false;
+#endif
+}
+
+static int mtk_wdt_reboot_notify(struct notifier_block *nb,
+				 unsigned long code, void *data)
+{
+	struct mtk_wdt_dev *mtk_wdt =
+		container_of(nb, struct mtk_wdt_dev, reboot_nb);
+	u32 reg;
+
+	if (code != SYS_DOWN && code != SYS_HALT && code != SYS_POWER_OFF)
+		return NOTIFY_DONE;
+
+	/*
+	 * Align with stock 6.1 aee_hangdet.ko (aee_reset): clear bit 11 in
+	 * WDT_NONRST_REG2 (+0x24) on clean OS shutdown/reboot. When powering
+	 * off with USB VBUS online, mark mode-charger (0x1) so Preloader/LK
+	 * enters KPOC (bootmode=8) rather than normal Android if PMIC/PSCI
+	 * cycles back up on VBUS or TOPRGU WDT rescues a stalled poweroff.
+	 */
+	reg = readl(mtk_wdt->wdt_base + WDT_NONRST_REG2);
+	reg &= ~WDT_NONRST2_BYPASS_PWR_KEY;
+	if (code == SYS_POWER_OFF && mtk_wdt_usb_online() &&
+	    !(reg & WDT_NONRST2_BOOT_MASK))
+		reg |= WDT_NONRST2_BOOT_CHARGER;
+	writel(reg, mtk_wdt->wdt_base + WDT_NONRST_REG2);
+
+	/*
+	 * Keep TOPRGU WDT armed across shutdown/reboot (matching stock 6.1
+	 * mtk_wdt.ko, which does not call watchdog_stop_on_reboot) and reload
+	 * the counter so device_shutdown() gets a full 31 s window without
+	 * risking an infinite hang if PSCI SYSTEM_OFF stalls.
+	 */
+	if (watchdog_hw_running(&mtk_wdt->wdt_dev))
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+
+	return NOTIFY_DONE;
+}
+
 static int mtk_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -440,9 +499,28 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
 
+	set_bit(WDOG_NO_PING_ON_SUSPEND, &mtk_wdt->wdt_dev.status);
 	mtk_wdt_init(&mtk_wdt->wdt_dev);
 
-	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
+	/*
+	 * Align with stock 6.1 aee_hangdet.ko (init_module): mark kernel stage
+	 * in WDT_NONRST_REG2[31:29] and set BYPASS_PWR_KEY (bit 11), keeping
+	 * TOPRGU WDT armed on reboot/off while clearing bit 11 and handling
+	 * USB-online KPOC handoff via mtk_wdt_reboot_notify.
+	 */
+	{
+		u32 nonrst2 = readl(mtk_wdt->wdt_base + WDT_NONRST_REG2);
+
+		nonrst2 &= ~WDT_NONRST2_STAGE_MASK;
+		nonrst2 |= WDT_NONRST2_STAGE_KERNEL | WDT_NONRST2_BYPASS_PWR_KEY;
+		writel(nonrst2, mtk_wdt->wdt_base + WDT_NONRST_REG2);
+	}
+
+	mtk_wdt->reboot_nb.notifier_call = mtk_wdt_reboot_notify;
+	err = devm_register_reboot_notifier(dev, &mtk_wdt->reboot_nb);
+	if (err)
+		dev_warn(dev, "couldn't register wdt reboot notifier: %d\n", err);
+
 	err = devm_watchdog_register_device(dev, &mtk_wdt->wdt_dev);
 	if (unlikely(err))
 		return err;
@@ -473,7 +551,8 @@ static int mtk_wdt_suspend(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&mtk_wdt->wdt_dev))
+	if (watchdog_active(&mtk_wdt->wdt_dev) ||
+	    watchdog_hw_running(&mtk_wdt->wdt_dev))
 		mtk_wdt_stop(&mtk_wdt->wdt_dev);
 
 	return 0;
@@ -483,7 +562,8 @@ static int mtk_wdt_resume(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&mtk_wdt->wdt_dev)) {
+	if (watchdog_active(&mtk_wdt->wdt_dev) ||
+	    watchdog_hw_running(&mtk_wdt->wdt_dev)) {
 		mtk_wdt_start(&mtk_wdt->wdt_dev);
 		mtk_wdt_ping(&mtk_wdt->wdt_dev);
 	}

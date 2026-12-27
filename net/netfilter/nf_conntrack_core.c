@@ -1751,11 +1751,12 @@ EXPORT_SYMBOL_GPL(nf_conntrack_free);
 /* Allocate a new conntrack: we return -ENOMEM if classification
    failed due to stress.  Otherwise it really is unclassifiable. */
 static noinline struct nf_conntrack_tuple_hash *
-init_conntrack(struct net *net, struct nf_conn *tmpl,
+init_conntrack(const struct nf_hook_state *state, struct nf_conn *tmpl,
 	       const struct nf_conntrack_tuple *tuple,
 	       struct sk_buff *skb,
 	       unsigned int dataoff, u32 hash)
 {
+	struct net *net = state->net;
 	struct nf_conn *ct;
 	struct nf_conn_help *help;
 	struct nf_conntrack_tuple repl_tuple;
@@ -1895,8 +1896,7 @@ resolve_normal_ct(struct nf_conn *tmpl,
 	}
 
 	if (!h) {
-		h = init_conntrack(state->net, tmpl, &tuple,
-				   skb, dataoff, hash);
+		h = init_conntrack(state, tmpl, &tuple, skb, dataoff, hash);
 		if (!h)
 			return 0;
 		if (IS_ERR(h))

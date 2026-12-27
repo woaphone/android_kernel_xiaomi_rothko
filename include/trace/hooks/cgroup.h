@@ -13,6 +13,10 @@ struct cgroup_subsys;
 struct cgroup_subsys_state;
 struct task_struct;
 
+DECLARE_RESTRICTED_HOOK(android_rvh_cpuset_fork,
+	TP_PROTO(struct task_struct *p, bool *inherit_cpus),
+	TP_ARGS(p, inherit_cpus), 1);
+
 DECLARE_HOOK(android_vh_cgroup_set_task,
 	TP_PROTO(int ret, struct cgroup *cgrp, struct task_struct *task, bool threadgroup),
 	TP_ARGS(ret, cgrp, task, threadgroup));

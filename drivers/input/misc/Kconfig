@@ -1023,4 +1023,23 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+source "drivers/input/misc/rothko_aw8697/Kconfig"
+
+config ROTHKO_SIH6887_HAPTIC
+	tristate "Rothko SIH6887 haptic controller"
+	depends on I2C && OF
+	select INPUT_FF_MEMLESS
+	select REGMAP_I2C
+	help
+	  Enable the Silicon 6887 haptic controller with the 0809 actuator.
+
+config ROTHKO_FINGERPRINT
+	bool "Xiaomi Rothko Goodix TEE fingerprint controls"
+	depends on OF && PINCTRL && REGULATOR && NET && PM
+	depends on SPI_MT65XX=y
+	help
+	  Exposes the Rothko sensor's regulator, reset, SPI3 clock and IRQ
+	  to the Xiaomi fingerprint HAL. Enrollment and authentication remain
+	  in the vendor TEE stack.
+
 endif

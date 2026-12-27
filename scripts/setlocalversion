@@ -191,6 +191,12 @@ if ! test -e ${objtree}/include/config/auto.conf; then
 	exit 1
 fi
 
+rothko_release=$(sed -n 's/^CONFIG_ROTHKO_KERNEL_RELEASE=//p' "${objtree}/include/config/auto.conf")
+if test -n "$rothko_release"; then
+	echo "$rothko_release"
+	exit 0
+fi
+
 # version string from CONFIG_LOCALVERSION
 config_localversion=$(sed -n 's/^CONFIG_LOCALVERSION=\(.*\)$/\1/p' ${objtree}/include/config/auto.conf)
 
@@ -208,5 +214,15 @@ elif [ "${LOCALVERSION+set}" != "set" ]; then
 	# to an empty string), we don't want to append a plus sign.
 	scm_version="$(scm_version --short)"
 fi
+
+# Map only the reported Rothko release. Keep Kleaf's KMI and SCM suffixes.
+case "${KERNELVERSION}:${file_localversion}" in
+7.3.*:-android18-*)
+	if grep -q '^CONFIG_MTK_ROTHKO_SOCINFO=y$' "${objtree}/include/config/auto.conf"; then
+		KERNELVERSION="6.18.73.${KERNELVERSION#7.3.}"
+		file_localversion="-android14-${file_localversion#-android18-}"
+	fi
+	;;
+esac
 
 echo "${KERNELVERSION}${file_localversion}${config_localversion}${LOCALVERSION}${scm_version}"

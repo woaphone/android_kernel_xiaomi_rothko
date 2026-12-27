@@ -6718,6 +6718,10 @@ struct wiphy {
 
 	int n_radio;
 	const struct wiphy_radio *radio;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+	/* Transport of a persistent wiphy linked to a replaceable bus device. */
+	struct device *transport_dev;
+#endif
 
 	char priv[] __aligned(NETDEV_ALIGN);
 };
@@ -6775,6 +6779,12 @@ static inline void set_wiphy_dev(struct wiphy *wiphy, struct device *dev)
  */
 static inline struct device *wiphy_dev(struct wiphy *wiphy)
 {
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN)
+	struct device *transport = READ_ONCE(wiphy->transport_dev);
+
+	if (transport)
+		return transport;
+#endif
 	return wiphy->dev.parent;
 }
 

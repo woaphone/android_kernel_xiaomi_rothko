@@ -33,6 +33,7 @@
 #ifndef CONFIG_PREEMPT_RT
 #include "lock_events.h"
 #include <trace/hooks/dtask.h>
+#include <linux/rothko_sched.h>
 #include <trace/hooks/rwsem.h>
 
 /*
@@ -432,6 +433,26 @@ struct rwsem_waiter *next_waiter(const struct rw_semaphore *sem,
 		return NULL;
 	return next;
 }
+
+#if defined(CONFIG_ROTHKO_TASK_TURBO) || defined(CONFIG_ROTHKO_METIS)
+bool rothko_rwsem_insert(struct rw_semaphore *sem, struct rwsem_waiter *waiter,
+			 bool (*priority)(struct task_struct *))
+	__must_hold(&sem->wait_lock)
+{
+	struct rwsem_waiter *pos;
+
+	/* The first node is a real waiter and may already own the handoff. */
+	for (pos = sem->first_waiter; pos; pos = next_waiter(sem, pos)) {
+		if (pos->handoff_set || priority(pos->task))
+			continue;
+		list_add_tail(&waiter->list, &pos->list);
+		if (pos == sem->first_waiter)
+			sem->first_waiter = waiter;
+		return true;
+	}
+	return false;
+}
+#endif
 
 static inline void rwsem_clear_curr_donor(struct task_struct *tsk)
 {
@@ -1524,6 +1545,7 @@ static inline void __up_read(struct rw_semaphore *sem)
 		clear_nonspinnable(sem);
 		rwsem_wake(sem);
 	}
+	trace_android_vh_rwsem_lock_released(sem);
 	preempt_enable();
 }
 
@@ -1549,6 +1571,7 @@ static inline void __up_write(struct rw_semaphore *sem)
 		trace_contended_release(sem);
 		rwsem_wake(sem);
 	}
+	trace_android_vh_rwsem_lock_released(sem);
 	preempt_enable();
 }
 

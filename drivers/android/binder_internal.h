@@ -585,6 +585,9 @@ struct binder_transaction {
 	struct binder_priority saved_priority;
 	bool set_priority_called;
 	bool is_nested;
+#ifdef CONFIG_ROTHKO_TASK_TURBO
+	bool turbo_inherited;
+#endif
 	kuid_t  sender_euid;
 	ktime_t start_time;
 	struct list_head fd_fixups;

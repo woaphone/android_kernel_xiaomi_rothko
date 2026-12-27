@@ -209,6 +209,16 @@ static int gpio_shared_of_traverse(struct device_node *curr)
 				continue;
 
 			/*
+			 * Rothko's stock DT describes both N12 panel options and
+			 * alternate touch bindings on the same physical lines.
+			 * Keep direct requests on its SoC GPIOs: only the selected
+			 * panel/touch binds, and the amps share reset explicitly.
+			 */
+			if (IS_ENABLED(CONFIG_DRM_ROTHKO_N12) &&
+			    of_device_is_compatible(np, "mediatek,mt6989-pinctrl"))
+				continue;
+
+			/*
 			 * We support 1, 2 and 3 cell GPIO bindings in the
 			 * kernel currently. There's only one old MIPS dts that
 			 * has a one-cell binding but there's no associated

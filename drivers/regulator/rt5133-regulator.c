@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/slab.h>
 
 #define RT5133_REG_CHIP_INFO		0x00
 #define RT5133_REG_RST_CTRL		0x06
@@ -540,9 +541,53 @@ static int rt5133_parse_dt(struct rt5133_priv *priv)
 				  RT5133_PGBSHDN_ALL_MASK, val);
 }
 
+/*
+ * Xiaomi DT uses uppercase regulator names while upstream uses lowercase.
+ * Adjust a per-device descriptor copy only for available uppercase nodes.
+ */
+static void rt5133_match_regulator_nodes(struct device_node *np,
+					 struct regulator_desc *regulators)
+{
+	static const char * const names[] = {
+		[RT5133_REGULATOR_BASE] = "BASE",
+		[RT5133_REGULATOR_LDO1] = "LDO1",
+		[RT5133_REGULATOR_LDO2] = "LDO2",
+		[RT5133_REGULATOR_LDO3] = "LDO3",
+		[RT5133_REGULATOR_LDO4] = "LDO4",
+		[RT5133_REGULATOR_LDO5] = "LDO5",
+		[RT5133_REGULATOR_LDO6] = "LDO6",
+		[RT5133_REGULATOR_LDO7] = "LDO7",
+		[RT5133_REGULATOR_LDO8] = "LDO8",
+	};
+	struct device_node *regulators_node, *child;
+	const char *match;
+	int i;
+
+	regulators_node = of_get_child_by_name(np, "regulators");
+	if (!regulators_node)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		child = of_get_child_by_name(regulators_node, names[i]);
+		if (!child)
+			continue;
+
+		if (of_device_is_available(child) &&
+		    (!of_property_present(child, "regulator-compatible") ||
+		     (!of_property_read_string(child, "regulator-compatible", &match) &&
+		      !strcmp(match, names[i]))))
+			regulators[i].of_match = names[i];
+
+		of_node_put(child);
+	}
+
+	of_node_put(regulators_node);
+}
+
 static int rt5133_probe(struct i2c_client *i2c)
 {
 	struct rt5133_priv *priv;
+	struct regulator_desc *regulators;
 	struct regulator_config config = {0};
 	int i, ret;
 
@@ -553,10 +598,19 @@ static int rt5133_probe(struct i2c_client *i2c)
 	priv->dev = &i2c->dev;
 	crc8_populate_msb(priv->crc8_tbls, RT5133_CRC8_POLYNOMIAL);
 
+	/*
+	 * The board DT lists the three GPIO consumers as suppliers of this
+	 * chip's own LDO1, so the enable GPIO can still be claimed busy while
+	 * the dependency graph is being resolved. Treat that as non-fatal and
+	 * continue: without the regulators nothing that waits on LDO1 binds.
+	 */
 	priv->enable_gpio = devm_gpiod_get_optional(&i2c->dev, "enable",
 						    GPIOD_OUT_HIGH);
-	if (IS_ERR(priv->enable_gpio))
-		dev_err(&i2c->dev, "Failed to request HWEN gpio, check if default en=high\n");
+	if (IS_ERR(priv->enable_gpio)) {
+		dev_warn(&i2c->dev, "Failed to request HWEN GPIO (%ld), check if default en=high\n",
+			 PTR_ERR(priv->enable_gpio));
+		priv->enable_gpio = NULL;
+	}
 
 	priv->regmap = devm_regmap_init(&i2c->dev, &rt5133_regmap_bus, priv,
 					&rt5133_regmap_config);
@@ -581,9 +635,18 @@ static int rt5133_probe(struct i2c_client *i2c)
 	config.driver_data = priv;
 	config.regmap = priv->regmap;
 
+	/* Preserve the shared const table for other RT5133 instances. */
+	regulators = devm_kmemdup(&i2c->dev, priv->cdata->regulators,
+				  sizeof(*regulators) * RT5133_REGULATOR_MAX,
+				  GFP_KERNEL);
+	if (!regulators)
+		return -ENOMEM;
+
+	rt5133_match_regulator_nodes(i2c->dev.of_node, regulators);
+
 	for (i = 0; i < RT5133_REGULATOR_MAX; i++) {
 		priv->rdev[i] = devm_regulator_register(&i2c->dev,
-							priv->cdata->regulators + i,
+							&regulators[i],
 							&config);
 		if (IS_ERR(priv->rdev[i])) {
 			dev_err(&i2c->dev,

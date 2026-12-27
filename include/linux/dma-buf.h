@@ -22,6 +22,7 @@
 #include <linux/fs.h>
 #include <linux/dma-fence.h>
 #include <linux/wait.h>
+#include <linux/android_kabi.h>
 #include <linux/pci-p2pdma.h>
 
 struct device;
@@ -362,6 +363,13 @@ struct dma_buf_ops {
  *
  * Device DMA access is handled by the separate &struct dma_buf_attachment.
  */
+#ifdef CONFIG_DMABUF_SYSFS_STATS
+struct dma_buf_sysfs_entry {
+	struct kobject kobj;
+	struct dma_buf *dmabuf;
+};
+#endif
+
 struct dma_buf {
 	/**
 	 * @size:
@@ -500,6 +508,20 @@ struct dma_buf {
 
 		__poll_t active;
 	} cb_in, cb_out;
+	/**
+	 * @nr_task_refs:
+	 *
+	 * The number of tasks that reference this buffer. For calculating PSS.
+	 */
+	atomic64_t nr_task_refs;
+
+#ifdef CONFIG_DMABUF_SYSFS_STATS
+	/* Reserve slot 2 for mtk_system_heap.c (stores dmabuf inode no.). */
+	ANDROID_KABI_USE(1, struct dma_buf_sysfs_entry *sysfs_entry);
+#else
+	ANDROID_KABI_RESERVE(1);
+#endif
+	ANDROID_KABI_RESERVE(2);
 };
 
 /**

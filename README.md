@@ -1,3 +1,26 @@
+# Redmi K70 至尊版 · Linux 7.3 · Android 18 ACK
+
+设备为 **rothko / MT6989 / 4 KiB**。板级适配来自已开机的 7.3.6 v12，使用内置 KernelSU 32776。真实内核版本以 Makefile 和构建记录为准。为兼容现有 ROM，7.3.6 的内核发布串以 `6.18.73.6-android14-0-` 开头。安装脚本最低要求 API 34，Android 14–17 各版 ROM 的兼容性仍需分别验证。
+
+[GitHub Actions 构建与上游更新](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/build-7.3.yml) · [预发布下载](https://github.com/woaphone/android_kernel_xiaomi_rothko/releases) · [Google ACK](https://android.googlesource.com/kernel/common/+/refs/heads/android18-7.3-lts)
+
+## 构建与更新
+
+- 在 Actions 选择 **Rothko 7.3 构建与上游更新**，使用默认分支运行。工作流从 `android18-7.3-kg0` 读取内核源码。上游无变化时，手动运行构建当前基线，生成 AK3、中文说明和 SHA-256，并上传预发布版。
+- 每小时第 37 分钟检查 Google `android18-7.3-lts`。仅接受 7.3、KMI 0 且历史连续的更新。上游有变化时，将差异同步到 `rolling-7.3`，编译与验包成功后向本分支提交 PR。已有 PR 时暂停，失败后等待新版本或手动重试。合并时请保留提交历史。
+- 内核编译步骤上限 270 分钟，构建任务上限 345 分钟。编译采用 `rothko_pmsg_ksu_v33_defconfigs`，保留 11 项固件。7.3 使用随源码提供的 KernelSU，不跟随 6.18 的每日六版本矩阵。
+
+## 适配范围
+
+- 保留板级时钟门控、Mali SLC、N12 高刷、pstore、调度和双泵快充适配。
+- 修复预加载 APU 的挂接状态、ADSP 消息与工作队列标志。仅跳过缺少匹配 ADC 选择器且未被温区引用的 NTC6 节点。
+- MM-SMMU 在固件确认取电后处理组合中断，避免把空中断计入风暴。实机仍偶有取电失败，原厂样本也出现过同类日志。
+- Gamma 按串行化的 LUT 状态切换 SRAM。v12 开机复核中未再看到此前的两类 Gamma 错误。
+
+本地 v12 的 Build ID 为 `8fa8e16f38e497ebb9c811bbd75e1daab40a6fa2`。每次云端构建单独记录 Build ID，尚需实机验证。仅适用于 Redmi K70 至尊版，刷入前请备份与当前 ROM 匹配的原厂 boot 并确认恢复方法。
+
+---
+
 # How do I submit patches to Android Common Kernels
 
 1. BEST: Make all of your changes to upstream Linux. If appropriate, backport to the stable releases.

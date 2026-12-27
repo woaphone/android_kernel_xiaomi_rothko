@@ -2298,6 +2298,281 @@ void selinux_policy_commit(struct selinux_load_state *load_state)
 	selinux_notify_policy_change(seqno);
 }
 
+static void rothko_extend_pq_thermal_policy(struct policydb *policy)
+{
+	struct type_datum *source, *target;
+	struct class_datum *file_class;
+	struct avtab_key key = { .specified = AVTAB_ALLOWED };
+	struct avtab_node *rule;
+	u32 read_perm, open_perm, read_open;
+
+	source = symtab_search(&policy->p_types, "mtk_hal_pq");
+	target = symtab_search(&policy->p_types, "sysfs_therm");
+	file_class = symtab_search(&policy->p_classes, "file");
+	if (!source || !target || !file_class)
+		return;
+
+	key.source_type = source->value;
+	key.target_type = target->value;
+	key.target_class = file_class->value;
+	read_perm = string_to_av_perm(policy, key.target_class, "read");
+	open_perm = string_to_av_perm(policy, key.target_class, "open");
+	if (!read_perm || !open_perm)
+		return;
+
+	read_open = read_perm | open_perm;
+	rule = avtab_search_node(&policy->te_avtab, &key);
+	if (rule && (rule->datum.u.data & read_open) == read_open)
+		rule->datum.u.data |= string_to_av_perm(policy, key.target_class,
+						     "getattr");
+}
+
+static int rothko_allow_nfc_chip_name(struct policydb *policy, size_t *len)
+{
+	static const char * const domains[] = {
+		"secure_element", "hal_secure_element_default",
+		"nfc", "vendor_hal_nfc",
+	};
+	struct avtab_key key = { .specified = AVTAB_ALLOWED };
+	struct avtab_datum datum = {};
+	struct type_datum *source, *target;
+	struct class_datum *file_class;
+	struct avtab_node *rule;
+	int i;
+
+	target = symtab_search(&policy->p_types, "sysfs_nfc_power_writable");
+	file_class = symtab_search(&policy->p_classes, "file");
+	if (!target || !file_class)
+		return 0;
+
+	key.target_type = target->value;
+	key.target_class = file_class->value;
+	datum.u.data = string_to_av_perm(policy, key.target_class, "read") |
+		       string_to_av_perm(policy, key.target_class, "open") |
+		       string_to_av_perm(policy, key.target_class, "getattr");
+
+	for (i = 0; i < ARRAY_SIZE(domains); i++) {
+		source = symtab_search(&policy->p_types, domains[i]);
+		if (!source)
+			continue;
+		key.source_type = source->value;
+		rule = avtab_search_node(&policy->te_avtab, &key);
+		if (rule)
+			rule->datum.u.data |= datum.u.data;
+		else {
+			if (!avtab_insert_nonunique(&policy->te_avtab, &key, &datum))
+				return -ENOMEM;
+			/* avtab_write_item(): four key fields and one access vector. */
+			*len += 4 * sizeof(__le16) + sizeof(__le32);
+		}
+	}
+
+	return 0;
+}
+
+static int rothko_allow_haptic_f0(struct policydb *policy, size_t *len)
+{
+	struct avtab_key key = { .specified = AVTAB_ALLOWED };
+	struct avtab_datum datum = {};
+	struct type_datum *source, *target;
+	struct class_datum *file_class;
+	struct avtab_node *rule;
+
+	source = symtab_search(&policy->p_types, "mtk_hal_audio");
+	target = symtab_search(&policy->p_types, "sysfs_vibrator");
+	file_class = symtab_search(&policy->p_classes, "file");
+	if (!source || !target || !file_class)
+		return 0;
+
+	key.source_type = source->value;
+	key.target_type = target->value;
+	key.target_class = file_class->value;
+	datum.u.data = string_to_av_perm(policy, key.target_class, "read") |
+		       string_to_av_perm(policy, key.target_class, "open") |
+		       string_to_av_perm(policy, key.target_class, "getattr");
+
+	rule = avtab_search_node(&policy->te_avtab, &key);
+	if (rule) {
+		rule->datum.u.data |= datum.u.data;
+	} else {
+		if (!avtab_insert_nonunique(&policy->te_avtab, &key, &datum))
+			return -ENOMEM;
+		*len += 4 * sizeof(__le16) + sizeof(__le32);
+	}
+
+	return 0;
+}
+
+struct rothko_av_rule {
+	const char *source;
+	const char *target;
+	const char *tclass;
+	const char *const *perms;
+	u16 specified;
+};
+
+static int rothko_apply_av_rules(struct policydb *policy, size_t *len,
+				 const struct rothko_av_rule *rules,
+				 size_t count)
+{
+	size_t i, j;
+
+	for (i = 0; i < count; i++) {
+		const struct rothko_av_rule *r = &rules[i];
+		struct avtab_key key = { .specified = r->specified };
+		struct avtab_datum datum = {};
+		struct type_datum *source, *target;
+		struct class_datum *tclass;
+		struct avtab_node *node;
+		u32 mask = 0;
+
+		source = symtab_search(&policy->p_types, r->source);
+		target = symtab_search(&policy->p_types, r->target);
+		tclass = symtab_search(&policy->p_classes, r->tclass);
+		if (!source || !target || !tclass)
+			continue;
+
+		key.source_type = source->value;
+		key.target_type = target->value;
+		key.target_class = tclass->value;
+
+		for (j = 0; r->perms[j]; j++)
+			mask |= string_to_av_perm(policy, key.target_class,
+						  r->perms[j]);
+		if (!mask)
+			continue;
+
+		node = avtab_search_node(&policy->te_avtab, &key);
+		if (r->specified == AVTAB_AUDITDENY) {
+			if (node) {
+				node->datum.u.data &= ~mask;
+			} else {
+				datum.u.data = ~mask;
+				if (!avtab_insert_nonunique(&policy->te_avtab,
+							    &key, &datum))
+					return -ENOMEM;
+				*len += 4 * sizeof(__le16) + sizeof(__le32);
+			}
+		} else {
+			if (node) {
+				node->datum.u.data |= mask;
+			} else {
+				datum.u.data = mask;
+				if (!avtab_insert_nonunique(&policy->te_avtab,
+							    &key, &datum))
+					return -ENOMEM;
+				*len += 4 * sizeof(__le16) + sizeof(__le32);
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int rothko_apply_a17_compat_policy(struct policydb *policy, size_t *len)
+{
+	static const char *const bootprof_perms[] = {
+		"write", "open", "getattr", "setattr", "append", "lock", "map", NULL
+	};
+	static const char *const dir_search_perms[] = {
+		"search", "getattr", "open", "read", NULL
+	};
+	static const char *const file_rw_perms[] = {
+		"read", "write", "open", "getattr", NULL
+	};
+	static const char *const file_ro_perms[] = {
+		"read", "open", "getattr", NULL
+	};
+	static const char *const chr_rw_perms[] = {
+		"read", "write", NULL
+	};
+	static const char *const chr_getattr_perms[] = {
+		"getattr", NULL
+	};
+	static const char *const chr_ioctl_rw_perms[] = {
+		"read", "write", "open", "ioctl", "getattr", NULL
+	};
+	static const char *const file_watch_perms[] = {
+		"watch", NULL
+	};
+	static const char *const sock_getopt_perms[] = {
+		"getopt", "setopt", NULL
+	};
+	static const char *const io_uring_allowed_perms[] = {
+		"allowed", NULL
+	};
+	static const char *const fowner_perms[] = {
+		"fowner", NULL
+	};
+	static const char *const firmware_load_perms[] = {
+		"firmware_load", NULL
+	};
+	static const struct rothko_av_rule rules[] = {
+		{ "init", "proc_bootprof", "file", bootprof_perms, AVTAB_ALLOWED },
+		{ "vold", "sysfs_memory", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "vold", "sysfs_memory", "file", file_rw_perms, AVTAB_ALLOWED },
+		{ "fsck", "sysfs_memory", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "fsck", "sysfs_memory", "file", file_ro_perms, AVTAB_ALLOWED },
+		{ "ccci_mdinit", "sysfs_memory", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "ccci_mdinit", "sysfs_memory", "file", file_ro_perms, AVTAB_ALLOWED },
+		{ "mi_thermald", "vendor_sysfs_displayfeature", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "mi_thermald", "vendor_sysfs_displayfeature", "file", file_ro_perms, AVTAB_ALLOWED },
+		{ "mi_thermald", "sysfs_thermal_sram", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "mi_thermald", "sysfs_thermal_sram", "file", file_ro_perms, AVTAB_ALLOWED },
+		{ "vendor_init", "migt_dev", "chr_file", chr_getattr_perms, AVTAB_ALLOWED },
+		{ "appdomain", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "radio", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "bluetooth", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "priv_app", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "nfc", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "gmscore_app", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "permissioncontroller_app", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "em_app", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "updater", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "network_stack", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "shared_relro", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "secure_element", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "shell", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "traceur_app", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "rkpdapp", "migt_dev", "chr_file", chr_ioctl_rw_perms, AVTAB_ALLOWED },
+		{ "miuibooster", "sysfs_therm", "file", file_watch_perms, AVTAB_ALLOWED },
+		{ "millet", "millet", "netlink_socket", sock_getopt_perms, AVTAB_ALLOWED },
+		{ "artd", "artd", "io_uring", io_uring_allowed_perms, AVTAB_ALLOWED },
+		{ "system_perf_init", "proc_swappiness", "file", file_rw_perms, AVTAB_ALLOWED },
+		{ "magt", "sysfs_cpu_map", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "magt", "sysfs_cpu_map", "file", file_ro_perms, AVTAB_ALLOWED },
+		{ "system_suspend", "sysfs_batteryinfo", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "system_suspend", "sysfs_batteryinfo", "file", file_ro_perms, AVTAB_ALLOWED },
+		{ "system_server", "sysfs_batteryinfo", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "system_server", "sysfs_batteryinfo", "file", file_ro_perms, AVTAB_ALLOWED },
+		{ "system_server", "sysfs_usb_supply", "dir", dir_search_perms, AVTAB_ALLOWED },
+		{ "system_server", "sysfs_usb_supply", "file", file_ro_perms, AVTAB_ALLOWED },
+		{ "graphicsengine", "proc_ged", "file", file_ro_perms, AVTAB_ALLOWED },
+		/*
+		 * Linux 6.18 added SYSTEM__FIRMWARE_LOAD checks on READING_FIRMWARE
+		 * that stock 6.1 vendor sepolicy does not grant for /odm/firmware
+		 * files labeled vendor_file (e.g. NT72335 VIS fastboot/maincode).
+		 */
+		{ "kernel", "vendor_file", "system", firmware_load_perms, AVTAB_ALLOWED },
+		{ "netutils_wrapper", "ccci_device", "chr_file", chr_rw_perms, AVTAB_AUDITDENY },
+		{ "netutils_wrapper", "ccci_vts_device", "chr_file", chr_rw_perms, AVTAB_AUDITDENY },
+		{ "netutils_wrapper", "ccci_wifi_proxy_device", "chr_file", chr_rw_perms, AVTAB_AUDITDENY },
+		{ "netutils_wrapper", "gsm0710muxd_device", "chr_file", chr_rw_perms, AVTAB_AUDITDENY },
+		{ "cameraserver", "cameraserver", "capability", fowner_perms, AVTAB_AUDITDENY },
+	};
+
+	/*
+	 * Stock Android 14 vendor policy (v34.0) defines legacy nlmsg_read/nlmsg_write
+	 * for vendor domains (rild/ipsec_mon) without netlink_xperm allowx rules,
+	 * whereas Android 17 plat_sepolicy enables POLICYDB_CAP_NETLINK_XPERM.
+	 * Stock 6.1 kernel did not implement netlink_xperm and fell back to the
+	 * legacy nlmsg_read/nlmsg_write check; mirror that for 34.0 vendor compat.
+	 */
+	ebitmap_set_bit(&policy->policycaps, POLICYDB_CAP_NETLINK_XPERM, 0);
+
+	return rothko_apply_av_rules(policy, len, rules, ARRAY_SIZE(rules));
+}
+
 /**
  * security_load_policy - Load a security policy configuration.
  * @data: binary policy data
@@ -2331,6 +2606,26 @@ int security_load_policy(void *data, size_t len,
 	rc = policydb_read(&newpolicy->policydb, fp);
 	if (rc)
 		goto err_sidtab;
+
+	if (IS_ENABLED(CONFIG_SECURITY_SELINUX_ROTHKO_COMPAT)) {
+		rothko_extend_pq_thermal_policy(&newpolicy->policydb);
+		rc = rothko_apply_a17_compat_policy(&newpolicy->policydb, &len);
+		if (rc)
+			goto err_policydb;
+	}
+
+	if (IS_ENABLED(CONFIG_ROTHKO_THN31_NFC)) {
+		rc = rothko_allow_nfc_chip_name(&newpolicy->policydb, &len);
+		if (rc)
+			goto err_policydb;
+	}
+
+	if (IS_ENABLED(CONFIG_ROTHKO_SIH6887_HAPTIC) ||
+	    IS_ENABLED(CONFIG_ROTHKO_AW8697_HAPTIC)) {
+		rc = rothko_allow_haptic_f0(&newpolicy->policydb, &len);
+		if (rc)
+			goto err_policydb;
+	}
 
 	newpolicy->policydb.len = len;
 	rc = selinux_set_mapping(&newpolicy->policydb, secclass_map,
@@ -2752,6 +3047,115 @@ out:
 	return rc;
 }
 
+static bool rothko_wakeup_id(const char *suffix)
+{
+	size_t digits = strspn(suffix, "0123456789");
+
+	return digits && (!suffix[digits] || suffix[digits] == '/');
+}
+
+static bool rothko_wakeup_path(const char *path)
+{
+	static const char * const wakeup_prefixes[] = {
+		"/devices/virtual/gpsmdl-nmea/gpsmdl-nmea/wakeup",
+		"/devices/virtual/gpsmdl-scpts/gpsmdl-scpts/wakeup",
+		"/devices/platform/1cc04000.spmi/spmi-0/0-04/mtk-pmic-keys/wakeup/wakeup",
+		"/devices/platform/soc/14000000.dispsys-config/wakeup/wakeup",
+		"/devices/virtual/gpsmdl-agent/gpsmdl-agent/wakeup",
+		"/devices/virtual/gpsmdl-aolts/gpsmdl-aolts/wakeup",
+		"/devices/virtual/gpsmdl-corr/gpsmdl-corr/wakeup",
+		"/devices/virtual/gpsmdl-dsp0/gpsmdl-dsp0/wakeup",
+		"/devices/virtual/gpsmdl-dsp1/gpsmdl-dsp1/wakeup",
+		"/devices/virtual/gpsmdl-gdlog/gpsmdl-gdlog/wakeup",
+		"/devices/virtual/gpsmdl-gdlog2/gpsmdl-gdlog2/wakeup",
+		"/devices/virtual/gpsmdl-lppm/gpsmdl-lppm/wakeup",
+		"/devices/virtual/gpsmdl-mcufn/gpsmdl-mcufn/wakeup",
+		"/devices/virtual/gpsmdl-mcusys/gpsmdl-mcusys/wakeup",
+		"/devices/virtual/gpsmdl-meas/gpsmdl-meas/wakeup",
+		"/devices/virtual/gpsmdl-mnl/gpsmdl-mnl/wakeup",
+		"/devices/virtual/gpsmdl-mpelog/gpsmdl-mpelog/wakeup",
+		"/devices/virtual/gpsmdl-mpelog2/gpsmdl-mpelog2/wakeup",
+		"/devices/virtual/gpsmdl-mpets/gpsmdl-mpets/wakeup",
+		"/devices/virtual/gpsmdl-pmtk/gpsmdl-pmtk/wakeup",
+	};
+	static const char alarmtimer_prefix[] =
+		"/devices/platform/1cc04000.spmi/spmi-0/0-09/mt6685-rtc/rtc/rtc0/alarmtimer.";
+	size_t index, prefix_len, digits;
+	const char *suffix;
+
+	for (index = 0; index < ARRAY_SIZE(wakeup_prefixes); index++) {
+		prefix_len = str_has_prefix(path, wakeup_prefixes[index]);
+		if (prefix_len)
+			return rothko_wakeup_id(path + prefix_len);
+	}
+
+	suffix = strstr(path, "/wakeup/wakeup");
+	if (suffix && rothko_wakeup_id(suffix + sizeof("/wakeup/wakeup") - 1))
+		return true;
+
+	prefix_len = str_has_prefix(path, alarmtimer_prefix);
+	if (!prefix_len)
+		return false;
+
+	suffix = path + prefix_len;
+	digits = strspn(suffix, "0123456789");
+	if (!digits)
+		return false;
+
+	suffix += digits;
+	prefix_len = str_has_prefix(suffix, ".auto/wakeup/wakeup");
+	return prefix_len && rothko_wakeup_id(suffix + prefix_len);
+}
+
+static struct ocontext *rothko_wakeup_context(struct policydb *policy,
+					     struct genfs *genfs, u16 sclass)
+{
+	struct type_datum *wakeup_type;
+	struct ocontext *entry;
+
+	wakeup_type = symtab_search(&policy->p_types, "sysfs_wakeup");
+	if (!wakeup_type)
+		return NULL;
+
+	for (entry = genfs->head; entry; entry = entry->next) {
+		if ((!entry->v.sclass || entry->v.sclass == sclass) &&
+		    entry->context[0].type == wakeup_type->value &&
+		    !strcmp(entry->u.name, "/devices/virtual/wakeup/wakeup"))
+			return entry;
+	}
+
+	return NULL;
+}
+
+static bool rothko_sysfs_path_ends_with(const char *path, const char *suffix)
+{
+	size_t len = strlen(path);
+	size_t suffix_len = strlen(suffix);
+
+	return len >= suffix_len && !strcmp(path + len - suffix_len, suffix);
+}
+
+static struct ocontext *rothko_genfs_type_context(struct policydb *policy,
+						  struct genfs *genfs,
+						  u16 sclass,
+						  const char *type_name)
+{
+	struct type_datum *target_type;
+	struct ocontext *entry;
+
+	target_type = symtab_search(&policy->p_types, type_name);
+	if (!target_type)
+		return NULL;
+
+	for (entry = genfs->head; entry; entry = entry->next) {
+		if ((!entry->v.sclass || entry->v.sclass == sclass) &&
+		    entry->context[0].type == target_type->value)
+			return entry;
+	}
+
+	return NULL;
+}
+
 /**
  * __security_genfs_sid - Helper to obtain a SID for a file in a filesystem
  * @policy: policy
@@ -2814,6 +3218,61 @@ static inline int __security_genfs_sid(struct selinux_policy *policy,
 
 	if (!c)
 		return -ENOENT;
+
+	if (IS_ENABLED(CONFIG_SECURITY_SELINUX_ROTHKO_COMPAT) &&
+	    !strcmp(fstype, "sysfs") &&
+	    (!strcmp(c->u.name, "/") || !strcmp(c->u.name, "/*"))) {
+		struct ocontext *relocated = NULL;
+
+		if (rothko_wakeup_path(path)) {
+			relocated = rothko_wakeup_context(policydb, genfs,
+							  sclass);
+		} else if (str_has_prefix(path, "/devices/platform/")) {
+			if (strstr(path, "/power_supply/") ||
+			    rothko_sysfs_path_ends_with(path, "/power_supply"))
+				relocated = rothko_genfs_type_context(policydb,
+					genfs, sclass, "sysfs_batteryinfo");
+			else if (strstr(path, "/typec/") ||
+				 rothko_sysfs_path_ends_with(path, "/typec"))
+				relocated = rothko_genfs_type_context(policydb,
+					genfs, sclass, "sysfs_typec");
+		}
+
+		if (relocated)
+			c = relocated;
+	}
+
+	/* Preserve device policy labels for the relocated vendor interfaces. */
+	if (orig_sclass == SECCLASS_FILE && !strcmp(fstype, "sysfs") &&
+	    (!strcmp(c->u.name, "/") || !strcmp(c->u.name, "/*"))) {
+		const char *reference = NULL;
+		struct ocontext *entry;
+
+		if (IS_ENABLED(CONFIG_ROTHKO_THN31_NFC) &&
+		    rothko_sysfs_path_ends_with(path,
+			"/11d01000.i2c/i2c-3/3-0028/misc/tms_nfc/chip_name"))
+			reference = "/devices/platform/nfc-power/nfc_power";
+		else if (IS_ENABLED(CONFIG_ROTHKO_SIH6887_HAPTIC) &&
+			 strstr(path, "/11d00000.i2c/i2c-") &&
+			 (rothko_sysfs_path_ends_with(path,
+				"-006b/custom_wave") ||
+			  rothko_sysfs_path_ends_with(path,
+				"-006b/f0_value")))
+			reference = "/devices/platform/vibrator@0/leds/vibrator";
+		else if (IS_ENABLED(CONFIG_ROTHKO_AW8697_HAPTIC) &&
+			 strstr(path, "/11d00000.i2c/i2c-") &&
+			 (rothko_sysfs_path_ends_with(path, "-005a/custom_wave") ||
+			  rothko_sysfs_path_ends_with(path, "-005a/f0_value")))
+			reference = "/devices/platform/vibrator@0/leds/vibrator";
+		if (reference) {
+			for (entry = genfs->head; entry; entry = entry->next) {
+				if (!strcmp(entry->u.name, reference)) {
+					c = entry;
+					break;
+				}
+			}
+		}
+	}
 
 	return ocontext_to_sid(sidtab, c, 0, sid);
 }

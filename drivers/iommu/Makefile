@@ -39,3 +39,5 @@ obj-$(CONFIG_APPLE_DART) += apple-dart.o
 obj-$(CONFIG_PKVM_PVIOMMU) += pkvm-pviommu.o
 obj-$(CONFIG_VSI_IOMMU) += vsi-iommu.o
 obj-$(CONFIG_IOMMU_DEBUG_PAGEALLOC) += iommu-debug-pagealloc.o
+obj-$(CONFIG_PKVM_PVIOMMU) += pkvm-pviommu.o
+obj-$(CONFIG_DEVICE_MODULES_ARM_SMMU_V3) += mt6989/

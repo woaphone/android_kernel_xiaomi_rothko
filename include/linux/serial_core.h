@@ -602,6 +602,8 @@ struct uart_port {
 	struct gpio_desc	*rs485_rx_during_tx_gpio; /* Output GPIO that sets the state of RS485 RX during TX */
 	struct serial_iso7816   iso7816;
 	void			*private_data;		/* generic platform data pointer */
+	bool			tx_dma_fault;
+	bool			tx_dma_shutdown;
 };
 
 /*
@@ -1152,7 +1154,8 @@ int uart_resume_port(struct uart_driver *reg, struct uart_port *port);
 static inline int uart_tx_stopped(struct uart_port *port)
 {
 	struct tty_struct *tty = port->state->port.tty;
-	if ((tty && tty->flow.stopped) || port->hw_stopped)
+	if ((tty && tty->flow.stopped) || port->hw_stopped ||
+	    port->tx_dma_fault || port->tx_dma_shutdown)
 		return 1;
 	return 0;
 }

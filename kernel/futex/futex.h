@@ -269,7 +269,8 @@ DEFINE_CLASS(private_hash, struct futex_private_hash *,
  *
  * Return 1 if two futex_keys are equal, 0 otherwise.
  */
-static inline int futex_match(union futex_key *key1, union futex_key *key2)
+static inline int futex_match(const union futex_key *key1,
+			      const union futex_key *key2)
 {
 	return (key1 && key2
 		&& key1->both.word == key2->both.word

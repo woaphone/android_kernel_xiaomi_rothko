@@ -162,6 +162,15 @@ static struct platform_device *of_platform_device_create_pdata(
 	    of_node_test_and_set_flag(np, OF_POPULATED))
 		return NULL;
 
+	/* MT6989 has a separate LARB7 interrupt node at the controller address. */
+	if (!bus_id && IS_ENABLED(CONFIG_DRM_ROTHKO_N12) &&
+	    of_machine_is_compatible("mediatek,MT6989") &&
+	    of_device_is_compatible(np, "mediatek,smi_larb7") &&
+	    np->parent && np->parent->parent == of_root &&
+	    of_node_name_eq(np->parent, "soc") &&
+	    !strcmp(of_node_full_name(np), "smi-larb7@17010000"))
+		bus_id = "soc:17010000.smi-larb7";
+
 	dev = of_device_alloc(np, bus_id, parent);
 	if (!dev)
 		goto err_clear_flag;

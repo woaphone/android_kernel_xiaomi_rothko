@@ -1,0 +1,2 @@
+# KernelSU built-in with SELinux hiding feature enabled (upstream dc48a9d7 / 32776).
+CONFIG_KSU=y
