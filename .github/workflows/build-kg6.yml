@@ -1,35 +1,25 @@
-name: Rothko Android 17 · 6.18 KG6
-run-name: KG6 · ${{ inputs.profile }} · ${{ inputs.ack_ref }}
+name: Rothko 6.18 每日构建
+run-name: Rothko 6.18 · ${{ github.event_name == 'schedule' && '每日全构建' || inputs.target }}
 
 on:
+  schedule:
+    # 04:00 Asia/Shanghai (UTC+8)
+    - cron: '0 20 * * *'
   workflow_dispatch:
     inputs:
-      profile:
+      target:
         type: choice
-        description: KG6 profile
-        options: [all, noksu, kernelsu, sukisu]
+        description: 构建版本（all 构建全部六个版本）
+        required: true
         default: all
-        required: true
-      ack_ref:
-        type: string
-        description: Android 17 ACK branch
-        default: android17-6.18-lts
-        required: true
-      ksu_ref:
-        type: string
-        description: KernelSU branch
-        default: main
-        required: true
-      sukisu_ref:
-        type: string
-        description: SukiSU-Nova branch
-        default: main
-        required: true
-      package_ak3:
-        type: boolean
-        description: Build an AnyKernel3 package with an API 37 guard
-        default: true
-        required: true
+        options:
+          - all
+          - android14-11-noksu
+          - android14-11-ksu
+          - android14-11-sukisu
+          - android17-6-noksu
+          - android17-6-ksu
+          - android17-6-sukisu
 
 permissions:
   contents: read
@@ -39,6 +29,9 @@ defaults:
     shell: bash
 
 env:
+  ACK_REF: android17-6.18-lts
+  KSU_REF: main
+  SUKISU_REF: main
   ACK_URL: https://android.googlesource.com/kernel/common
   MANIFEST_URL: https://android.googlesource.com/kernel/manifest
   MANIFEST_BRANCH: common-android17-6.18-lts
@@ -53,7 +46,7 @@ jobs:
   resolve:
     runs-on: ubuntu-24.04
     outputs:
-      profiles: ${{ steps.refs.outputs.profiles }}
+      builds: ${{ steps.refs.outputs.builds }}
       board_sha: ${{ steps.refs.outputs.board_sha }}
       sukisu_sha: ${{ steps.refs.outputs.sukisu_sha }}
       ack_sha: ${{ steps.refs.outputs.ack_sha }}
@@ -64,18 +57,16 @@ jobs:
       - name: Resolve all upstream refs
         id: refs
         env:
-          PROFILE: ${{ inputs.profile }}
-          ACK_INPUT: ${{ inputs.ack_ref }}
-          KSU_INPUT: ${{ inputs.ksu_ref }}
-          SUKISU_INPUT: ${{ inputs.sukisu_ref }}
+          TARGET: ${{ inputs.target || 'all' }}
         run: |
           set -euo pipefail
-          case "$PROFILE" in
-            all) profiles='["noksu","kernelsu","sukisu"]' ;;
-            noksu|kernelsu|sukisu) profiles=$(jq -cn --arg profile "$PROFILE" '[$profile]') ;;
-            *) echo "::error::Unsupported profile: $PROFILE"; exit 1 ;;
-          esac
-          echo "profiles=$profiles" >> "$GITHUB_OUTPUT"
+          builds=$(jq -cne --arg target "$TARGET" '
+            [ ["android14-11", "android17-6"][] as $release
+              | ["noksu", "ksu", "sukisu"][] as $profile
+              | select($target == "all" or $target == ($release + "-" + $profile))
+              | {release: $release, profile: $profile} ]
+            | select(length > 0)')
+          echo "builds=$builds" >> "$GITHUB_OUTPUT"
 
           resolve_head() {
             local key=$1 url=$2 ref=$3 sha
@@ -89,29 +80,28 @@ jobs:
           repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
           resolve_head board_sha "$repo_url" android17-6.18-kg6
           resolve_head sukisu_sha "$repo_url" android17-6.18-kg6-sukisu
-          resolve_head ack_sha "$ACK_URL" "$ACK_INPUT"
-          resolve_head ksu_sha "$KSU_URL" "$KSU_INPUT"
-          resolve_head sukisu_upstream_sha "$SUKISU_URL" "$SUKISU_INPUT"
+          resolve_head ack_sha "$ACK_URL" "$ACK_REF"
+          resolve_head ksu_sha "$KSU_URL" "$KSU_REF"
+          resolve_head sukisu_upstream_sha "$SUKISU_URL" "$SUKISU_REF"
           resolve_head manifest_sha "$MANIFEST_URL" "$MANIFEST_BRANCH"
 
   build:
     needs: resolve
-    name: KG6 · ${{ matrix.profile }}
+    name: 6.18 · ${{ matrix.release }} · ${{ matrix.profile }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        profile: ${{ fromJSON(needs.resolve.outputs.profiles) }}
+        include: ${{ fromJSON(needs.resolve.outputs.builds) }}
     env:
+      RELEASE: ${{ matrix.release }}
       PROFILE: ${{ matrix.profile }}
       BOARD_REF: ${{ matrix.profile == 'sukisu' && 'android17-6.18-kg6-sukisu' || 'android17-6.18-kg6' }}
       FIRMWARE_REF: ${{ needs.resolve.outputs.board_sha }}
       BOARD_SHA: ${{ matrix.profile == 'sukisu' && needs.resolve.outputs.sukisu_sha || needs.resolve.outputs.board_sha }}
       ACK_SHA: ${{ needs.resolve.outputs.ack_sha }}
-      KSU_REF: ${{ inputs.ksu_ref }}
       KSU_SHA: ${{ needs.resolve.outputs.ksu_sha }}
-      SUKISU_REF: ${{ inputs.sukisu_ref }}
       SUKISU_SHA: ${{ needs.resolve.outputs.sukisu_upstream_sha }}
       MANIFEST_SHA: ${{ needs.resolve.outputs.manifest_sha }}
       OUTPUT: ${{ github.workspace }}/artifacts
@@ -258,22 +248,42 @@ jobs:
           grep -Fx 'PATCHLEVEL = 18' Makefile
           grep -Fx 'KMI_GENERATION=6' build.config.constants
 
-      - name: Synchronize one root implementation
+      - name: Select the board configuration and release string
         working-directory: kleaf/common
-        env:
-          KSU_URL: ${{ env.KSU_URL }}
-          SUKISU_URL: ${{ env.SUKISU_URL }}
         run: |
           set -euo pipefail
-          sed -i 's/^CONFIG_ROTHKO_KERNEL_RELEASE=""$/CONFIG_ROTHKO_KERNEL_RELEASE="-android17-6-g{GIT_SHA}-rain.buyaowole-woaphone-4k"/' arch/arm64/configs/rothko_165_rekernel_android17_defconfig
-          case "$PROFILE" in
-            noksu) defconfig=rothko_noksu_android17_defconfigs ;;
-            kernelsu) defconfig=rothko_nogz_vhe_n12_165_rekernel_android17_defconfigs ;;
-            sukisu) defconfig=rothko_sukisu_android17_defconfigs ;;
+          case "$RELEASE-$PROFILE" in
+            android14-11-noksu)  defconfig=rothko_noksu_v33_defconfigs ;;
+            android14-11-ksu)    defconfig=rothko_pmsg_ksu_v33_defconfigs ;;
+            android14-11-sukisu) defconfig=rothko_sukisu_v33_defconfigs ;;
+            android17-6-noksu)   defconfig=rothko_noksu_android17_defconfigs ;;
+            android17-6-ksu)     defconfig=rothko_nogz_vhe_n12_165_rekernel_android17_defconfigs ;;
+            android17-6-sukisu)  defconfig=rothko_sukisu_android17_defconfigs ;;
+            *) exit 1 ;;
           esac
-          echo "DEFCONFIG=$defconfig" >> "$GITHUB_ENV"
 
-          if [[ "$PROFILE" == kernelsu ]]; then
+          # Both ROM profiles use the 6.18 ACK. Select the matching board fragment.
+          if [[ "$RELEASE" == android14-11 ]]; then
+            fragment=arch/arm64/configs/rothko_165_rekernel_defconfig
+            min_api=34
+          else
+            fragment=arch/arm64/configs/rothko_165_rekernel_android17_defconfig
+            min_api=37
+          fi
+          suffix="-$RELEASE-g{GIT_SHA}-rain.buyaowole-woaphone-4k"
+          sed -i "s/^CONFIG_ROTHKO_KERNEL_RELEASE=.*/CONFIG_ROTHKO_KERNEL_RELEASE=\"$suffix\"/" "$fragment"
+          grep -Fx "CONFIG_ROTHKO_KERNEL_RELEASE=\"$suffix\"" "$fragment"
+          {
+            echo "DEFCONFIG=$defconfig"
+            echo "RELEASE_SUFFIX=$suffix"
+            echo "MIN_API=$min_api"
+          } >> "$GITHUB_ENV"
+
+      - name: Synchronize one root implementation
+        working-directory: kleaf/common
+        run: |
+          set -euo pipefail
+          if [[ "$PROFILE" == ksu ]]; then
             git clone --depth=1 --branch "$KSU_REF" "$KSU_URL" "$RUNNER_TEMP/kernelsu"
             test "$(git -C "$RUNNER_TEMP/kernelsu" rev-parse HEAD)" = "$KSU_SHA"
             test -f "$RUNNER_TEMP/kernelsu/kernel/Kconfig"
@@ -295,7 +305,7 @@ jobs:
             test ! -e fs/nomount
           fi
 
-      - name: Build KG6
+      - name: Build Linux 6.18
         working-directory: kleaf
         run: |
           set -euo pipefail
@@ -318,7 +328,7 @@ jobs:
               if grep -Eq '^CONFIG_(KPM|KSU_MANUAL_SU|NOMOUNT)=y' "$dist/.config"; then exit 1; fi
               if rg -q ' (kernelsu_init|nomount_init|sukisu_kpm_bridge)$' "$dist/System.map"; then exit 1; fi
               ;;
-            kernelsu)
+            ksu)
               grep -Fx 'CONFIG_KSU=y' "$dist/.config"
               if grep -Eq '^CONFIG_(KPM|NOMOUNT|KSU_MANUAL_SU)=[ym]' "$dist/.config"; then exit 1; fi
               rg -q ' kernelsu_init$' "$dist/System.map"
@@ -358,11 +368,14 @@ jobs:
           if [[ "$PROFILE" == sukisu ]]; then
             grep -Fx 'kernel/fs/nomount/nomount.ko' "$dist/modules.builtin"
           fi
-          grep -Fx 'CONFIG_ROTHKO_KERNEL_RELEASE="-android17-6-g{GIT_SHA}-rain.buyaowole-woaphone-4k"' "$dist/.config"
-          grep -aoE 'Linux version 6\.18\.[0-9]+-android17-6-g'"${BOARD_SHA:0:12}"'-rain.buyaowole-woaphone-4k' "$dist/Image" | tee "$OUTPUT/release.txt"
+          grep -Fx "CONFIG_ROTHKO_KERNEL_RELEASE=\"$RELEASE_SUFFIX\"" "$dist/.config"
+          sublevel=$(awk '$1 == "SUBLEVEL" {print $3; exit}' Makefile)
+          version="6.18.$sublevel-$RELEASE-g${BOARD_SHA:0:12}-rain.buyaowole-woaphone-4k"
+          grep -aFq "Linux version $version " "$dist/Image"
+          echo "$version" | tee "$OUTPUT/release.txt"
+          echo "KERNEL_RELEASE=$version" >> "$GITHUB_ENV"
 
       - name: Package AnyKernel3
-        if: ${{ inputs.package_ak3 }}
         working-directory: kleaf
         run: |
           set -euo pipefail
@@ -370,7 +383,7 @@ jobs:
           git -C "$RUNNER_TEMP/AnyKernel3" fetch --depth=1 origin "$AK3_SHA"
           git -C "$RUNNER_TEMP/AnyKernel3" checkout --detach "$AK3_SHA"
 
-          package="$OUTPUT/rothko-$PROFILE-AK3.zip"
+          package="$OUTPUT/rothko-$KERNEL_RELEASE-$PROFILE-AK3.zip"
           stage="$RUNNER_TEMP/ak3-stage"
           mkdir -p "$stage"
           cp "$OUTPUT/dist/Image.lz4" "$stage/Image.lz4"
@@ -386,7 +399,7 @@ jobs:
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
           properties() { '
-          kernel.string=rothko KG6 Android17-6.18 profile
+          kernel.string=rothko @VERSION@ @PROFILE@
           do.devicecheck=1
           device.name1=rothko
           do.modules=0
@@ -406,8 +419,8 @@ jobs:
           case "$api_level" in
             ""|*[!0-9]*) abort "Unable to read Android API level. Aborting..." ;;
           esac
-          if [ "$api_level" -lt 37 ]; then
-            abort "Android17 AK3 requires system API >= 37 (detected $api_level). Aborting..."
+          if [ "$api_level" -lt @MIN_API@ ]; then
+            abort "@RELEASE@ AK3 requires system API >= @MIN_API@ (detected $api_level). Aborting..."
           fi
 
           case "${BLOCK##*/}" in
@@ -418,6 +431,10 @@ jobs:
           split_boot
           flash_boot
           AK3
+          sed -i -e "s/@VERSION@/$KERNEL_RELEASE/g" -e "s/@PROFILE@/$PROFILE/g" \
+            -e "s/@RELEASE@/$RELEASE/g" -e "s/@MIN_API@/$MIN_API/g" "$stage/anykernel.sh"
+          sh -n "$stage/anykernel.sh"
+          grep -F 'if [ "$api_level" -lt '"$MIN_API"' ]; then' "$stage/anykernel.sh"
 
           (
             cd "$stage"
@@ -434,7 +451,10 @@ jobs:
         run: |
           set -euo pipefail
           {
+            echo "release=$KERNEL_RELEASE"
+            echo "min_api=$MIN_API"
             echo "profile=$PROFILE"
+            echo "ack_ref=$ACK_REF"
             echo "board_sha=$BOARD_SHA"
             echo "ack_sha=$ACK_SHA"
             echo "manifest_ref=$MANIFEST_BRANCH"
@@ -450,9 +470,9 @@ jobs:
           cd "$OUTPUT"
           find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
           sha256sum -c SHA256SUMS
-          echo "ARTIFACT=rothko-kg6-$PROFILE-${BOARD_SHA:0:12}-${ACK_SHA:0:12}-${KSU_SHA:0:12}-${SUKISU_SHA:0:12}" >> "$GITHUB_ENV"
+          echo "ARTIFACT=rothko-6.18-$RELEASE-$PROFILE-${BOARD_SHA:0:12}-${ACK_SHA:0:12}-${KSU_SHA:0:12}-${SUKISU_SHA:0:12}" >> "$GITHUB_ENV"
 
-      - name: Upload KG6 artifacts
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           include-hidden-files: true

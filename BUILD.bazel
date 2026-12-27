@@ -3705,6 +3705,18 @@ filegroup(
     ],
 )
 
+# Android 14 compatibility profile without built-in KernelSU.
+filegroup(
+    name = "rothko_noksu_v33_defconfigs",
+    srcs = [
+        "arch/arm64/configs/rothko_nogz_hcrx_test_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_defconfig",
+        "arch/arm64/configs/rothko_nogz_vhe_n12_power_defconfig",
+        "arch/arm64/configs/rothko_165_rekernel_defconfig",
+        "arch/arm64/configs/rothko_noksu_android17_defconfig",
+    ],
+)
+
 # Full Android17 board profile without built-in KernelSU.
 filegroup(
     name = "rothko_noksu_android17_defconfigs",
