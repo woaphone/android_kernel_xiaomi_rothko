@@ -47,8 +47,9 @@ env:
   MANIFEST_BRANCH: common-${{ inputs.ack_ref }}
   KSU_URL: https://github.com/tiann/KernelSU.git
   SUKISU_URL: https://github.com/SukiSU-Nova/SukiSU-Nova.git
-  AK3_URL: https://github.com/osm0sis/AnyKernel3.git
+  AK3_ARCHIVE: https://codeload.github.com/osm0sis/AnyKernel3/tar.gz
   AK3_SHA: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+  AK3_ARM64_SHA: cc7d2cee9b1b4298f6ab8666eb4486dea342748c
 
 jobs:
   kernel:
@@ -217,21 +218,28 @@ jobs:
         working-directory: kleaf
         run: |
           set -euo pipefail
-          git clone --depth=1 "$AK3_URL" "$RUNNER_TEMP/AnyKernel3"
-          git -C "$RUNNER_TEMP/AnyKernel3" fetch --depth=1 origin "$AK3_SHA"
-          git -C "$RUNNER_TEMP/AnyKernel3" checkout --detach "$AK3_SHA"
+          template="$RUNNER_TEMP/ak3-template"
+          arm64_tools="$RUNNER_TEMP/ak3-arm64"
+          mkdir -p "$template" "$arm64_tools"
+          curl -fsSL --retry 3 "$AK3_ARCHIVE/$AK3_SHA" -o "$template/source.tar.gz"
+          curl -fsSL --retry 3 "$AK3_ARCHIVE/$AK3_ARM64_SHA" -o "$arm64_tools/source.tar.gz"
+          tar -xzf "$template/source.tar.gz" -C "$template" --strip-components=1
+          tar -xzf "$arm64_tools/source.tar.gz" -C "$arm64_tools" --strip-components=1
 
           package="$OUTPUT/rothko-$ACK_VERSION-$RELEASE-${BOARD_SHA:0:12}-$PROFILE-AK3.zip"
           stage="$RUNNER_TEMP/ak3-stage"
           mkdir -p "$stage"
           cp "$OUTPUT/dist/Image.lz4" "$stage/Image.lz4"
-          cp "$RUNNER_TEMP/AnyKernel3/LICENSE" "$stage/LICENSE"
-          cp -a "$RUNNER_TEMP/AnyKernel3/tools" "$stage/tools"
-          mkdir -p "$stage/META-INF/com/google/android"
-          cp "$RUNNER_TEMP/AnyKernel3/META-INF/com/google/android/update-binary" \
-            "$stage/META-INF/com/google/android/update-binary"
-          cp "$RUNNER_TEMP/AnyKernel3/META-INF/com/google/android/updater-script" \
-            "$stage/META-INF/com/google/android/updater-script"
+          cp "$template/LICENSE" "$stage/LICENSE"
+          mkdir -p "$stage/tools" "$stage/META-INF/com/google/android"
+          install -m 0755 "$template/tools/ak3-core.sh" "$stage/tools/"
+          # The default template ships 32-bit ARM tools. Use the pinned arm64-tools revision.
+          for tool in busybox fec httools_static lptools_static magiskboot magiskpolicy snapshotupdater_static; do
+            LC_ALL=C readelf -h "$arm64_tools/$tool" | grep -E 'Machine:[[:space:]]+AArch64$'
+            install -m 0755 "$arm64_tools/$tool" "$stage/tools/"
+          done
+          cp "$template/META-INF/com/google/android/"{update-binary,updater-script} \
+            "$stage/META-INF/com/google/android/"
 
           cat > "$stage/anykernel.sh" <<'AK3'
           ### AnyKernel3 Ramdisk Mod Script
@@ -277,6 +285,7 @@ jobs:
             cd "$stage"
             zip -q -D -r9 "$package" anykernel.sh Image.lz4 LICENSE META-INF tools
           )
+          test "$(unzip -Z -1 "$package" | wc -l)" -eq 13
           unzip -tq "$package"
           unzip -p "$package" Image.lz4 | lz4 -qd -c | cmp - "$OUTPUT/dist/Image"
 
@@ -300,6 +309,8 @@ jobs:
           kernelsu_sha=$KSU_SHA
           sukisu_sha=$SUKISU_SHA
           defconfig=$DEFCONFIG
+          ak3_template_sha=$AK3_SHA
+          ak3_arm64_tools_sha=$AK3_ARM64_SHA
           EOF
           cat > notes.md <<EOF
           ## Redmi K70 至尊版 · Linux $ACK_VERSION · $PROFILE · $ROOT_VERSION

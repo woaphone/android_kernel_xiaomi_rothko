@@ -33,7 +33,10 @@
 
 - [每日构建](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/build-kg6.yml) 按北京时间 04:00 排程。手动运行时在默认分支选择 `all` 或单个目标。单项任务上限 345 分钟，其中编译步骤上限 270 分钟。GitHub 可能延迟调度。
 - 6.18 与 7.3 共用 Kleaf 编译和 AK3 打包流程。按选择的目标锁定板级源码、ACK 和所需的 Root 提交，按提交号直接下载。校验通过的包进入同一条中文预发布记录，列出构建时间、ACK、Root 版本和 Build ID。缺包项可在构建记录里查看原因。构建标签用于固定源码，是否有可下载的包以 Releases 为准。
-- [上游检查](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/rolling-kg6.yml) 每小时第 17 分钟检查 `android17-6.18-lts`。新版本在 `rolling` 上验证 Android 17 NoKSU，成功后向 KG6 提 PR，等待人工合并。失败后等下一版或手动重试。SukiSU 分支在每日构建时应用上游差异，不随此 PR 改写。
+- [6.18 上游更新](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/rolling-kg6.yml) 每小时第 17 分钟检查 `android17-6.18-lts`。候选提交先推到 `rolling`，再用 Android 17 NoKSU 编译和打包。SukiSU 分支在每日构建时应用上游差异。
+- [7.3 构建与上游更新](https://github.com/woaphone/android_kernel_xiaomi_rothko/actions/workflows/build-7.3.yml) 每小时第 37 分钟检查 `android18-7.3-lts`。候选提交先推到 `rolling-7.3`，再用板载 KernelSU 的 `android14-0` 配置编译和打包。手动运行且没有新 ACK 时，照常构建 7.3 基线并发布预发行版。
+- 两个系列都只为当前分支上通过构建的候选提交开 PR，目标分别是 `android17-6.18-kg6` 和 `android18-7.3-kg0`，合并由人工审核。构建失败会保留候选和 Actions 日志，等待新 ACK 或手动重试。待审核期间保持 PR 对应提交不变。分支历史分叉时暂停同步，保留原提交供人工处理。
+- 两个系列的 AK3 都使用固定版本的 ARM64 工具，包含 BusyBox 和 magiskboot。旧 ZIP 需要用新构建的包替换。
 
 ### 本轮设备修复
 

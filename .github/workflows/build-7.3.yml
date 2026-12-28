@@ -32,6 +32,7 @@ jobs:
       pull-requests: read
     outputs:
       start: ${{ steps.refs.outputs.start }}
+      base: ${{ steps.refs.outputs.base }}
       ack: ${{ steps.refs.outputs.ack }}
       update: ${{ steps.refs.outputs.update }}
     steps:
@@ -72,7 +73,7 @@ jobs:
             fi
           fi
 
-          printf '%s\n' "start=$start" "ack=$ack" "update=$update" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "start=$start" "base=$base" "ack=$ack" "update=$update" >> "$GITHUB_OUTPUT"
 
   prepare:
     needs: plan
@@ -92,6 +93,7 @@ jobs:
         name: 只同步 Android 18 的 7.3 KG0 增量
         env:
           ACK: ${{ needs.plan.outputs.ack }}
+          UPDATE: ${{ needs.plan.outputs.update }}
         run: |
           set -euo pipefail
           prior=$(cat .rothko-ack)
@@ -108,8 +110,12 @@ jobs:
               commit -m "rothko: update KG0 to ACK $version (${ACK:0:12})" -m "$ACK_REF $prior..$ACK"
             git push origin "HEAD:refs/heads/$ROLL"
           fi
-          echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          candidate=$(git rev-parse HEAD)
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ $UPDATE == true ]]; then
+            echo "候选 [$version · ${candidate:0:12}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$candidate) 已保留在 \`$ROLL\`。构建失败时保持此提交，日志见本次运行。" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   build:
     needs: [plan, prepare]
@@ -122,37 +128,68 @@ jobs:
       board_sha: ${{ needs.prepare.outputs.candidate }}
       ack_sha: ${{ needs.plan.outputs.ack }}
 
-  finish:
+  propose:
     needs: [plan, prepare, build]
+    if: success() && needs.build.result == 'success' && needs.plan.outputs.update == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
-      actions: read
-      contents: write
+      contents: read
       pull-requests: write
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.prepare.outputs.version }}
       CANDIDATE: ${{ needs.prepare.outputs.candidate }}
-      UPDATE: ${{ needs.plan.outputs.update }}
+      ACK: ${{ needs.plan.outputs.ack }}
+      BASE_SHA: ${{ needs.plan.outputs.base }}
+    steps:
+      - name: 仅为已验证的 rolling-7.3 提交创建 PR
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          tip=$(gh api "$repo/git/ref/heads/$ROLL" --jq .object.sha)
+          base=$(gh api "$repo/git/ref/heads/$BASE" --jq .object.sha)
+          if [[ $tip != "$CANDIDATE" || $base != "$BASE_SHA" ]]; then
+            echo "分支在构建期间已更新。测试包仍可下载，本次不创建 PR，请重新检查上游。" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat > notes.md <<EOF
+          将 $ACK_REF 的 KG0 更新同步到 $BASE，等待人工审核。
+
+          - ACK [$VERSION · ${ACK:0:12}]($ACK_URL/+/$ACK)
+          - 已验证的源码 [$CANDIDATE]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$CANDIDATE)
+          - Android 14 系列的 KernelSU 配置编译及 AK3 打包通过，尚未实机验证。[构建记录和测试包]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+
+          请使用普通合并保留 rolling-7.3 的提交历史，合并后保留该分支。
+          EOF
+          gh api "$repo/pulls" --method POST -f base="$BASE" -f head="$ROLL" \
+            -f title="[7.3] 同步 Android 18 ACK $VERSION · ${ACK:0:12}" \
+            -f body="$(cat notes.md)" --jq .html_url | tee -a "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [plan, prepare, build]
+    if: success() && needs.plan.outputs.update == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
     steps:
       - uses: actions/download-artifact@v7
         with:
           name: rothko-7.3-ksu
-      - name: 上游更新提 PR，当前基线手动构建发布预发行版
+      - name: 发布手动构建的基线预发行版
         run: |
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
           echo "[构建记录与测试包]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" >> notes.md
-          if [[ $UPDATE == true ]]; then
-            echo '请使用普通合并保留更新分支的提交历史。' >> notes.md
-            gh api "$repo/pulls" --method POST -f base="$BASE" -f head="$ROLL" \
-              -f title="[7.3] 同步 Android 18 ACK $VERSION" -f body="$(cat notes.md)" --jq .html_url
-          else
-            date_cn=$(TZ=Asia/Shanghai date +%F)
-            tag="rothko-7.3-$date_cn-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$CANDIDATE" --silent
-            gh release create "$tag" ./*-AK3.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
-              --verify-tag --title "红米 K70 至尊版 · $VERSION · KernelSU · $date_cn" \
-              --notes-file notes.md --prerelease --latest=false
-          fi
+          date_cn=$(TZ=Asia/Shanghai date +%F)
+          tag="rothko-7.3-$date_cn-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$CANDIDATE" --silent
+          gh release create "$tag" ./*-AK3.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "红米 K70 至尊版 · $VERSION · KernelSU · $date_cn" \
+            --notes-file notes.md --prerelease --latest=false

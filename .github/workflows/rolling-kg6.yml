@@ -19,6 +19,7 @@ defaults:
 
 env:
   BASE: android17-6.18-kg6
+  ROLL: rolling
   ACK_URL: https://android.googlesource.com/kernel/common
   ACK_REF: android17-6.18-lts
 
@@ -32,6 +33,7 @@ jobs:
       pull-requests: read
     outputs:
       start: ${{ steps.plan.outputs.start }}
+      base: ${{ steps.plan.outputs.base }}
       ack: ${{ steps.plan.outputs.ack }}
     steps:
       - name: 检查上游与待审核的 PR
@@ -45,33 +47,30 @@ jobs:
             exit 0
           }
           repo="repos/$GITHUB_REPOSITORY"
-          prs=$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:rolling" --jq 'length')
-          [[ $prs == 0 ]] || wait_for_update 'rolling 已有待审核的 PR，保留已验证的提交。'
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          marker() { gh api "$repo/contents/.rothko-ack?ref=$1" --jq .content | base64 -d; }
+          base=$(gh api "$repo/git/ref/heads/$BASE" --jq .object.sha)
           ack=$(git ls-remote --exit-code --heads "$ACK_URL" "refs/heads/$ACK_REF" | cut -f1)
-          tip=$(gh api "$repo/git/ref/heads/rolling" --jq .object.sha)
-          marker() {
-            gh api "$repo/contents/.rothko-ack?ref=$1" --jq .content | base64 --decode
-          }
-          base_ack=$(marker "$GITHUB_SHA")
-          previous=$(marker "$tip")
-          echo "KG6 $base_ack · rolling $previous · ACK $ack" >> "$GITHUB_STEP_SUMMARY"
+          base_ack=$(marker "$base")
+          echo "KG6 $base_ack · ACK $ack" >> "$GITHUB_STEP_SUMMARY"
           [[ $ack != "$base_ack" ]] || wait_for_update '默认分支已是当前 ACK，无需编译。'
-          if [[ $ack == "$previous" && $GITHUB_EVENT_NAME == schedule && $GITHUB_RUN_ATTEMPT == 1 ]]; then
-            wait_for_update '此 ACK 已进入 rolling，等待下一版或手动重试。'
-          fi
-          start=$GITHUB_SHA
-          if [[ $tip != "$GITHUB_SHA" ]]; then
-            status=$(gh api "$repo/compare/$GITHUB_SHA...$tip?per_page=1" --jq .status)
+          prs=$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$ROLL" --jq 'length')
+          [[ $prs == 0 ]] || wait_for_update 'rolling 已有待审核的 PR，保留已验证的提交。'
+          tip=$(git ls-remote --heads "$remote" "refs/heads/$ROLL" | cut -f1)
+          start=$base
+          if [[ -n $tip && $tip != "$base" ]]; then
+            status=$(gh api "$repo/compare/$base...$tip?per_page=1" --jq .status)
             case "$status" in
               ahead) start=$tip ;;
-              behind) start=$GITHUB_SHA ;;
+              behind) start=$base ;;
               *) echo '::error::rolling 与默认分支已分叉，请人工处理。不会强推。'; exit 1 ;;
             esac
           fi
-          {
-            echo "start=$start"
-            echo "ack=$ack"
-          } >> "$GITHUB_OUTPUT"
+          if [[ $start != "$base" && $GITHUB_EVENT_NAME == schedule && $GITHUB_RUN_ATTEMPT == 1 ]]; then
+            previous=$(marker "$start")
+            [[ $ack != "$previous" ]] || wait_for_update '此 ACK 已进入 rolling，等待下一版或手动重试。'
+          fi
+          printf '%s\n' "start=$start" "base=$base" "ack=$ack" >> "$GITHUB_OUTPUT"
 
   prepare:
     needs: check
@@ -106,10 +105,12 @@ jobs:
             git diff --cached --stat
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               commit -m "rothko: update KG6 to ACK $version (${ACK:0:12})" -m "$ACK_REF $prior..$ACK"
-            git push origin HEAD:refs/heads/rolling
+            git push origin "HEAD:refs/heads/$ROLL"
           fi
-          echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          candidate=$(git rev-parse HEAD)
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "候选 [$version · ${candidate:0:12}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$candidate) 已保留在 \`$ROLL\`。构建失败时保持此提交，日志见本次运行。" >> "$GITHUB_STEP_SUMMARY"
 
   verify:
     needs: [check, prepare]
@@ -135,9 +136,16 @@ jobs:
           CANDIDATE: ${{ needs.prepare.outputs.candidate }}
           VERSION: ${{ needs.prepare.outputs.version }}
           ACK: ${{ needs.check.outputs.ack }}
+          BASE_SHA: ${{ needs.check.outputs.base }}
         run: |
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
+          tip=$(gh api "$repo/git/ref/heads/$ROLL" --jq .object.sha)
+          base=$(gh api "$repo/git/ref/heads/$BASE" --jq .object.sha)
+          if [[ $tip != "$CANDIDATE" || $base != "$BASE_SHA" ]]; then
+            echo "分支在构建期间已更新。测试包仍可下载，本次不创建 PR，请重新检查上游。" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           cat > notes.md <<EOF
           将 $ACK_REF 的 KG6 更新同步到 $BASE，等待人工审核。
 
@@ -148,6 +156,6 @@ jobs:
 
           请使用普通合并保留 rolling 的提交历史，合并后保留该分支。
           EOF
-          gh api "$repo/pulls" --method POST -f base="$BASE" -f head=rolling \
+          gh api "$repo/pulls" --method POST -f base="$BASE" -f head="$ROLL" \
             -f title="[KG6] 同步 Android 17 ACK $VERSION · ${ACK:0:12}" \
             -f body="$(cat notes.md)" --jq .html_url | tee -a "$GITHUB_STEP_SUMMARY"
