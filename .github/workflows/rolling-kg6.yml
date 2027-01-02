@@ -3,7 +3,7 @@ run-name: KG6 · 检查 android17-6.18-lts → rolling
 
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -96,7 +96,23 @@ jobs:
           prior=$(cat .rothko-ack)
           if [[ $prior != "$ACK" ]]; then
             git fetch --no-tags --depth=1 "$ACK_URL" "$prior" "$ACK"
-            git diff --binary --no-renames "$prior" "$ACK" -- . ':!.github' ':!.rothko-ack' ':!.gitmodules' | git apply --index --allow-empty
+            git diff --binary --no-renames "$prior" "$ACK" -- . ':!.github' ':!.rothko-ack' ':!.gitmodules' > /tmp/ack.patch
+            if ! git apply --index --allow-empty /tmp/ack.patch; then
+              echo "Direct git apply failed; retrying with --3way..." >> "$GITHUB_STEP_SUMMARY"
+              git reset --hard HEAD
+              if ! git apply --3way --index --allow-empty /tmp/ack.patch; then
+                {
+                  echo "### 上游 ACK 同步冲突（需要人工解决）"
+                  echo "- prior: \`$prior\`"
+                  echo "- target: \`$ACK\`"
+                  echo "- 冲突文件:"
+                  git diff --name-only --diff-filter=U | sed 's/^/  - /'
+                } | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "::warning::ACK $ACK 与当前分支存在合并冲突，已记录冲突文件到 Summary。"
+                git reset --hard HEAD
+                exit 0
+              fi
+            fi
             printf '%s\n' "$ACK" > .rothko-ack
             git add -- .rothko-ack
           fi
