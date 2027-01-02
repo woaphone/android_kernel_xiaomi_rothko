@@ -157,28 +157,26 @@
 /* CCF */
 #if !IS_ENABLED(CONFIG_MTK_LEGACY) && IS_ENABLED(CONFIG_COMMON_CLK) /*CCF*/
 #include <linux/clk.h>
-struct DPE_CLK_STRUCT {
-	struct clk *CLK_TOP_DPE_SEL;
-	struct clk *CLK_CAM_MAIN_CON_0;
-	struct clk *CLK_CAM_MRAW_CON_0;
-	struct clk *CLK_CAM_DPE_CON_0;
-	struct clk *CLK_CAM_LARBX;
-	struct clk *CLK_CAM_GALS;
-	struct clk *CLK_CAM_CAMTG;
-	struct clk *CLK_CAM_MRAW0;
-	struct clk *CLK_CAM_MRAW1;
-	struct clk *CLK_CAM_MRAW2;
-	struct clk *CLK_CAM_MRAW3;
-	struct clk *CLK_CAM_PDA0;
-	struct clk *CLK_CAM_PDA1;
-	struct clk *IPE_LARB19;
-	struct clk *CLK_CAMSYS_DPE;
-	struct clk *CLK_CAMSYS_FUS;
-	struct clk *CLK_CAMSYS_DHZE;
-	struct clk *CLK_CAMSYS_CLAS;
+static struct clk_bulk_data dpe_clks[] = {
+	{ .id = "CLK_TOP_DPE_SEL" },
+	{ .id = "CLK_CAM_MAIN_CON_0" },
+	{ .id = "CLK_CAM_MRAW_CON_0" },
+	{ .id = "CLK_CAM_DPE_CON_0" },
+	{ .id = "CLK_CAM_LARBX" },
+	{ .id = "CLK_CAM_GALS" },
+	{ .id = "CLK_CAM_CAMTG" },
+	{ .id = "CLK_CAM_MRAW0" },
+	{ .id = "CLK_CAM_MRAW1" },
+	{ .id = "CLK_CAM_MRAW2" },
+	{ .id = "CLK_CAM_MRAW3" },
+	{ .id = "CLK_CAM_PDA0" },
+	{ .id = "CLK_CAM_PDA1" },
+	{ .id = "IPE_LARB19" },
+	{ .id = "CLK_CAMSYS_DPE" },
+	{ .id = "CLK_CAMSYS_FUS" },
+	{ .id = "CLK_CAMSYS_DHZE" },
+	{ .id = "CLK_CAMSYS_CLAS" },
 };
-
-struct DPE_CLK_STRUCT dpe_clk;
 #endif
 
 #ifndef MTRUE
@@ -5976,149 +5974,62 @@ static signed int DPE_Dump_kernelReg(struct DPE_Config_V2 *cfg)
 #endif
 
 #if !IS_ENABLED(CONFIG_MTK_LEGACY) && IS_ENABLED(CONFIG_COMMON_CLK) /*CCF*/
-static inline void DPE_Prepare_Enable_ccf_clock(void)
+static void DPE_Disable_Unprepare_ccf_clock(int enabled)
 {
-	int ret;
-
-	LOG_INF("DPE_Prepare_Enable_ccf_clock_star\n");
-	mtk_mmdvfs_enable_vcp(true, VCP_PWR_USR_CAM);
-
-	if (pm_runtime_get_sync(gdev))
-		LOG_INF("pm_runtime_get_sync fail\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_TOP_DPE_SEL);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_TOP_DPE_SEL clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_MAIN_CON_0);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_MAIN_CON_0 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_MRAW_CON_0);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_MRAW_CON_0 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_DPE_CON_0);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_DPE_CON_0 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_LARBX);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_LARBX clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_GALS);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_GALS clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_CAMTG);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_CAMTG clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_MRAW0);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_MRAW0 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_MRAW1);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_MRAW1 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_MRAW2);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_MRAW2 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_MRAW3);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_MRAW3 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_PDA0);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_PDA0 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAM_PDA1);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAM_PDA1 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.IPE_LARB19);
-	if (ret)
-		LOG_INF("cannot prepare and enable IPE_LARB19 clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAMSYS_DPE);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAMSYS_DPE clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAMSYS_FUS);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAMSYS_FUS clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAMSYS_DHZE);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAMSYS_DHZE clock\n");
-
-	ret = clk_prepare_enable(dpe_clk.CLK_CAMSYS_CLAS);
-	if (ret)
-		LOG_INF("cannot prepare and enable CLK_CAMSYS_CLAS clock\n");
-
-
-LOG_INF("DPE_Prepare_Enable_ccf_clock_end\n");
-
-}
-static inline void DPE_Disable_Unprepare_ccf_clock(void)
-{
-
-	clk_disable_unprepare(dpe_clk.CLK_CAMSYS_CLAS);
-	clk_disable_unprepare(dpe_clk.CLK_CAMSYS_DHZE);
-	clk_disable_unprepare(dpe_clk.CLK_CAMSYS_FUS);
-	clk_disable_unprepare(dpe_clk.CLK_CAMSYS_DPE);
-	clk_disable_unprepare(dpe_clk.IPE_LARB19);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_PDA1);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_PDA0);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_MRAW3);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_MRAW2);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_MRAW1);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_MRAW0);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_CAMTG);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_GALS);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_LARBX);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_DPE_CON_0);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_MRAW_CON_0);
-	clk_disable_unprepare(dpe_clk.CLK_CAM_MAIN_CON_0);
-	clk_disable_unprepare(dpe_clk.CLK_TOP_DPE_SEL);
-
+	while (enabled > 0)
+		clk_disable_unprepare(dpe_clks[--enabled].clk);
 	pm_runtime_put_sync(gdev);
-
 	mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_CAM);
-	LOG_INF("Disable_Unprepare_ccf_clock end\n");
+}
+
+static int DPE_Prepare_Enable_ccf_clock(void)
+{
+	int i, ret;
+
+	ret = mtk_mmdvfs_enable_vcp(true, VCP_PWR_USR_CAM);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_resume_and_get(gdev);
+	if (ret < 0) {
+		mtk_mmdvfs_enable_vcp(false, VCP_PWR_USR_CAM);
+		return ret;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(dpe_clks); i++) {
+		ret = clk_prepare_enable(dpe_clks[i].clk);
+		if (ret) {
+			dev_err(gdev, "failed to enable %s: %d\n", dpe_clks[i].id, ret);
+			DPE_Disable_Unprepare_ccf_clock(i);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 #endif
 /**************************************************************
  *
  **************************************************************/
-static void DPE_EnableClock(bool En)
+static int DPE_EnableClock(bool En)
 {
-
 #if defined(EP_NO_CLKMGR)
 	unsigned int setReg;
 #endif
-#if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
 	int ret = 0;
-#endif
-	if (g_isshutdown) {
-		LOG_INF("%s : system is shutdown: %d", __func__, g_isshutdown);
-		return;
-	}
 
-	if (En) {		/* Enable clock. */
- /* LOG_DBG("clock enbled. g_u4EnableClockCount: %d.", g_u4EnableClockCount); */
-		//mutex_lock(&gDpeMutex);	//!
-		spin_lock(&(DPEInfo.SpinLockDPE));
-		switch (g_u4EnableClockCount) {
-		case 0:
-			spin_unlock(&(DPEInfo.SpinLockDPE));
+	lockdep_assert_held(&MutexDPERef);
+	if (g_isshutdown)
+		return -ESHUTDOWN;
+
+	if (En) {
+		if (!g_u4EnableClockCount) {
 #if !IS_ENABLED(CONFIG_MTK_LEGACY) && IS_ENABLED(CONFIG_COMMON_CLK) /*CCF*/
 #ifndef EP_NO_CLKMGR
 			LOG_INF("[Debug]DPE_EnClock CLK OPEN");
-			DPE_Prepare_Enable_ccf_clock();
-			//mutex_unlock(&gDpeMutex);//!
+			ret = DPE_Prepare_Enable_ccf_clock();
+			if (ret)
+				return ret;
 #else
 			/* Enable clock by hardcode:
 			 * 1. CAMSYS_CG_CLR (0x1A000008) = 0xffffffff;
@@ -6138,39 +6049,22 @@ static void DPE_EnableClock(bool En)
 			/* enable_clock(MT_CG_IMAGE_FD, "CAMERA"); */
 			enable_clock(MT_CG_IMAGE_LARB2_SMI, "CAMERA");
 #endif
-			spin_lock(&(DPEInfo.SpinLockDPE));
-			g_u4EnableClockCount++;
-			spin_unlock(&(DPEInfo.SpinLockDPE));
-			break;
-		default:
-			g_u4EnableClockCount++;
-			spin_unlock(&(DPEInfo.SpinLockDPE));
-			//mutex_unlock(&gDpeMutex);
-			break;
-		}
 #if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
-		spin_lock(&(DPEInfo.SpinLockDPE));
-		if (g_u4EnableClockCount == 1) {
-			spin_unlock(&(DPEInfo.SpinLockDPE));
-			ret = m4u_control_iommu_port();
-			if (ret)
+			if (m4u_control_iommu_port())
 				LOG_ERR("cannot config M4U IOMMU PORTS\n");
-		} else {
-			spin_unlock(&(DPEInfo.SpinLockDPE));
-		}
 #endif
-	} else {		/* Disable clock. */
-		/* LOG_DBG("Dpe clock disabled. g_u4EnableClockCount: %d.",
-		 * g_u4EnableClockCount);
-		 */
-		spin_lock(&(DPEInfo.SpinLockDPE));
+		}
+		spin_lock(&DPEInfo.SpinLockDPE);
+		g_u4EnableClockCount++;
+		spin_unlock(&DPEInfo.SpinLockDPE);
+	} else if (g_u4EnableClockCount) {
+		spin_lock(&DPEInfo.SpinLockDPE);
 		g_u4EnableClockCount--;
-		switch (g_u4EnableClockCount) {
-		case 0:
-			spin_unlock(&(DPEInfo.SpinLockDPE));
+		spin_unlock(&DPEInfo.SpinLockDPE);
+		if (!g_u4EnableClockCount) {
 #if !IS_ENABLED(CONFIG_MTK_LEGACY) && IS_ENABLED(CONFIG_COMMON_CLK) /*CCF*/
 #ifndef EP_NO_CLKMGR
-			DPE_Disable_Unprepare_ccf_clock();
+			DPE_Disable_Unprepare_ccf_clock(ARRAY_SIZE(dpe_clks));
 #else
 			/* Disable clock by hardcode:
 			 *  1. CAMSYS_CG_SET (0x1A000004) = 0xffffffff;
@@ -6190,12 +6084,9 @@ static void DPE_EnableClock(bool En)
 			disable_clock(MT_CG_IMAGE_LARB2_SMI, "CAMERA");
 			disable_clock(MT_CG_DDPE0_SMI_COMMON, "CAMERA");
 #endif
-			break;
-		default:
-			spin_unlock(&(DPEInfo.SpinLockDPE));
-			break;
 		}
 	}
+	return ret;
 }
 /*******************************************************************************
  *
@@ -7322,13 +7213,17 @@ static signed int DPE_open(struct inode *pInode, struct file *pFile)
 	/*int q = 0, p = 0;*/
 	struct DPE_USER_INFO_STRUCT *pUserInfo;
 
-	if (!READ_ONCE(dpe_registered))
+	if (!READ_ONCE(dpe_registered) || IS_ERR_OR_NULL(dpe_clt))
 		return -ENODEV;
 
 	LOG_INF("- E. UserCount: %d.", DPEInfo.UserCount);
 
 	/*  */
 	mutex_lock(&(MutexDPERef));
+	if (g_SuspendCnt) {
+		mutex_unlock(&MutexDPERef);
+		return -EAGAIN;
+	}
 	pFile->private_data = NULL;
 	pFile->private_data = kmalloc(sizeof(struct DPE_USER_INFO_STRUCT),
 								GFP_ATOMIC);
@@ -7353,7 +7248,14 @@ static signed int DPE_open(struct inode *pInode, struct file *pFile)
 								current->tgid);
 		goto EXIT;
 	} else {
-		 DPEInfo.UserCount++;
+		Ret = DPE_EnableClock(MTRUE);
+		if (Ret) {
+			kfree(pFile->private_data);
+			pFile->private_data = NULL;
+			mutex_unlock(&MutexDPERef);
+			goto EXIT;
+		}
+		DPEInfo.UserCount++;
 
 		/* do wait queue head init when re-enter in camera */
 		/*  */
@@ -7394,7 +7296,6 @@ static signed int DPE_open(struct inode *pInode, struct file *pFile)
 
 		dpe_register_requests_isp7s(&dpe_reqs_dvgf, sizeof(struct DPE_Config_V2));
 		dpe_set_engine_ops_isp7s(&dpe_reqs_dvgf, &dpe_ops);
-		mutex_unlock(&(MutexDPERef));
 		//
 		LOG_DBG("Cur Usr(%d), (proc, pid, tgid)=(%s, %d, %d), 1st user",
 			DPEInfo.UserCount, current->comm, current->pid,
@@ -7421,11 +7322,9 @@ static signed int DPE_open(struct inode *pInode, struct file *pFile)
 	memset(get_dvgf_iova, 0, sizeof(get_dvgf_iova));
 	spin_unlock(&(DPEInfo.SpinLockFD));
 
-	/* Enable clock */
-	LOG_INF("DPE OPNE CLK UserCount: %d\n", DPEInfo.UserCount);
-	DPE_EnableClock(MTRUE);
 	cmdq_mbox_enable(dpe_clt->chan);
 	g_SuspendCnt = 0;
+	mutex_unlock(&MutexDPERef);
 	//DPE_debug_log_en = 1;
 	LOG_INF("DPE open g_u4EnableClockCount: %d", g_u4EnableClockCount);
 	/*  */
@@ -7466,7 +7365,6 @@ static signed int DPE_release(struct inode *pInode, struct file *pFile)
 		dpe_unregister_requests_isp7s(&dpe_reqs_dvs);
 		dpe_unregister_requests_isp7s(&dpe_reqs_dvp);
 		dpe_unregister_requests_isp7s(&dpe_reqs_dvgf);
-		mutex_unlock(&(MutexDPERef));
 	}
 	/*  */
 	LOG_INF("Curr UsrCnt(%d), (process, pid, tgid)=(%s, %d, %d), last user",
@@ -7475,6 +7373,8 @@ static signed int DPE_release(struct inode *pInode, struct file *pFile)
 	cmdq_mbox_disable(dpe_clt->chan);
 	/* Disable clock. */
 	DPE_EnableClock(MFALSE);
+	g_SuspendCnt = 0;
+	mutex_unlock(&MutexDPERef);
 	LOG_INF("DPE release g_u4EnableClockCount: %d", g_u4EnableClockCount);
 	/*  */
 EXIT:
@@ -7927,8 +7827,8 @@ static int DPE_probe(struct platform_device *pDev)
 		if (!CAM_devs[0].regs || !MRAW_devs[0].regs || !IPE_devs[0].regs)
 			return -ENOMEM;
 		dpe_clt = cmdq_mbox_create(device, 0);
-		if (IS_ERR(dpe_clt)) {
-			Ret = PTR_ERR(dpe_clt);
+		if (IS_ERR_OR_NULL(dpe_clt)) {
+			Ret = dpe_clt ? PTR_ERR(dpe_clt) : -ENODEV;
 			dpe_clt = NULL;
 			return Ret;
 		}
@@ -7944,32 +7844,9 @@ static int DPE_probe(struct platform_device *pDev)
 		struct device_node *node;
 
 		gdev = DPE_dev->dev;
-#define DPE_CLK_GET(id) do { \
-		dpe_clk.id = devm_clk_get(device, #id); \
-		if (IS_ERR(dpe_clk.id)) { \
-			Ret = PTR_ERR(dpe_clk.id); \
-			goto unlock; \
-		} \
-} while (0)
-		DPE_CLK_GET(CLK_TOP_DPE_SEL);
-		DPE_CLK_GET(CLK_CAM_MAIN_CON_0);
-		DPE_CLK_GET(CLK_CAM_MRAW_CON_0);
-		DPE_CLK_GET(CLK_CAM_DPE_CON_0);
-		DPE_CLK_GET(CLK_CAM_LARBX);
-		DPE_CLK_GET(CLK_CAM_GALS);
-		DPE_CLK_GET(CLK_CAM_CAMTG);
-		DPE_CLK_GET(CLK_CAM_MRAW0);
-		DPE_CLK_GET(CLK_CAM_MRAW1);
-		DPE_CLK_GET(CLK_CAM_MRAW2);
-		DPE_CLK_GET(CLK_CAM_MRAW3);
-		DPE_CLK_GET(CLK_CAM_PDA0);
-		DPE_CLK_GET(CLK_CAM_PDA1);
-		DPE_CLK_GET(IPE_LARB19);
-		DPE_CLK_GET(CLK_CAMSYS_DPE);
-		DPE_CLK_GET(CLK_CAMSYS_FUS);
-		DPE_CLK_GET(CLK_CAMSYS_DHZE);
-		DPE_CLK_GET(CLK_CAMSYS_CLAS);
-#undef DPE_CLK_GET
+		Ret = devm_clk_bulk_get(device, ARRAY_SIZE(dpe_clks), dpe_clks);
+		if (Ret)
+			goto unlock;
 
 		node = of_parse_phandle(gdev->of_node, "mtk,smmu-shared", 0);
 		if (!node) {
@@ -8197,6 +8074,7 @@ static int dpe_suspend_pm_event(struct notifier_block *notifier,
 {
 	struct timespec64 ts;
 	struct rtc_time tm;
+	int ret = 0;
 
 	ktime_get_ts64(&ts);
 	rtc_time64_to_tm(ts.tv_sec, &tm);
@@ -8209,10 +8087,10 @@ static int dpe_suspend_pm_event(struct notifier_block *notifier,
 	case PM_POST_HIBERNATION:
 		return NOTIFY_DONE;
 	case PM_SUSPEND_PREPARE: /*enter suspend*/
-		if (g_u4EnableClockCount > 0) {
-			DPE_EnableClock(MFALSE);
+		mutex_lock(&MutexDPERef);
+		if (g_u4EnableClockCount > 0 && !DPE_EnableClock(MFALSE))
 			g_SuspendCnt++;
-		}
+		mutex_unlock(&MutexDPERef);
 		bPass1_On_In_Resume_TG1 = 0;
 		if (g_DPE_PMState == 0) {
 			LOG_INF("%s:suspend g_u4EnableClockCount(%d) g_SuspendCnt(%d).\n",
@@ -8223,10 +8101,15 @@ static int dpe_suspend_pm_event(struct notifier_block *notifier,
 		}
 		return NOTIFY_DONE;
 	case PM_POST_SUSPEND:    /*after resume*/
+		mutex_lock(&MutexDPERef);
 		if (g_SuspendCnt > 0) {
-			DPE_EnableClock(MTRUE);
-			g_SuspendCnt--;
+			ret = DPE_EnableClock(MTRUE);
+			if (!ret)
+				g_SuspendCnt--;
 		}
+		mutex_unlock(&MutexDPERef);
+		if (ret)
+			return notifier_from_errno(ret);
 		if (g_DPE_PMState == 1) {
 			LOG_INF("%s:resume g_u4EnableClockCount(%d) g_SuspendCnt(%d).\n",
 				__func__,

@@ -5,6 +5,7 @@ if IOMMU_SUPPORT
 config DEVICE_MODULES_ARM_SMMU_V3
 	tristate "ARM Ltd. System MMU Version 3 (SMMUv3) Support"
 	depends on ARM64
+	depends on ARM_SMMU_V3 = n
 	select IOMMU_API
 	select IOMMU_IO_PGTABLE_LPAE
 	select IOMMU_IOPF
@@ -42,6 +43,8 @@ config DEVICE_MODULES_MTK_IOMMU
 config DEVICE_MODULES_MTK_SMMU_V3_PMU
 	tristate "MediaTek SMMUV3 PMU Support"
 	depends on DEVICE_MODULES_ARM_SMMU_V3
+	depends on PERF_EVENTS
+	depends on ARM_SMMU_V3_PMU = n
 
 	help
 	  Support for the SMMU v3 PMU on mediatek SOCs.
@@ -51,6 +54,7 @@ config DEVICE_MODULES_MTK_SMMU_V3_PMU
 config DEVICE_MODULES_MTK_SMMU_V3_LMU
 	tristate "MediaTek SMMUV3 LMU Support"
 	depends on DEVICE_MODULES_ARM_SMMU_V3
+	depends on PERF_EVENTS
 
 	help
 	  Support for the SMMU v3 Latency Meter Unit on mediatek SOCs.
@@ -62,6 +66,7 @@ config DEVICE_MODULES_MTK_SMMU_V3_LMU
 config DEVICE_MODULES_MTK_SMMU_V3_MPAM_MON
 	tristate "MediaTek SMMUV3 MPAM Resource Monitor Support"
 	depends on DEVICE_MODULES_ARM_SMMU_V3
+	depends on PERF_EVENTS
 
 	help
 	  Support for the SMMU v3 MPAM resource monitor on mediatek SOCs.

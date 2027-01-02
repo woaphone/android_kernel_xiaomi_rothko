@@ -74,16 +74,8 @@ struct GED_NOTIFY_SW_SYNC {
 	bool bUsed;
 };
 
-struct ged_gpu_power_state_time {
-	//Unit: ns
-	u64 start_ts;
-	u64 end_ts;
-	//Unit: ms
-	u64 accumulate_time;
-};
-
 u32 g_curr_pwr_state;
-static struct ged_gpu_power_state_time pwr_state_time[3];
+static u64 pwr_state_time_ns[3];
 
 #define MAX_NOTIFY_CNT 125
 struct GED_NOTIFY_SW_SYNC loading_base_notify[MAX_NOTIFY_CNT];
@@ -92,13 +84,9 @@ static enum gpu_dvfs_policy_state g_policy_state = POLICY_STATE_INIT;
 static enum gpu_dvfs_policy_state g_prev_policy_state = POLICY_STATE_INIT;
 
 #if IS_ENABLED(CONFIG_MTK_GPU_APO_SUPPORT)
-#define GED_APO_THRESHOLD_US 2000
+#define GED_APO_THRESHOLD_US 3000
 #define GED_APO_LP_THRESHOLD_US 4000
 
-#define GED_APO_THR_NS 2000000
-#define GED_APO_WAKEUP_THR_NS (GED_APO_THR_NS + 1000000)
-
-#define GED_APO_LONG_WAKEUP_THR_NS 100000000
 static spinlock_t g_sApoLock;
 
 static unsigned long long g_apo_threshold_us;
@@ -698,22 +686,16 @@ EXPORT_SYMBOL(ged_get_idle_time);
 
 void ged_check_power_duration(void)
 {
-	long long llDiff = 0;
+	long long llDiff;
 	unsigned long ulIRQFlags;
-	bool bforce = false;
 
 	spin_lock_irqsave(&g_sApoLock, ulIRQFlags);
-
-	bforce = ged_gpu_is_heavy();
-	if (true == bforce)
-		goto direct_check;
 
 	g_ns_gpu_off_duration =
 		(long long)(g_ns_gpu_active_ts - g_ns_gpu_idle_ts);
 	llDiff = g_ns_gpu_off_duration;
 
-direct_check:
-	if (bforce || ((llDiff > 0) && (llDiff < g_apo_threshold_ns)))
+	if (llDiff > 0 && llDiff < g_apo_threshold_ns)
 		g_bGPUAPO = true;
 	else {
 		g_bGPUAPO = false;
@@ -798,24 +780,16 @@ EXPORT_SYMBOL(ged_get_predict_idle_time);
 
 void ged_check_predict_power_duration(void)
 {
-	long long llDiff = 0;
+	long long llDiff;
 	unsigned long ulIRQFlags;
-	bool bPredict_force = false;
 
 	spin_lock_irqsave(&g_sApoLock, ulIRQFlags);
 
-	bPredict_force = ged_gpu_is_heavy();
-	if (true == bPredict_force) {
-		ged_set_apo_wakeup_ns_nolock(GED_APO_LONG_WAKEUP_THR_NS);
-		goto direct_check;
-	} else
-		ged_set_apo_wakeup_ns_nolock(GED_APO_WAKEUP_THR_NS);
 	g_ns_gpu_predict_off_duration =
 		(long long)(g_ns_gpu_predict_active_ts - g_ns_gpu_predict_idle_ts);
 	llDiff = g_ns_gpu_predict_off_duration;
 
-direct_check:
-	if (bPredict_force || ((llDiff > 0) && (llDiff < g_apo_threshold_ns)))
+	if (llDiff > 0 && llDiff < g_apo_threshold_ns)
 		g_bGPUPredictAPO = true;
 	else {
 		g_bGPUPredictAPO = false;
@@ -886,34 +860,15 @@ unsigned long long ged_get_power_on_timestamp(void)
 static void ged_dvfs_update_power_state_time(
 		enum ged_gpu_power_state power_state)
 {
-	u64 delta_time = 0;
+	u64 now = ged_get_time();
 	struct timespec64 tv = {0};
 
-	g_last_pwr_ts = ged_get_time();
-	pwr_state_time[g_curr_pwr_state].end_ts = g_last_pwr_ts;
-
 	ktime_get_real_ts64(&tv);
-	g_last_pwr_update_ts_ms = tv.tv_sec * 1000 + tv.tv_nsec / 1000000;
+	g_last_pwr_update_ts_ms = tv.tv_sec * 1000 + tv.tv_nsec / NSEC_PER_MSEC;
 
-	// Check to prevent overflow error
-	if (pwr_state_time[g_curr_pwr_state].end_ts >=
-		pwr_state_time[g_curr_pwr_state].start_ts) {
-		delta_time = pwr_state_time[g_curr_pwr_state].end_ts -
-			pwr_state_time[g_curr_pwr_state].start_ts;
-		pwr_state_time[g_curr_pwr_state].accumulate_time +=
-			(delta_time / 1000000);
-	} else {
-		delta_time = (ULLONG_MAX -
-			pwr_state_time[g_curr_pwr_state].start_ts) +
-			pwr_state_time[g_curr_pwr_state].end_ts;
-		pwr_state_time[g_curr_pwr_state].accumulate_time +=
-			(delta_time / 1000000);
-	}
-
-	// Reset power state timestamps
-	pwr_state_time[g_curr_pwr_state].start_ts = 0;
-	pwr_state_time[power_state].start_ts =
-		pwr_state_time[g_curr_pwr_state].end_ts;
+	/* Unsigned subtraction also handles timestamp wraparound. */
+	pwr_state_time_ns[g_curr_pwr_state] += now - g_last_pwr_ts;
+	g_last_pwr_ts = now;
 	g_curr_pwr_state = power_state;
 }
 
@@ -994,9 +949,9 @@ int ged_dvfs_query_power_state_time(u64 *off_time, u64 *idle_time,
 	}
 
 	*last_ts = g_last_pwr_update_ts_ms;
-	*off_time = pwr_state_time[GED_POWER_OFF].accumulate_time;
-	*idle_time = pwr_state_time[GED_SLEEP].accumulate_time;
-	*on_time = pwr_state_time[GED_POWER_ON].accumulate_time;
+	*off_time = div_u64(pwr_state_time_ns[GED_POWER_OFF], NSEC_PER_MSEC);
+	*idle_time = div_u64(pwr_state_time_ns[GED_SLEEP], NSEC_PER_MSEC);
+	*on_time = div_u64(pwr_state_time_ns[GED_POWER_ON], NSEC_PER_MSEC);
 
 	return 0;
 }
@@ -1024,7 +979,7 @@ GED_ERROR ged_notify_sw_vsync_system_init(void)
 	g_apo_threshold_us = GED_APO_THRESHOLD_US;
 	g_apo_threshold_ns = g_apo_threshold_us * 1000;
 
-	g_apo_wakeup_us = g_apo_threshold_us + 1000;
+	g_apo_wakeup_us = g_apo_threshold_us;
 	g_apo_wakeup_ns = g_apo_wakeup_us * 1000;
 
 	g_apo_lp_threshold_us = GED_APO_LP_THRESHOLD_US;
@@ -1043,8 +998,8 @@ GED_ERROR ged_notify_sw_vsync_system_init(void)
 #endif /* CONFIG_MTK_GPU_APO_SUPPORT */
 
 	//Initialize current power state timestamp
-	g_curr_pwr_state = (u32) gpufreq_get_power_state();
-	pwr_state_time[g_curr_pwr_state].start_ts = ged_get_time();
+	g_curr_pwr_state = gpufreq_get_power_state() == GPU_PWR_ON ? GED_POWER_ON : GED_POWER_OFF;
+	g_last_pwr_ts = ged_get_time();
 
 	return GED_OK;
 }

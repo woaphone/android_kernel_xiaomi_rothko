@@ -55,6 +55,8 @@
 #include <uapi/linux/sched/types.h>
 
 #include "sched.h"
+#include <linux/rothko_metis.h>
+#include <linux/rothko_sched.h>
 #include "stats.h"
 #include "autogroup.h"
 
@@ -7837,6 +7839,8 @@ static inline int sched_balance_find_dst_cpu(struct sched_domain *sd, struct tas
 
 static inline int __select_idle_cpu(int cpu, struct task_struct *p)
 {
+	if (rothko_cpu_paused(cpu))
+		return -1;
 	if ((available_idle_cpu(cpu) || sched_idle_cpu(cpu)) &&
 	    sched_cpu_cookie_match(cpu_rq(cpu), p))
 		return cpu;
@@ -7938,7 +7942,7 @@ static int select_idle_smt(struct task_struct *p, struct sched_domain *sd, int t
 	int cpu;
 
 	for_each_cpu_and(cpu, cpu_smt_mask(target), p->cpus_ptr) {
-		if (cpu == target)
+		if (cpu == target || rothko_cpu_paused(cpu))
 			continue;
 		/*
 		 * Check if the CPU is in the LLC scheduling domain of @target.
@@ -7988,6 +7992,8 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, bool 
 	struct sched_domain_shared *sd_share;
 
 	cpumask_and(cpus, sched_domain_span(sd), p->cpus_ptr);
+	if (rothko_pause_active())
+		cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
 
 	if (sched_feat(SIS_UTIL)) {
 		sd_share = rcu_dereference(per_cpu(sd_llc_shared, target));
@@ -8060,6 +8066,8 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 
 	cpus = this_cpu_cpumask_var_ptr(select_rq_mask);
 	cpumask_and(cpus, sched_domain_span(sd), p->cpus_ptr);
+	if (rothko_pause_active())
+		cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
 
 	task_util = task_util_est(p);
 	util_min = uclamp_eff_value(p, UCLAMP_MIN);
@@ -8140,6 +8148,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	lockdep_assert_irqs_disabled();
 
 	if ((available_idle_cpu(target) || sched_idle_cpu(target)) &&
+	    !rothko_cpu_paused(target) &&
 	    asym_fits_cpu(task_util, util_min, util_max, target))
 		return target;
 
@@ -8147,6 +8156,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	 * If the previous CPU is cache affine and idle, don't be stupid:
 	 */
 	if (prev != target && cpus_share_cache(prev, target) &&
+	    !rothko_cpu_paused(prev) &&
 	    (available_idle_cpu(prev) || sched_idle_cpu(prev)) &&
 	    asym_fits_cpu(task_util, util_min, util_max, prev)) {
 
@@ -8168,6 +8178,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	if (is_per_cpu_kthread(current) &&
 	    in_task() &&
 	    prev == smp_processor_id() &&
+	    !rothko_cpu_paused(prev) &&
 	    this_rq()->nr_running <= 1 &&
 	    asym_fits_cpu(task_util, util_min, util_max, prev)) {
 		return prev;
@@ -8178,6 +8189,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	p->recent_used_cpu = prev;
 	if (recent_used_cpu != prev &&
 	    recent_used_cpu != target &&
+	    !rothko_cpu_paused(recent_used_cpu) &&
 	    cpus_share_cache(recent_used_cpu, target) &&
 	    (available_idle_cpu(recent_used_cpu) || sched_idle_cpu(recent_used_cpu)) &&
 	    cpumask_test_cpu(recent_used_cpu, p->cpus_ptr) &&
@@ -8701,6 +8713,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	cpu = smp_processor_id();
 	if (sync && cpu_rq(cpu)->nr_running == 1 &&
+	    !rothko_cpu_paused(cpu) &&
 	    cpumask_test_cpu(cpu, p->cpus_ptr) &&
 	    task_fits_cpu(p, cpu)) {
 		rcu_read_unlock();
@@ -8735,6 +8748,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		int fits, max_fits = -1;
 
 		cpumask_and(cpus, perf_domain_span(pd), cpu_online_mask);
+		if (rothko_pause_active())
+			cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
 
 		if (cpumask_empty(cpus))
 			continue;
@@ -8874,6 +8889,106 @@ unlock:
 	return target;
 }
 
+#ifdef ROTHKO_TASK_POLICY
+/* Called under pi_lock on wakeup. Only consider active, allowed CPUs.
+ * Keep EAS for ordinary workers and use it as the fallback for soft masks.
+ */
+static int metis_select_cpu(struct task_struct *p, int prev_cpu)
+{
+	u64 hints = READ_ONCE(metis_fbt(p));
+	unsigned long prefer = hints >> METIS_SOFT_SHIFT;
+	unsigned long util, best_spare = 0;
+	bool game = READ_ONCE(metis_game(p));
+	bool critical = hints & METIS_VVIP;
+	int best = -1, cpu;
+
+	if (!hints && !game && !READ_ONCE(metis_prefer(p)) &&
+	    !READ_ONCE(metis_vip(p)))
+		return -1;
+	if (!prefer && READ_ONCE(metis_prefer(p)))
+		prefer = metis_uid_mask(p);
+
+	util = task_util_est(p);
+	if (game) {
+		if (!strcmp(p->comm, "UnityMain") || !strcmp(p->comm, "GameThread"))
+			critical = true;
+		else if (!strncmp(p->comm, "UnityGfx", 8) ||
+			 !strncmp(p->comm, "RenderThread", 12) ||
+			 !strncmp(p->comm, "RHIThread", 9))
+			hints |= METIS_VIP;
+		else if (util >= capacity_of(prev_cpu) / 2)
+			hints |= METIS_LS;
+	}
+	if (READ_ONCE(metis_vip(p)))
+		hints |= METIS_VIP;
+	if (!critical && !prefer && !(hints & (METIS_VIP | METIS_LS)))
+		return -1;
+
+	/*
+	 * For non-critical, non-game, non-prefer VIP/LS wakeups (e.g. binder,
+	 * lock, or lightweight UI/Render tokens), keep EAS in charge whenever
+	 * the task is light enough to fit on a little/medium core, avoiding
+	 * bouncing every small wakeup onto prime CPU7 (3.0 GHz + IPI1 storm).
+	 */
+	if (!critical && !prefer && !game)
+		return -1;
+
+	/* Prefer spare capacity for critical work. For non-critical
+	 * tasks, prefer the smallest capacity cluster that comfortably fits the
+	 * task (energy-aware) instead of always picking prime CPU7 by max spare.
+	 */
+	{
+		unsigned long best_cap = critical ? 0 : ULONG_MAX;
+
+		for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
+			unsigned long cap = capacity_of(cpu);
+			unsigned long load, spare;
+			bool is_idle;
+
+			if (rothko_cpu_paused(cpu))
+				continue;
+			if (prefer && !(prefer & BIT(cpu)))
+				continue;
+			if (!task_fits_cpu(p, cpu))
+				continue;
+			if (critical && (sched_rt_runnable(cpu_rq(cpu)) ||
+					 sched_dl_runnable(cpu_rq(cpu))))
+				continue;
+			load = cpu_util_without(cpu, p) + cpu_util_rt(cpu_rq(cpu));
+			if (load >= cap)
+				continue;
+			spare = cap - load;
+			if (spare < util)
+				continue;
+			if (critical) {
+				if (spare > best_spare ||
+				    (spare == best_spare && cpu == prev_cpu)) {
+					best_spare = spare;
+					best = cpu;
+				}
+			} else {
+				is_idle = available_idle_cpu(cpu);
+				if (hints & METIS_VIP) {
+					if (is_idle)
+						spare += SCHED_CAPACITY_SCALE;
+				} else if (!is_idle && !prefer) {
+					continue;
+				}
+				if (cap < best_cap ||
+				    (cap == best_cap &&
+				     (spare > best_spare ||
+				      (spare == best_spare && cpu == prev_cpu)))) {
+					best_cap = cap;
+					best_spare = spare;
+					best = cpu;
+				}
+			}
+		}
+	}
+	return best;
+}
+#endif
+
 /*
  * select_task_rq_fair: Select target runqueue for the waking task in domains
  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
@@ -8901,8 +9016,10 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 		sync_entity_load_avg(&p->se);
 	trace_android_rvh_select_task_rq_fair(p, prev_cpu, sd_flag,
 			wake_flags, &target_cpu);
-	if (target_cpu >= 0)
+	if (target_cpu >= 0 && target_cpu < nr_cpu_ids &&
+	    !rothko_cpu_paused(target_cpu))
 		return target_cpu;
+	target_cpu = -1;
 
 	/*
 	 * required for stable ->cpus_allowed
@@ -8912,9 +9029,15 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 		record_wakee(p);
 
 		if ((wake_flags & WF_CURRENT_CPU) &&
+		    !rothko_cpu_paused(cpu) &&
 		    cpumask_test_cpu(cpu, p->cpus_ptr))
 			return cpu;
 
+#ifdef ROTHKO_TASK_POLICY
+		target_cpu = metis_select_cpu(p, prev_cpu);
+		if (target_cpu >= 0)
+			return target_cpu;
+#endif
 		if (!is_rd_overutilized(this_rq()->rd)) {
 			new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync);
 			if (new_cpu >= 0)
@@ -9829,6 +9952,8 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 
 	trace_android_rvh_can_migrate_task(p, env->dst_cpu, &can_migrate);
 	if (!can_migrate)
+		return 0;
+	if (rothko_cpu_paused(env->dst_cpu))
 		return 0;
 
 	/*
@@ -11882,6 +12007,8 @@ static struct rq *sched_balance_find_src_rq(struct lb_env *env,
 					     &busiest, &done);
 	if (done)
 		return busiest;
+	if (rothko_cpu_paused(env->dst_cpu))
+		return NULL;
 
 	for_each_cpu_and(i, sched_group_span(group), env->cpus) {
 		unsigned long capacity, load, util;
@@ -12766,6 +12893,8 @@ static inline int find_new_ilb(void)
 	for_each_cpu_and(ilb_cpu, nohz.idle_cpus_mask, hk_mask) {
 
 		if (ilb_cpu == smp_processor_id())
+			continue;
+		if (rothko_cpu_paused(ilb_cpu))
 			continue;
 
 		if (idle_cpu(ilb_cpu))

@@ -7,6 +7,7 @@
 #include <linux/platform_device.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/sched/clock.h>
 #include <linux/soc/mediatek/mtk-mbox.h>
@@ -748,6 +749,7 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 	int ret;
 	struct device *dev = &pdev->dev;
 	struct resource *res;
+	unsigned long irqflags = IRQF_TRIGGER_NONE;
 
 	minfo = &(mbdev->info_table[mbox]);
 
@@ -810,9 +812,17 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 		minfo->mbdev = mbdev;
 		spin_lock_init(&minfo->mbox_lock);
 
-		ret = request_irq(minfo->irq_num, mtk_mbox_isr,
-				(mbox == 1) ? IRQF_TRIGGER_NONE : (IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE),
-				mbdev->name, (void *) minfo);
+		/*
+		 * MT6989 SCP mbox0..3 carry VOW/ACCDET, sensor notifications,
+		 * CONNSYS/errors and CCCI/CHRE respectively. All need wake
+		 * arming. The noirq PM notifications are send-only.
+		 * SAP has a separate command completion IRQ without wake setup.
+		 */
+		if (of_device_is_compatible(dev->of_node, "mediatek,sap"))
+			irqflags |= IRQF_NO_SUSPEND;
+
+		ret = request_irq(minfo->irq_num, mtk_mbox_isr, irqflags,
+				  mbdev->name, minfo);
 		if (ret) {
 			pr_err("MBOX %d request irq Failed\n", mbox);
 			goto mtk_mbox_probe_fail;

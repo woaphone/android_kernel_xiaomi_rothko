@@ -355,8 +355,9 @@ static int __init log_store_late_init(void)
 	pr_notice("log_store: sram_dram_buff addr 0x%llx, size 0x%x.\n",
 		  sram_dram_buff->buf_addr, sram_dram_buff->buf_size);
 
+	/* The boot log DRAM can already be mapped as System RAM. */
 	pbuff = memremap(sram_dram_buff->buf_addr,
-			 sram_dram_buff->buf_size, MEMREMAP_WC);
+			 sram_dram_buff->buf_size, MEMREMAP_WB);
 	pr_notice("[PHY layout]log_store_mem:0x%08llx-0x%08llx (0x%llx)\n",
 		  (unsigned long long)sram_dram_buff->buf_addr,
 		  (unsigned long long)sram_dram_buff->buf_addr +

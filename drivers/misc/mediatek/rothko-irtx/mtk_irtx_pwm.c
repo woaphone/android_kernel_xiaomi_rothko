@@ -401,7 +401,7 @@ static int mtk_irtx_suspend(struct device *dev)
 	mutex_unlock(&ir->lock);
 	if (ret)
 		dev_warn(dev, "could not idle IR transmitter on suspend: %d\n", ret);
-	return 0;
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(mtk_irtx_pm_ops, mtk_irtx_suspend, NULL);

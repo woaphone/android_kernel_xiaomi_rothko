@@ -10,6 +10,7 @@
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/dma-mapping.h>
 #include <linux/ratelimit.h>
 #include <linux/iommu.h>
@@ -5416,6 +5417,13 @@ static int mtk_disp_ovl_bind(struct device *dev, struct device *master,
 	void __iomem *baddr;
 	char buf[50];
 
+	/* By bind time the DRM master has enabled both OVLSYS power domains. */
+	if ((priv->ddp_comp.larb_dev || priv->ddp_comp.larb_devs) && !pm_runtime_enabled(dev)) {
+		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			return ret;
+	}
+
 	ret = mtk_ddp_comp_register(drm_dev, &priv->ddp_comp);
 	if (ret < 0) {
 		dev_err(dev, "Failed to register component %s: %d\n",
@@ -5530,13 +5538,9 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	mtk_ddp_comp_pm_enable(&priv->ddp_comp);
-
 	ret = component_add(dev, &mtk_disp_ovl_component_ops);
-	if (ret != 0) {
+	if (ret)
 		dev_err(dev, "Failed to add component: %d\n", ret);
-		mtk_ddp_comp_pm_disable(&priv->ddp_comp);
-	}
 
 	DDPINFO("%s-\n", __func__);
 	return ret;
@@ -5544,12 +5548,7 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 
 static void mtk_disp_ovl_remove(struct platform_device *pdev)
 {
-	struct mtk_disp_ovl *priv = dev_get_drvdata(&pdev->dev);
-
 	component_del(&pdev->dev, &mtk_disp_ovl_component_ops);
-	mtk_ddp_comp_pm_disable(&priv->ddp_comp);
-
-	return;
 }
 
 static const struct mtk_disp_ovl_data mt2701_ovl_driver_data = {

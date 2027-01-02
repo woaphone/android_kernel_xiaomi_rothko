@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 #include <linux/errno.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/spinlock.h>
 #include <linux/sched/clock.h>
 #include <linux/rpmsg.h>
@@ -545,8 +546,9 @@ int mtk_ipi_send_compl(struct mtk_ipi_device *ipidev, int ipi_id,
 			ipi_delay();
 		} while (ts_before(timeover));
 	} else {
-		/* WAIT Mode */
-		timeover = ts_before(timeover) ? timeover - cpu_clock(0) : 0;
+		u64 now = cpu_clock(0);
+
+		timeover = time_before64(now, timeover) ? timeover - now : 0;
 		ret = wait_for_completion_timeout(&pin_r->notify,
 			nsecs_to_jiffies(timeover));
 	}

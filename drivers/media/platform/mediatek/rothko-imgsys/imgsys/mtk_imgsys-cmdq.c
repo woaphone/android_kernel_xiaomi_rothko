@@ -20,6 +20,9 @@
 #include "platforms/isp7s/mtk_imgsys-cmdq-plat_def.h"
 #include "platforms/isp7sp/mtk_imgsys-cmdq-plat_def.h"
 
+/* ISP7SP reports channel errors through a private, fallible init entry point. */
+int imgsys_cmdq_init_plat7sp_checked(struct mtk_imgsys_dev *imgsys_dev, int nr_imgsys_dev);
+
 static struct mtk_imgcmdq_dev *imgsys_cmdq_dev;
 
 int imgsys_cmdq_ftrace_en;
@@ -197,11 +200,50 @@ void mtk_imgsys_mod_get(struct mtk_imgsys_dev *imgsys_dev)
 
 /*####*/
 
+static const struct imgsys_cmdq_cust_data *imgsys_cmdq_get_ops(struct platform_device *pdev)
+{
+	const struct imgsys_cmdq_cust_data *ops;
+	struct mtk_imgcmdq_dev *cmdq_dev;
+
+	if (!pdev)
+		return NULL;
+	cmdq_dev = platform_get_drvdata(pdev);
+	if (!cmdq_dev)
+		return NULL;
+	ops = cmdq_dev->cust_data;
+	if (!ops || !ops->cmdq_init || !ops->cmdq_release || !ops->cmdq_streamon ||
+	    !ops->cmdq_streamoff || !ops->cmdq_sendtask || !ops->cmdq_clearevent)
+		return NULL;
+#if DVFS_QOS_READY
+	if (!ops->mmdvfs_init || !ops->mmdvfs_uninit || !ops->mmqos_init ||
+	    !ops->mmqos_uninit || !ops->power_ctrl)
+		return NULL;
+#endif
+	return ops;
+}
+
+/* The exported init entry point and the shared platform ops have void signatures. */
+int imgsys_cmdq_init_checked(struct mtk_imgsys_dev *imgsys_dev, int nr_imgsys_dev);
+
+int imgsys_cmdq_init_checked(struct mtk_imgsys_dev *imgsys_dev, int nr_imgsys_dev)
+{
+	const struct imgsys_cmdq_cust_data *ops = imgsys_cmdq_get_ops(imgsys_dev->imgcmdq_pdev);
+
+	if (!ops)
+		return -EPROBE_DEFER;
+	if (ops == &imgsys_cmdq_data_7sp)
+		return imgsys_cmdq_init_plat7sp_checked(imgsys_dev, nr_imgsys_dev);
+
+	ops->cmdq_init(imgsys_dev, nr_imgsys_dev);
+	return 0;
+}
+
 void imgsys_cmdq_init(struct mtk_imgsys_dev *imgsys_dev, const int nr_imgsys_dev)
 {
-	struct mtk_imgcmdq_dev *cmdq_dev = platform_get_drvdata(imgsys_dev->imgcmdq_pdev);
+	int ret = imgsys_cmdq_init_checked(imgsys_dev, nr_imgsys_dev);
 
-	cmdq_dev->cust_data->cmdq_init(imgsys_dev, nr_imgsys_dev);
+	if (ret)
+		dev_err(imgsys_dev->dev, "CMDQ init failed: %d\n", ret);
 }
 EXPORT_SYMBOL(imgsys_cmdq_init);
 
@@ -288,7 +330,7 @@ void mtk_imgsys_mmqos_uninit(struct mtk_imgsys_dev *imgsys_dev)
 {
 	struct mtk_imgcmdq_dev *cmdq_dev = platform_get_drvdata(imgsys_dev->imgcmdq_pdev);
 
-	cmdq_dev->cust_data->mmqos_init(imgsys_dev);
+	cmdq_dev->cust_data->mmqos_uninit(imgsys_dev);
 }
 EXPORT_SYMBOL(mtk_imgsys_mmqos_uninit);
 
@@ -328,9 +370,9 @@ struct platform_device *mtk_imgsys_cmdq_get_plat_dev(struct platform_device *pde
 	}
 
 	cmdq_pdev = of_find_device_by_node(cmdq_node);
-	if (WARN_ON(cmdq_pdev == NULL) == true) {
-		dev_info(&pdev->dev, "%s imgsys cmdq pdev failed.\n", __func__);
-		of_node_put(cmdq_node);
+	of_node_put(cmdq_node);
+	if (!imgsys_cmdq_get_ops(cmdq_pdev)) {
+		platform_device_put(cmdq_pdev);
 		return NULL;
 	}
 

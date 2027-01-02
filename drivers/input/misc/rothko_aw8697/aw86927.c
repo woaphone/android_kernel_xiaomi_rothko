@@ -377,6 +377,31 @@ static int aw86927_rtp_clear(struct aw86927_data *haptics)
 	return ret ?: stop_ret;
 }
 
+/* rtp_clear issues STOP only for an active stream. RAM may still be playing. */
+static int aw86927_stop_effect(struct aw86927_data *haptics)
+{
+	bool active = haptics->rtp_active;
+	int ret = aw86927_rtp_clear(haptics);
+
+	if (ret || active)
+		return ret;
+	return aw86927_stop(haptics);
+}
+
+static void aw86927_rtp_abort(struct aw86927_data *haptics)
+{
+	unsigned long flags;
+
+	aw86927_stop_effect(haptics);
+	spin_lock_irqsave(&haptics->effect_lock, flags);
+	/* A newer playback request may have arrived during firmware I/O. */
+	if (!haptics->play_pending && haptics->rtp_effect) {
+		haptics->running = false;
+		haptics->playing_id = -1;
+	}
+	spin_unlock_irqrestore(&haptics->effect_lock, flags);
+}
+
 static int aw86927_rtp_feed(struct aw86927_data *haptics)
 {
 	const struct firmware *fw = haptics->rtp_firmware;
@@ -425,14 +450,15 @@ static int aw86927_rtp_kick(struct aw86927_data *haptics)
 		ret = regmap_clear_bits(map, AW86927_SYSINTM_REG, AW86927_SYSINTM_FF_AEM);
 		return ret ?: aw86927_rtp_feed(haptics);
 	}
-	if (!haptics->rtp_firmware &&
-	    (kfifo_is_empty(&haptics->rtp_queue) ||
-	     (!haptics->rtp_eof && kfifo_len(&haptics->rtp_queue) < haptics->rtp_period)))
-		return 0;
+	if (!haptics->rtp_firmware) {
+		if (kfifo_is_empty(&haptics->rtp_queue) ||
+		    (!haptics->rtp_eof && kfifo_len(&haptics->rtp_queue) < haptics->rtp_period))
+			return 0;
 
-	ret = aw86927_stop(haptics);
-	if (ret)
-		return ret;
+		ret = aw86927_stop(haptics);
+		if (ret)
+			return ret;
+	}
 	ret = regmap_read(map, AW86927_SYSINT_REG, &status);
 	if (!ret)
 		ret = regmap_set_bits(map, AW86927_PLAYCFG1_REG,
@@ -605,7 +631,7 @@ static ssize_t custom_wave_store(struct device *dev, struct device_attribute *at
 	aw86927_rtp_wake(haptics);
 	ret = aw86927_rtp_kick(haptics);
 	if (ret)
-		aw86927_rtp_clear(haptics);
+		aw86927_rtp_abort(haptics);
 	else
 		ret = count;
 unlock:
@@ -763,10 +789,8 @@ static int aw86927_erase(struct input_dev *dev, int id)
 	WRITE_ONCE(haptics->waveform[id], 0);
 	if (was_playing) {
 		/*
-		 * Cancel outside effect_lock (released above) and io_lock
-		 * (taken below): play_work takes effect_lock briefly then
-		 * io_lock, so cancelling while holding either can deadlock
-		 * against it. play_work itself cancels stop_work, so cancel
+		 * Cancel outside effect_lock and io_lock because play_work
+		 * takes both locks. It also cancels stop_work, so cancel
 		 * play_work first, then the delayed stop.
 		 */
 		cancel_work_sync(&haptics->play_work);
@@ -875,7 +899,7 @@ static int aw86927_play_rtp(struct aw86927_data *haptics, unsigned int selector,
 	int ret;
 
 	if (selector != haptics->custom_wave_id) {
-		ret = aw86927_rtp_clear(haptics);
+		ret = aw86927_stop_effect(haptics);
 		if (ret)
 			return ret;
 		ret = request_firmware_direct(&haptics->rtp_firmware,
@@ -906,7 +930,16 @@ static void aw86927_haptics_play_work(struct work_struct *work)
 	u16 duration;
 	int err;
 
+	/* Keep the request pending until serialized with any prior RTP abort. */
+	mutex_lock(&haptics->io_lock);
 	spin_lock_irqsave(&haptics->effect_lock, flags);
+	if (haptics->play_pending) {
+		spin_unlock_irqrestore(&haptics->effect_lock, flags);
+		mutex_unlock(&haptics->io_lock);
+		cancel_delayed_work_sync(&haptics->stop_work);
+		mutex_lock(&haptics->io_lock);
+		spin_lock_irqsave(&haptics->effect_lock, flags);
+	}
 	running = haptics->running;
 	loop = haptics->loop;
 	rtp_effect = haptics->rtp_effect;
@@ -919,19 +952,18 @@ static void aw86927_haptics_play_work(struct work_struct *work)
 	haptics->gain_pending = false;
 	spin_unlock_irqrestore(&haptics->effect_lock, flags);
 
-	if (!play_pending && !gain_pending)
+	if (!play_pending && !gain_pending) {
+		mutex_unlock(&haptics->io_lock);
 		return;
-	if (play_pending)
-		cancel_delayed_work_sync(&haptics->stop_work);
+	}
 
-	mutex_lock(&haptics->io_lock);
 	if (!play_pending) {
 		haptics->rtp_gain = gain;
 		err = regmap_write(haptics->regmap, AW86927_PLAYCFG2_REG, gain);
 	} else if (running && rtp_effect) {
 		err = aw86927_play_rtp(haptics, wave - 1, gain);
 		if (err)
-			aw86927_rtp_clear(haptics);
+			aw86927_rtp_abort(haptics);
 	} else {
 		err = aw86927_rtp_clear(haptics);
 		if (!err && running && wave) {
@@ -1205,7 +1237,7 @@ static irqreturn_t aw86927_irq(int irq, void *data)
 	}
 	if (haptics->rtp_active) {
 		if (reg_val & AW86927_SYSINT_RTP_FAULTS) {
-			aw86927_rtp_clear(haptics);
+			aw86927_rtp_abort(haptics);
 		} else if (reg_val & AW86927_SYSINT_DONEI) {
 			if (haptics->rtp_firmware) {
 				aw86927_rtp_clear(haptics);
@@ -1217,10 +1249,10 @@ static irqreturn_t aw86927_irq(int irq, void *data)
 				aw86927_rtp_wake(haptics);
 				if (!kfifo_is_empty(&haptics->rtp_queue) &&
 				    aw86927_rtp_kick(haptics))
-					aw86927_rtp_clear(haptics);
+					aw86927_rtp_abort(haptics);
 			}
 		} else if ((reg_val & AW86927_SYSINT_FF_AEI) && aw86927_rtp_feed(haptics)) {
-			aw86927_rtp_clear(haptics);
+			aw86927_rtp_abort(haptics);
 		}
 	}
 	mutex_unlock(&haptics->io_lock);

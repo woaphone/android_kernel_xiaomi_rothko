@@ -567,6 +567,10 @@ static int mt6989_cold_boot_power_on(struct mtk_apu *apu)
 	 */
 	iowrite32(0, apu->apu_mbox + APU_SEMA_DATA0);
 	ret = apu_power_ctrl(apu, 1);
+	if (ret) {
+		apu->ipi_pwr_ref_cnt[APU_IPI_INIT]--;
+		apu->local_pwr_ref_cnt--;
+	}
 	if (ret && !pwr_on_fail_aee_triggered) {
 		apusys_rv_aee_warn("APUSYS_RV",
 			"APUSYS_RV_POWER_ON_FAIL");
@@ -611,7 +615,8 @@ static inline uint64_t profile_end(struct timespec64 *ts, struct timespec64 *te)
 /* TODO: block power on off after pwr_on_fail_aee_triggered
  *		 or pwr_off_fail_aee_triggered?
  */
-static int mt6989_power_on_off_locked(struct mtk_apu *apu, u32 id, u32 on, u32 off)
+static int mt6989_power_on_off_locked(struct mtk_apu *apu, u32 id, u32 on, u32 off,
+				      bool last_try)
 {
 	int ret = 0;
 	struct device *dev = apu->dev;
@@ -692,6 +697,9 @@ static int mt6989_power_on_off_locked(struct mtk_apu *apu, u32 id, u32 on, u32 o
 	} else if (on == 0 && off == 1) {
 		/* pwr off */
 		if (apu->ipi_pwr_ref_cnt[id] == 0) {
+			/* A late INIT reply can race boot failure cleanup. */
+			if (id == APU_IPI_INIT)
+				return 0;
 			dev_info(dev, "%s: ipi_pwr_ref_cnt[%u] == 0\n", __func__, id);
 			ret = -EINVAL;
 		} else {
@@ -724,9 +732,12 @@ static int mt6989_power_on_off_locked(struct mtk_apu *apu, u32 id, u32 on, u32 o
 					if (id == APU_IPI_SCP_NP_RECOVER)
 						is_under_lp_scp_recovery_flow = false;
 				} else {
-					mt6989_apu_pwr_wake_lock(apu, id);
-					apu->ipi_pwr_ref_cnt[id]++;
-					apu->local_pwr_ref_cnt++;
+					/* INIT has no owner left to retry a final failure. */
+					if (id != APU_IPI_INIT || (ret == -EBUSY && !last_try)) {
+						mt6989_apu_pwr_wake_lock(apu, id);
+						apu->ipi_pwr_ref_cnt[id]++;
+						apu->local_pwr_ref_cnt++;
+					}
 					dev_info(dev, "%s: power off fail(%d)\n", __func__, ret);
 				}
 				apu->sub_latency[3] = profile_end(&ts, &te);
@@ -757,7 +768,7 @@ static int mt6989_power_on_off(struct mtk_apu *apu, u32 id, u32 on, u32 off)
 		mutex_lock(&apu->power_lock);
 
 		profile_start(&ts);
-		ret = mt6989_power_on_off_locked(apu, id, on, off);
+		ret = mt6989_power_on_off_locked(apu, id, on, off, i + 1 == retry_cnt);
 		apu->sub_latency[5] = profile_end(&ts, &te);
 
 		mutex_unlock(&apu->power_lock);
@@ -1084,10 +1095,18 @@ static int mt6989_rproc_init(struct mtk_apu *apu)
 	is_under_lp_scp_recovery_flow = false;
 
 	/* for cold boot(already power on by apu_top.ko) */
+	mutex_lock(&apu->power_lock);
 	ret = mt6989_cold_boot_power_on(apu);
-	if (ret)
+	mutex_unlock(&apu->power_lock);
+	if (ret) {
+#if IS_ENABLED(CONFIG_PM_SLEEP)
+		mt6989_apu_pwr_wake_unlock(apu, APU_IPI_INIT);
+		wakeup_source_unregister(ws);
+		ws = NULL;
+#endif
 		dev_info(apu->dev, "%s: call mt6989_cold_boot_power_on fail(%d)\n",
 			__func__, ret);
+	}
 
 	return ret;
 }

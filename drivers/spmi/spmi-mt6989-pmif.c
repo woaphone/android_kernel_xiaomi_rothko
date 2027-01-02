@@ -656,14 +656,10 @@ static void pmif_hw_monitor_irq_handler(int irq, void *data)
 
 static void pmif_wdt_irq_handler(int irq, void *data)
 {
-	struct pmif *arb = data;
-
+	/* The calling event group acknowledges only the flags it sampled. */
 	mt6989_spmi_dump_pmif_busy_reg();
 	mt6989_spmi_dump_pmif_record_reg(0, 0);
 	mt6989_spmi_dump_wdt_reg();
-	pmif_writel(arb->pmif_base[0], arb, 0x40000000, PMIF_IRQ_CLR_0);
-	if (!IS_ERR(arb->pmif_base[1]))
-		pmif_writel(arb->pmif_base[1], arb, 0x40000000, PMIF_IRQ_CLR_0);
 	pr_notice("[PMIF]:WDT IRQ HANDLER DONE\n");
 }
 
@@ -890,6 +886,8 @@ static irqreturn_t pmif_event_2_irq_handler(int irq, void *data)
 
 static irqreturn_t pmif_event_3_irq_handler(int irq, void *data)
 {
+	const u32 md_mask = BIT(IRQ_PMIF_SWINF_ACC_ERR_0) |
+			    BIT(IRQ_PMIF_SWINF_ACC_ERR_0_V2);
 	struct pmif *arb = data;
 	int irq_f = 0, irq_f_p = 0, idx = 0;
 
@@ -964,17 +962,13 @@ static irqreturn_t pmif_event_3_irq_handler(int irq, void *data)
 			}
 		}
 	}
-	/* Don't clear MD SW SWINF ACC ERR flag for re-send mechanism */
-	if (irq_f) {
-		if ((!(irq_f & (0x1 << IRQ_PMIF_SWINF_ACC_ERR_0))) &&
-			(!(irq_f & (0x1 << IRQ_PMIF_SWINF_ACC_ERR_0_V2))))
-			pmif_writel(arb->pmif_base[0], arb, irq_f, PMIF_IRQ_CLR_3);
-	}
-	if (irq_f_p) {
-		if ((!(irq_f_p & (0x1 << IRQ_PMIF_SWINF_ACC_ERR_0))) &&
-			(!(irq_f_p & (0x1 << IRQ_PMIF_SWINF_ACC_ERR_0_V2))))
-			pmif_writel(arb->pmif_base[1], arb, irq_f_p, PMIF_IRQ_CLR_3);
-	}
+	/* Preserve MD resend flags without leaving a simultaneous WDT pending. */
+	irq_f &= ~md_mask;
+	irq_f_p &= ~md_mask;
+	if (irq_f)
+		pmif_writel(arb->pmif_base[0], arb, irq_f, PMIF_IRQ_CLR_3);
+	if (irq_f_p)
+		pmif_writel(arb->pmif_base[1], arb, irq_f_p, PMIF_IRQ_CLR_3);
 	mutex_unlock(&arb->pmif_m_mutex);
 	__pm_relax(arb->pmif_m_Thread_lock);
 

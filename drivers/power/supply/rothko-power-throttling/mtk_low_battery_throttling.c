@@ -40,7 +40,6 @@
 #define POWER_INT3_VOLT 2700
 #define LVSYS_THD_VOLT_H 3100
 #define LVSYS_THD_VOLT_L 2900
-#define MAX_INT 0x7FFFFFFF
 #define MIN_LBAT_VOLT 2000
 #define LBAT_PMIC_MAX_LEVEL LOW_BATTERY_LEVEL_3
 #define LBAT_PMIC_LEVEL_NUM (LOW_BATTERY_LEVEL_3+1)
@@ -122,6 +121,8 @@ static struct lbat_thl_priv *lbat_data;
 static struct low_battery_callback_table lbcb_tb[LBCB_MAX_NUM] = { {0}, {0} };
 static low_battery_mbrain_callback lb_mbrain_cb;
 static DEFINE_MUTEX(exe_thr_lock);
+/* PMIC IRQs take lbat_mutex before entering decide_and_throttle(). */
+extern struct mutex lbat_mutex;
 
 static int rearrange_volt(struct lbat_intr_tbl *intr_info, unsigned int *volt_l, unsigned int *volt_h,
 	unsigned int num)
@@ -327,6 +328,28 @@ static unsigned int convert_to_thl_lv(enum LOW_BATTERY_USER_TAG intr_type, unsig
 	return thl_lv;
 }
 
+static int apply_lbat_volts(unsigned int *volts[], int sizes[])
+{
+	int ret;
+
+	lockdep_assert_held(&lbat_mutex);
+	ret = lbat_user_modify_thd_ext(lbat_data->lbat_pt[INTR_1], volts[INTR_1], sizes[INTR_1]);
+	if (ret)
+		return ret;
+#ifdef LBAT2_ENABLE
+	if (lbat_data->lbat_intr_num == 2) {
+		struct lbat_thd_tbl *old = &lbat_data->lbat_thd[INTR_1][lbat_data->temp_reg_stage];
+
+		ret = dual_lbat_user_modify_thd_ext_locked(lbat_data->lbat_pt[INTR_2],
+							   volts[INTR_2], sizes[INTR_2]);
+		if (ret && lbat_user_modify_thd_ext(lbat_data->lbat_pt[INTR_1],
+						    old->ag_thd_volts, old->thd_volts_size))
+			pr_err("LBAT failed to restore primary thresholds\n");
+	}
+#endif
+	return ret;
+}
+
 /* decide_and_throttle(): for multiple user to trigger PT, arbitrate PT throttle level then execute it
  *   user:
  user want to throttle modules
@@ -341,10 +364,6 @@ static unsigned int convert_to_thl_lv(enum LOW_BATTERY_USER_TAG intr_type, unsig
  */
 static int __used decide_and_throttle(enum LOW_BATTERY_USER_TAG user, unsigned int input, unsigned int thd_volt)
 {
-	struct lbat_thd_tbl *thd_info[INTR_MAX_NUM];
-	unsigned int low_thd_volts[LBAT_PMIC_LEVEL_NUM] = {MIN_LBAT_VOLT+40, MIN_LBAT_VOLT+30, MIN_LBAT_VOLT+20,
-		MIN_LBAT_VOLT+10};
-	int temp_cur_stage = 0;
 	unsigned int lbat_thl_lv = 0, lvsys_thl_lv = 0;
 
 	if (!lbat_data) {
@@ -388,44 +407,19 @@ static int __used decide_and_throttle(enum LOW_BATTERY_USER_TAG user, unsigned i
 		}
 		mutex_unlock(&exe_thr_lock);
 	} else if (user == PPB) {
-		lbat_data->ppb_mode = input;
-		if (lbat_data->lbat_thl_stop > 0) {
-			pr_info("[%s] user=%d input=%d not apply, stop=%d\n", __func__, user, input,
-				lbat_data->lbat_thl_stop);
-			mutex_unlock(&exe_thr_lock);
-		} else if (lbat_data->ppb_mode == 1) {
-			exec_throttle(LOW_BATTERY_LEVEL_0, user, thd_volt, input);
+		int stage = lbat_data->temp_cur_stage;
 
-			mutex_unlock(&exe_thr_lock);
-			lbat_user_modify_thd_ext_locked(lbat_data->lbat_pt[INTR_1], &low_thd_volts[0],
-				LBAT_PMIC_LEVEL_NUM);
-#ifdef LBAT2_ENABLE
-			if (lbat_data->lbat_intr_num == 2) {
-				dual_lbat_user_modify_thd_ext_locked(lbat_data->lbat_pt[INTR_2], &low_thd_volts[0],
-					LBAT_PMIC_LEVEL_NUM);
+		lbat_data->ppb_mode = input;
+		if (!lbat_data->lbat_thl_stop) {
+			if (input != 1) {
+				lbat_thl_lv = convert_to_thl_lv(LBAT_INTR_1, stage,
+							       lbat_data->l_lbat_lv);
+				lvsys_thl_lv = convert_to_thl_lv(LVSYS_INTR, stage,
+								lbat_data->lvsys_lv);
 			}
-#endif
-			dump_thd_volts_ext(&low_thd_volts[0], LBAT_PMIC_LEVEL_NUM);
-		} else {
-			lbat_thl_lv = convert_to_thl_lv(LBAT_INTR_1, lbat_data->temp_cur_stage, lbat_data->l_lbat_lv);
-			lvsys_thl_lv = convert_to_thl_lv(LVSYS_INTR, lbat_data->temp_cur_stage, lbat_data->lvsys_lv);
 			exec_throttle(MAX(lbat_thl_lv, lvsys_thl_lv), user, thd_volt, input);
-			temp_cur_stage = lbat_data->temp_cur_stage;
-			thd_info[INTR_1] = &lbat_data->lbat_thd[INTR_1][temp_cur_stage];
-			thd_info[INTR_2] = &lbat_data->lbat_thd[INTR_2][temp_cur_stage];
-			lbat_data->temp_reg_stage = temp_cur_stage;
-			mutex_unlock(&exe_thr_lock);
-			lbat_user_modify_thd_ext_locked(lbat_data->lbat_pt[INTR_1],
-				thd_info[INTR_1]->ag_thd_volts, thd_info[INTR_1]->thd_volts_size);
-			dump_thd_volts_ext(thd_info[INTR_1]->ag_thd_volts, thd_info[INTR_1]->thd_volts_size);
-#ifdef LBAT2_ENABLE
-			if (lbat_data->lbat_intr_num == 2) {
-				dual_lbat_user_modify_thd_ext_locked( lbat_data->lbat_pt[INTR_2],
-					thd_info[INTR_2]->ag_thd_volts, thd_info[INTR_2]->thd_volts_size);
-				dump_thd_volts_ext(thd_info[INTR_2]->ag_thd_volts, thd_info[INTR_2]->thd_volts_size);
-			}
-#endif
 		}
+		mutex_unlock(&exe_thr_lock);
 	} else if (user == HPT) {
 		lbat_data->hpt_mode = input;
 		if (lbat_data->lbat_thl_stop > 0) {
@@ -530,8 +524,34 @@ static void exec_dual_low_battery_callback(unsigned int thd)
 
 int lbat_set_ppb_mode(unsigned int mode)
 {
-	decide_and_throttle(PPB, mode, 0);
-	return 0;
+	unsigned int low_volts[] = { MIN_LBAT_VOLT + 40, MIN_LBAT_VOLT + 30,
+				      MIN_LBAT_VOLT + 20, MIN_LBAT_VOLT + 10 };
+	unsigned int *volts[INTR_MAX_NUM];
+	int sizes[INTR_MAX_NUM];
+	int i, ret;
+
+	if (!lbat_data)
+		return -ENODATA;
+	guard(mutex)(&lbat_mutex);
+	if (!lbat_data->lbat_thl_stop && lbat_data->lbat_intr_num) {
+		int stage = lbat_data->temp_cur_stage;
+
+		for (i = 0; i < lbat_data->lbat_intr_num; i++) {
+			struct lbat_thd_tbl *tbl = &lbat_data->lbat_thd[i][stage];
+
+			volts[i] = mode == 1 ? low_volts : tbl->ag_thd_volts;
+			sizes[i] = mode == 1 ? ARRAY_SIZE(low_volts) : tbl->thd_volts_size;
+		}
+		ret = apply_lbat_volts(volts, sizes);
+		if (ret)
+			return ret;
+		if (mode != 1)
+			lbat_data->temp_reg_stage = lbat_data->temp_cur_stage;
+	}
+	ret = decide_and_throttle(PPB, mode, 0);
+	if (!ret && mode != 1 && lbat_data->psy)
+		schedule_work(&lbat_data->psy_work);
+	return ret;
 }
 EXPORT_SYMBOL(lbat_set_ppb_mode);
 
@@ -696,7 +716,9 @@ static ssize_t low_battery_modify_threshold_store(struct device *dev,
 		struct device_attribute *attr,
 		const char *buf, size_t size)
 {
-	int volt_t_size = 0, j = 0;
+	struct lbat_intr_tbl pending[2 * LBAT_PMIC_MAX_LEVEL] = {};
+	unsigned int volts[ARRAY_SIZE(pending)];
+	int volt_t_size, j, ret;
 	unsigned int thd_0, thd_1, thd_2, thd_3;
 	unsigned int volt_l[LBAT_PMIC_MAX_LEVEL], volt_h[LBAT_PMIC_MAX_LEVEL];
 	int intr_no;
@@ -719,31 +741,37 @@ static ssize_t low_battery_modify_threshold_store(struct device *dev,
 	volt_h[1] = thd_1;
 	volt_h[2] = thd_2;
 
-	thd_info = &lbat_data->lbat_thd[intr_no-1][0];
-	volt_t_size = rearrange_volt(thd_info->lbat_intr_info, &volt_l[0], &volt_h[0], LBAT_PMIC_MAX_LEVEL);
-
-
+	if (intr_no > lbat_data->lbat_intr_num)
+		return -EINVAL;
+	volt_t_size = rearrange_volt(pending, volt_l, volt_h, LBAT_PMIC_MAX_LEVEL);
 	if (volt_t_size <= 0) {
 		dev_notice(dev, "[%s] Failed to rearrange_volt\n", __func__);
 		return -ENODATA;
 	}
 
-	thd_info->thd_volts_size = volt_t_size;
 	for (j = 0; j < volt_t_size; j++)
-		thd_info->ag_thd_volts[j] = thd_info->lbat_intr_info[j].ag_volt;
+		volts[j] = pending[j].ag_volt;
 
-	dump_thd_volts(dev, thd_info->ag_thd_volts, thd_info->thd_volts_size);
-
-	if (intr_no == 2 && lbat_data->lbat_intr_num == 2) {
+	guard(mutex)(&lbat_mutex);
+	thd_info = &lbat_data->lbat_thd[intr_no - 1][0];
+	if (volt_t_size != thd_info->thd_volts_size)
+		return -EINVAL;
+	if (intr_no == 1) {
+		ret = lbat_user_modify_thd_ext(lbat_data->lbat_pt[INTR_1], volts, volt_t_size);
+	} else {
 #ifdef LBAT2_ENABLE
-		dual_lbat_user_modify_thd_ext_locked(lbat_data->lbat_pt[intr_no-1],
-			thd_info->ag_thd_volts, thd_info->thd_volts_size);
+		ret = dual_lbat_user_modify_thd_ext_locked(lbat_data->lbat_pt[INTR_2],
+							   volts, volt_t_size);
+#else
+		return -EOPNOTSUPP;
 #endif
-	} else if (intr_no == 1) {
-		lbat_user_modify_thd_ext_locked(lbat_data->lbat_pt[intr_no-1],
-			thd_info->ag_thd_volts, thd_info->thd_volts_size);
 	}
+	if (ret)
+		return ret;
 
+	memcpy(thd_info->lbat_intr_info, pending, volt_t_size * sizeof(*pending));
+	memcpy(thd_info->ag_thd_volts, volts, volt_t_size * sizeof(*volts));
+	dump_thd_volts(dev, volts, volt_t_size);
 	lbat_data->lbat_thd_modify = 0;
 	lbat_data->temp_cur_stage = 0;
 	lbat_data->temp_reg_stage = 0;
@@ -948,11 +976,12 @@ static void psy_handler(struct work_struct *work)
 {
 	struct power_supply *psy;
 	union power_supply_propval val;
-	int ret, temp, temp_stage, temp_thd, cycle = 0, i, aging_stage = 0;
-	static int last_temp = MAX_INT;
-	bool loop;
+	unsigned int pending[INTR_MAX_NUM][2 * LBAT_PMIC_MAX_LEVEL];
+	unsigned int *volts[INTR_MAX_NUM];
+	int sizes[INTR_MAX_NUM];
+	int ret, temp, temp_stage, i, j, aging_stage = 0, ag_offset = 0;
+	unsigned int pre_thl_lv, cur_thl_lv;
 	struct lbat_thd_tbl *thd_info;
-	unsigned int pre_thl_lv, cur_thl_lv, ag_offset, thl_lv_idx;
 
 	if (!lbat_data)
 		return;
@@ -974,98 +1003,58 @@ static void psy_handler(struct work_struct *work)
 	temp = val.intval; // because of battery bug, remove me if battery driver fix
 #endif
 	lbat_data->lbat_mbrain_info.bat_temp = temp;
-	temp_stage = lbat_data->temp_cur_stage;
-
-	do {
-		loop = false;
-		if (temp < last_temp) {
-			if (temp_stage < lbat_data->temp_max_stage) {
-				temp_thd = lbat_data->temp_thd[temp_stage];
-				if (temp < temp_thd) {
-					temp_stage++;
-					loop = true;
-				}
-			}
-		} else if (temp > last_temp) {
-			if (temp_stage > 0) {
-				temp_thd = lbat_data->temp_thd[temp_stage-1];
-				if (temp >= temp_thd) {
-					temp_stage--;
-					loop = true;
-				}
-			}
-		}
-	} while (loop);
-
-	last_temp = temp;
+	temp_stage = 0;
+	while (temp_stage < lbat_data->temp_max_stage && temp < lbat_data->temp_thd[temp_stage])
+		temp_stage++;
 
 	if (lbat_data->aging_max_stage > 0) {
 		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CYCLE_COUNT, &val);
-		if (!ret)
-			cycle = val.intval;
-
-		for (i = 0; i < lbat_data->aging_max_stage; i++) {
-			if (cycle < lbat_data->aging_thd[i])
-				break;
-		}
-		aging_stage = i;
+		if (ret)
+			return;
+		while (aging_stage < lbat_data->aging_max_stage &&
+		       val.intval >= lbat_data->aging_thd[aging_stage])
+			aging_stage++;
+		if (aging_stage)
+			ag_offset = lbat_data->aging_volts[lbat_data->aging_max_stage * temp_stage +
+							  aging_stage - 1];
 	}
 
-	if ((temp_stage <= lbat_data->temp_max_stage && temp_stage != lbat_data->temp_cur_stage) ||
-		(aging_stage <= lbat_data->aging_max_stage && aging_stage != lbat_data->aging_cur_stage)) {
-		if (lbat_data->ppb_mode != 1 && !lbat_data->lbat_thd_modify) {
-			thl_lv_idx = lbat_data->temp_cur_stage * LBAT_PMIC_LEVEL_NUM + lbat_data->l_pmic_lv;
-			pre_thl_lv = lbat_data->thl_lv[thl_lv_idx];
-			thl_lv_idx = temp_stage * LBAT_PMIC_LEVEL_NUM + lbat_data->l_pmic_lv;
-			cur_thl_lv = lbat_data->thl_lv[thl_lv_idx];
-			if (pre_thl_lv != cur_thl_lv) {
-				lbat_data->temp_cur_stage = temp_stage;
-				lbat_data->aging_cur_stage = aging_stage;
-				decide_and_throttle(LBAT_INTR_1, lbat_data->lbat_lv[INTR_1], 0);
-			}
+	guard(mutex)(&lbat_mutex);
+	if (lbat_data->ppb_mode == 1 || lbat_data->lbat_thd_modify ||
+	    (temp_stage == lbat_data->temp_cur_stage && aging_stage == lbat_data->aging_cur_stage))
+		return;
 
-			if (aging_stage == 0)
-				ag_offset = 0;
-			else
-				ag_offset = lbat_data->aging_volts[lbat_data->aging_max_stage * temp_stage +
-					aging_stage-1];
-
-			thd_info = &lbat_data->lbat_thd[INTR_1][temp_stage];
-			for (i = 0; i < thd_info->thd_volts_size; i++) {
-				thd_info->ag_thd_volts[i] = thd_info->thd_volts[i] + ag_offset;
-				thd_info->lbat_intr_info[i].ag_volt = thd_info->lbat_intr_info[i].volt + ag_offset;
-			}
-
-			lbat_data->temp_reg_stage = temp_stage;
-			lbat_user_modify_thd_ext_locked(lbat_data->lbat_pt[INTR_1],
-				thd_info->ag_thd_volts, thd_info->thd_volts_size);
-			dump_thd_volts_ext(thd_info->ag_thd_volts, thd_info->thd_volts_size);
-#ifdef LBAT2_ENABLE
-			if (lbat_data->lbat_intr_num == 2) {
-				thd_info = &lbat_data->lbat_thd[INTR_2][temp_stage];
-				if (aging_stage == 0)
-					ag_offset = 0;
-				else
-					ag_offset = lbat_data->aging_volts[lbat_data->aging_max_stage * temp_stage +
-						aging_stage-1];
-
-				for (i = 0; i < thd_info->thd_volts_size; i++) {
-					thd_info->ag_thd_volts[i] = thd_info->thd_volts[i] + ag_offset;
-					thd_info->lbat_intr_info[i].ag_volt =
-						thd_info->lbat_intr_info[i].volt + ag_offset;
-				}
-
-				dual_lbat_user_modify_thd_ext_locked(
-					lbat_data->lbat_pt[INTR_2], thd_info->ag_thd_volts,
-					thd_info->thd_volts_size);
-				dump_thd_volts_ext(thd_info->ag_thd_volts, thd_info->thd_volts_size);
-			}
-#endif
-		}
-		lbat_data->temp_cur_stage = temp_stage;
-		lbat_data->lbat_mbrain_info.temp_stage = temp_stage;
-		lbat_data->aging_cur_stage = aging_stage;
+	/* The active table is also used by IRQ callbacks, even for aging-only changes. */
+	for (i = 0; i < lbat_data->lbat_intr_num; i++) {
+		thd_info = &lbat_data->lbat_thd[i][temp_stage];
+		sizes[i] = thd_info->thd_volts_size;
+		volts[i] = pending[i];
+		for (j = 0; j < sizes[i]; j++)
+			volts[i][j] = thd_info->thd_volts[j] + ag_offset;
 	}
+	ret = apply_lbat_volts(volts, sizes);
+	if (ret) {
+		dev_warn_ratelimited(lbat_data->dev, "LBAT threshold update failed: %d\n", ret);
+		return;
+	}
+	for (i = 0; i < lbat_data->lbat_intr_num; i++) {
+		thd_info = &lbat_data->lbat_thd[i][temp_stage];
+		for (j = 0; j < sizes[i]; j++) {
+			thd_info->ag_thd_volts[j] = volts[i][j];
+			thd_info->lbat_intr_info[j].ag_volt = volts[i][j];
+		}
+		dump_thd_volts_ext(volts[i], sizes[i]);
+	}
+
+	pre_thl_lv = convert_to_thl_lv(LBAT_INTR_1, lbat_data->temp_cur_stage,
+				       lbat_data->l_pmic_lv);
+	cur_thl_lv = convert_to_thl_lv(LBAT_INTR_1, temp_stage, lbat_data->l_pmic_lv);
+	lbat_data->temp_reg_stage = temp_stage;
+	lbat_data->temp_cur_stage = temp_stage;
+	lbat_data->lbat_mbrain_info.temp_stage = temp_stage;
+	lbat_data->aging_cur_stage = aging_stage;
+	if (pre_thl_lv != cur_thl_lv)
+		decide_and_throttle(LBAT_INTR_1, lbat_data->lbat_lv[INTR_1], 0);
 }
 
 static int lvsys_notifier_call(struct notifier_block *this,

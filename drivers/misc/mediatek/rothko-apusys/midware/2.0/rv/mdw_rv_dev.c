@@ -43,11 +43,35 @@ static struct mdw_ipi_msg_sync *mdw_rv_dev_msg_find(struct mdw_rv_dev *mrdev,
 	return NULL;
 }
 
+/* The middleware has one RV device. A single work item can cover many failures. */
+static atomic_t failed_pb_puts[MDW_POWERPOLICY_POWERSAVING + 1];
+
+void mdw_rv_dev_queue_failed_put(struct mdw_device *mdev, enum mdw_pwrplcy_type policy)
+{
+	struct mdw_rv_dev *mrdev = mdev->dev_specific;
+
+	if ((unsigned int)policy >= ARRAY_SIZE(failed_pb_puts))
+		policy = MDW_POWERPOLICY_DEFAULT;
+	atomic_inc(&failed_pb_puts[policy]);
+	schedule_work(&mrdev->power_off_wk);
+}
+
 static void mdw_rv_dev_power_off(struct work_struct *wk)
 {
 	struct mdw_rv_dev *mrdev =
 		container_of(wk, struct mdw_rv_dev, power_off_wk);
-	int ret = 0;
+	struct mdw_device *mdev = mrdev->mdev;
+	int policy, count, ret;
+
+	for (policy = 0; policy < ARRAY_SIZE(failed_pb_puts); policy++) {
+		count = atomic_xchg(&failed_pb_puts[policy], 0);
+		while (count-- > 0)
+			mdev->dev_funcs->pb_put(policy);
+	}
+
+	/* A later command may already be running or have extended dtime. */
+	if (atomic_read(&mdev->cmd_running) || timer_pending(&mrdev->power_off_timer))
+		return;
 
 	mdw_drv_debug("worker call power off\n");
 	ret = mdw_rv_dev_power_onoff(mrdev, MDW_APU_POWER_OFF);  // power off
@@ -107,7 +131,7 @@ int mdw_rv_dev_power_onoff(struct mdw_rv_dev *mrdev, enum mdw_power_type power_o
 {
 	struct mdw_device *mdev = mrdev->mdev;
 	uint32_t cnt = 100, i = 0, dst = 0;
-	int ret = 0, len = 0, cmd_running = 0;
+	int ret = 0, len = 0;
 	enum mdw_power_type power_flag = MDW_APU_POWER_OFF;
 
 	mutex_lock(&mdev->power_mtx);
@@ -127,17 +151,14 @@ int mdw_rv_dev_power_onoff(struct mdw_rv_dev *mrdev, enum mdw_power_type power_o
 		mdw_drv_debug("fast power off\n");
 	}
 
-	/* check cmd_running */
-	if (power_onoff == MDW_APU_POWER_OFF) {
-		cmd_running  = atomic_read(&mdev->cmd_running);
-		if (cmd_running) {
-			mdw_drv_debug("cmd_running, skip power off\n");
-			goto out;
-		}
-	}
-
 	/* send & retry */
 	for (i = 0; i < cnt; i++) {
+		if (power_onoff == MDW_APU_POWER_OFF && atomic_read(&mdev->cmd_running)) {
+			mdw_drv_debug("cmd_running, skip power off\n");
+			ret = 0;
+			goto out;
+		}
+
 		/* power api */
 		if (mdev->power_state == power_flag) {
 			ret = rpmsg_sendto(mrdev->ept, NULL, len, dst);
@@ -217,12 +238,6 @@ static int mdw_rv_dev_send_msg(struct mdw_rv_dev *mrdev, struct mdw_ipi_msg_sync
 		mdw_drv_err("send ipi msg(0x%llx) fail(%d)\n",
 			s_msg->msg.sync_id, ret);
 
-		power_ret = mdw_rv_dev_power_onoff(mrdev, MDW_APU_POWER_OFF);  // power off
-		if (power_ret && power_ret != -EOPNOTSUPP) {
-			mdw_drv_err("rpmsg_sendto(power off) fail(%d)\n", power_ret);
-			return power_ret;
-		}
-
 		mutex_lock(&mrdev->msg_mtx);
 		if (mdw_rv_dev_msg_find(mrdev, s_msg->msg.sync_id) == s_msg) {
 			mdw_drv_warn("remove ipi msg(0x%llx)\n",
@@ -233,6 +248,15 @@ static int mdw_rv_dev_send_msg(struct mdw_rv_dev *mrdev, struct mdw_ipi_msg_sync
 				s_msg->msg.sync_id);
 		}
 		mutex_unlock(&mrdev->msg_mtx);
+
+		/* Failed commands drop their vote after signaling the fence. */
+		if (s_msg->msg.id != MDW_IPI_APU_CMD) {
+			power_ret = mdw_rv_dev_power_onoff(mrdev, MDW_APU_POWER_OFF);
+			if (power_ret && power_ret != -EOPNOTSUPP) {
+				mdw_drv_err("rpmsg_sendto(power off) fail(%d)\n", power_ret);
+				return power_ret;
+			}
+		}
 	}
 out:
 	return ret;
@@ -717,9 +741,9 @@ void mdw_rv_dev_deinit(struct mdw_device *mdev)
 	if (mrdev == NULL)
 		return;
 
-	timer_delete_sync(&mrdev->power_off_timer);
-	cancel_work_sync(&mrdev->power_off_wk);
 	cancel_work_sync(&mrdev->init_wk);
+	timer_shutdown_sync(&mrdev->power_off_timer);
+	flush_work(&mrdev->power_off_wk);
 	dma_free_coherent(dev, sizeof(struct mdw_stat), mrdev->stat, mrdev->stat_iova);
 	rpmsg_destroy_ept(mrdev->ept);
 	kfree(mrdev);

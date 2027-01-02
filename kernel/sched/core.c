@@ -9,6 +9,8 @@
  */
 #define INSTANTIATE_EXPORTED_MIGRATE_DISABLE
 #include <linux/sched.h>
+#include <linux/rothko_metis.h>
+#include <linux/rothko_sched.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer_api.h>
 #include <linux/ktime_api.h>
@@ -279,12 +281,13 @@ __read_mostly int scheduler_running;
 DEFINE_STATIC_KEY_FALSE(__sched_core_enabled);
 
 /* kernel prio, less is more */
-static inline int __task_prio(const struct task_struct *p)
+static inline int __task_prio(const struct task_struct *p,
+			      const struct sched_dl_entity *dl_server)
 {
 	if (p->sched_class == &stop_sched_class) /* trumps deadline */
 		return -2;
 
-	if (p->dl_server)
+	if (dl_server)
 		return -1; /* deadline */
 
 	if (rt_or_dl_prio(p->prio))
@@ -306,12 +309,19 @@ static inline int __task_prio(const struct task_struct *p)
  * ge(a,b) := !l(a,b)
  */
 
-/* real prio, less is less */
-static inline bool prio_less(const struct task_struct *a,
-			     const struct task_struct *b, bool in_fi)
+/*
+ * real prio, less is less
+ *
+ * @a_dl_server and @b_dl_server are the DL servers @a and @b run on
+ * behalf of, if any.
+ */
+static inline bool __prio_less(const struct task_struct *a,
+			       const struct sched_dl_entity *a_dl_server,
+			       const struct task_struct *b,
+			       const struct sched_dl_entity *b_dl_server,
+			       bool in_fi)
 {
-
-	int pa = __task_prio(a), pb = __task_prio(b);
+	int pa = __task_prio(a, a_dl_server), pb = __task_prio(b, b_dl_server);
 
 	if (-pa < -pb)
 		return true;
@@ -322,18 +332,13 @@ static inline bool prio_less(const struct task_struct *a,
 	if (pa == -1) { /* dl_prio() doesn't work because of stop_class above */
 		const struct sched_dl_entity *a_dl, *b_dl;
 
-		a_dl = &a->dl;
 		/*
-		 * Since,'a' and 'b' can be CFS tasks served by DL server,
+		 * Since 'a' and 'b' can be tasks served by a DL server,
 		 * __task_prio() can return -1 (for DL) even for those. In that
 		 * case, get to the dl_server's DL entity.
 		 */
-		if (a->dl_server)
-			a_dl = a->dl_server;
-
-		b_dl = &b->dl;
-		if (b->dl_server)
-			b_dl = b->dl_server;
+		a_dl = a_dl_server ?: &a->dl;
+		b_dl = b_dl_server ?: &b->dl;
 
 		return !dl_time_before(a_dl->deadline, b_dl->deadline);
 	}
@@ -347,6 +352,12 @@ static inline bool prio_less(const struct task_struct *a,
 #endif
 
 	return false;
+}
+
+static inline bool prio_less(const struct task_struct *a,
+			     const struct task_struct *b, bool in_fi)
+{
+	return __prio_less(a, a->dl_server, b, b->dl_server, in_fi);
 }
 
 static inline bool __sched_core_less(const struct task_struct *a,
@@ -412,6 +423,15 @@ void sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags)
 	}
 
 	/*
+	 * @p left this rq, so it can no longer be the pick a sibling made.
+	 * This also avoids forced idle accounting charging it once it is gone.
+	 */
+	if (rq->core_pick == p) {
+		rq->core_pick = NULL;
+		rq->core_dl_server = NULL;
+	}
+
+	/*
 	 * Migrating the last task off the cpu, with the cpu in forced idle
 	 * state. Reschedule to create an accounting edge for forced idle,
 	 * and re-examine whether the core is still in forced idle state.
@@ -419,6 +439,15 @@ void sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags)
 	if (!(flags & DEQUEUE_SAVE) && rq->nr_running == 1 &&
 	    rq->core->core_forceidle_count && rq->curr == rq->idle)
 		resched_curr(rq);
+}
+
+/*
+ * An idle CPU with an empty runqueue must still call pick_next_task() while
+ * the core is forced idle. Only that pick ends or re-examines the forced idle.
+ */
+static inline bool sched_core_idle_needs_pick(struct rq *rq)
+{
+	return sched_core_enabled(rq) && rq->core->core_forceidle_count;
 }
 
 static int sched_task_is_throttled(struct task_struct *p, int cpu)
@@ -620,6 +649,7 @@ void sched_core_put(void)
 static inline void sched_core_enqueue(struct rq *rq, struct task_struct *p) { }
 static inline void
 sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags) { }
+static inline bool sched_core_idle_needs_pick(struct rq *rq) { return false; }
 
 #endif /* !CONFIG_SCHED_CORE */
 
@@ -1327,12 +1357,19 @@ int get_nohz_timer_target(void)
 	struct sched_domain *sd;
 	const struct cpumask *hk_mask;
 	bool done = false;
+	bool paused = rothko_pause_active();
 
 	trace_android_rvh_get_nohz_timer_target(&cpu, &done);
-	if (done)
-		return cpu;
+	if (done) {
+		if (!paused || ((unsigned int)cpu < nr_cpu_ids && cpu_online(cpu) &&
+				housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE) &&
+				!rothko_cpu_paused(cpu)))
+			return cpu;
+		cpu = smp_processor_id();
+	}
 
-	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE)) {
+	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE) &&
+	    (!paused || !rothko_cpu_paused(cpu))) {
 		if (!idle_cpu(cpu))
 			return cpu;
 		default_cpu = cpu;
@@ -1346,6 +1383,8 @@ int get_nohz_timer_target(void)
 		for_each_cpu_and(i, sched_domain_span(sd), hk_mask) {
 			if (cpu == i)
 				continue;
+			if (paused && (rothko_cpu_paused(i) || !cpu_online(i)))
+				continue;
 
 			if (!idle_cpu(i))
 				return i;
@@ -1354,6 +1393,13 @@ int get_nohz_timer_target(void)
 
 	if (default_cpu == -1)
 		default_cpu = housekeeping_any_cpu(HK_TYPE_KERNEL_NOISE);
+	/* A paused housekeeper is still preferable to an isolated CPU. */
+	if (paused && rothko_cpu_paused(default_cpu)) {
+		for_each_cpu_and(i, cpu_online_mask, hk_mask) {
+			if (!rothko_cpu_paused(i))
+				return i;
+		}
+	}
 
 	return default_cpu;
 }
@@ -2139,6 +2185,20 @@ static void uclamp_fork(struct task_struct *p)
 	for_each_clamp_id(clamp_id)
 		p->uclamp[clamp_id].active = false;
 
+	/*
+	 * Prevent transient high per-task launch boosts (e.g. HyperOS/MTK
+	 * uclamp.min=614 without SCHED_FLAG_RESET_ON_FORK) from leaking
+	 * permanently onto cloned background CFS threads, while preserving
+	 * low baseline hints (e.g. surfaceflinger/composer 65..69) and all
+	 * explicit runtime sched_setattr() boosts on UI/RenderThread.
+	 */
+	if (fair_policy(p->policy) &&
+	    p->uclamp_req[UCLAMP_MIN].user_defined &&
+	    p->uclamp_req[UCLAMP_MIN].value > (SCHED_CAPACITY_SCALE / 4)) {
+		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN],
+			      uclamp_none(UCLAMP_MIN), false);
+	}
+
 	if (likely(!p->sched_reset_on_fork))
 		return;
 
@@ -2660,7 +2720,8 @@ static inline bool rq_has_pinned_tasks(struct rq *rq)
 
 /*
  * Per-CPU kthreads are allowed to run on !active && online CPUs, see
- * __set_cpus_allowed_ptr() and select_fallback_rq().
+ * __set_cpus_allowed_ptr() and select_fallback_rq(). Keep pause out of this
+ * hard eligibility check: it must never force affinity widening on hotplug.
  */
 static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 {
@@ -2694,6 +2755,18 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 
 	/* But are allowed during online. */
 	return cpu_online(cpu);
+}
+
+/* Keep the original legal target if no unpaused alternative is usable. */
+static inline int prefer_unpaused_cpu(struct task_struct *p, int cpu)
+{
+	if (rothko_cpu_paused(cpu)) {
+		int alt = rothko_sched_avoid_paused_cpu(p, cpu);
+
+		if (alt != cpu && is_cpu_allowed(p, alt))
+			return alt;
+	}
+	return cpu;
 }
 
 /*
@@ -2806,6 +2879,10 @@ struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
 {
 	/* Affinity changed (again). */
 	if (!is_cpu_allowed(p, dest_cpu))
+		return rq;
+
+	dest_cpu = prefer_unpaused_cpu(p, dest_cpu);
+	if (dest_cpu == cpu_of(rq))
 		return rq;
 
 	rq = move_queued_task(rq, rf, p, dest_cpu);
@@ -3359,7 +3436,8 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 	const struct cpumask *cpu_allowed_mask = task_cpu_possible_mask(p);
 	const struct cpumask *cpu_valid_mask = cpu_active_mask;
 	bool kthread = p->flags & PF_KTHREAD;
-	unsigned int dest_cpu;
+	cpumask_t valid_nopaused;
+	unsigned int dest_cpu, orig_cpu;
 	int ret = 0;
 
 	update_rq_clock(rq);
@@ -3413,8 +3491,17 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 	 * for groups of tasks (ie. cpuset), so that load balancing is not
 	 * immediately required to distribute the tasks within their new mask.
 	 */
-	dest_cpu = cpumask_any_and_distribute(cpu_valid_mask, ctx->new_mask);
+	if (rothko_pause_active()) {
+		cpumask_andnot(&valid_nopaused, cpu_valid_mask, &__cpu_pause_mask);
+		if (cpumask_intersects(&valid_nopaused, ctx->new_mask))
+			cpu_valid_mask = &valid_nopaused;
+	}
+	orig_cpu = dest_cpu = cpumask_any_and_distribute(cpu_valid_mask, ctx->new_mask);
 	trace_android_rvh_set_cpus_allowed_by_task(cpu_valid_mask, ctx->new_mask, p, &dest_cpu);
+	if (dest_cpu != orig_cpu &&
+	    (dest_cpu >= nr_cpu_ids || !cpumask_test_cpu(dest_cpu, ctx->new_mask) ||
+	     !cpumask_test_cpu(dest_cpu, cpu_valid_mask)))
+		dest_cpu = orig_cpu;
 	if (dest_cpu >= nr_cpu_ids) {
 		ret = -EINVAL;
 		goto out;
@@ -3451,7 +3538,7 @@ int __set_cpus_allowed_ptr(struct task_struct *p, struct affinity_context *ctx)
 	 * Masking should be skipped if SCA_USER or any of the SCA_MIGRATE_*
 	 * flags are set.
 	 */
-	if (!skip_user_ptr && p->user_cpus_ptr &&
+	if (!skip_user_ptr && !(ctx->flags & SCA_METIS) && p->user_cpus_ptr &&
 	    !(ctx->flags & (SCA_USER | SCA_MIGRATE_ENABLE | SCA_MIGRATE_DISABLE)) &&
 	    cpumask_and(rq->scratch_mask, ctx->new_mask, p->user_cpus_ptr))
 		ctx->new_mask = rq->scratch_mask;
@@ -3806,8 +3893,8 @@ int select_fallback_rq(int cpu, struct task_struct *p)
 	int dest_cpu = -1;
 
 	trace_android_rvh_select_fallback_rq(cpu, p, &dest_cpu);
-	if (dest_cpu >= 0)
-		return dest_cpu;
+	if ((unsigned int)dest_cpu < nr_cpu_ids && is_cpu_allowed(p, dest_cpu))
+		goto out;
 
 	/*
 	 * If the node that the CPU is on has been offlined, cpu_to_node()
@@ -3820,7 +3907,7 @@ int select_fallback_rq(int cpu, struct task_struct *p)
 		/* Look for allowed, online CPU in same node. */
 		for_each_cpu(dest_cpu, nodemask) {
 			if (is_cpu_allowed(p, dest_cpu))
-				return dest_cpu;
+				goto out;
 		}
 	}
 
@@ -3870,7 +3957,7 @@ out:
 		}
 	}
 
-	return dest_cpu;
+	return prefer_unpaused_cpu(p, dest_cpu);
 }
 EXPORT_SYMBOL_GPL(select_fallback_rq);
 
@@ -3900,9 +3987,9 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 	 *   not worry about this generic constraint ]
 	 */
 	if (unlikely(!is_cpu_allowed(p, cpu)))
-		cpu = select_fallback_rq(task_cpu(p), p);
+		return select_fallback_rq(task_cpu(p), p);
 
-	return cpu;
+	return prefer_unpaused_cpu(p, cpu);
 }
 
 void sched_set_stop_task(int cpu, struct task_struct *stop)
@@ -3992,7 +4079,7 @@ ttwu_stat(struct task_struct *p, int cpu, int wake_flags)
  */
 static inline void ttwu_do_wakeup(struct task_struct *p)
 {
-	p->is_blocked = 0;
+	WRITE_ONCE(p->is_blocked, 0);
 	WRITE_ONCE(p->__state, TASK_RUNNING);
 	trace_sched_wakeup(p);
 }
@@ -4554,6 +4641,8 @@ void sched_ttwu_pending(void *arg)
 	 */
 	WRITE_ONCE(rq->ttwu_pending, 0);
 	rq_unlock_irqrestore(rq, &rf);
+	if (rothko_cpu_paused(cpu_of(rq)))
+		rothko_sched_drain_pending(cpu_of(rq));
 }
 
 /*
@@ -4686,6 +4775,10 @@ static inline bool ttwu_queue_cond(struct task_struct *p, int cpu)
 static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 {
 	bool cond = false;
+
+	/* The on_cpu shortcut bypasses select_task_rq() entirely. */
+	if (rothko_cpu_paused(cpu))
+		return false;
 
 	trace_android_rvh_ttwu_cond(cpu, &cond);
 
@@ -5601,6 +5694,7 @@ void wake_up_new_task(struct task_struct *p)
 	struct rq_flags rf;
 	struct rq *rq;
 	int wake_flags = WF_FORK;
+	int en_flags = ENQUEUE_NOCLOCK | ENQUEUE_INITIAL;
 
 	trace_android_rvh_wake_up_new_task(p);
 
@@ -5617,12 +5711,14 @@ void wake_up_new_task(struct task_struct *p)
 	p->recent_used_cpu = task_cpu(p);
 	rseq_migrate(p);
 	__set_task_cpu(p, select_task_rq(p, task_cpu(p), &wake_flags));
+	if (wake_flags & WF_RQ_SELECTED)
+		en_flags |= ENQUEUE_RQ_SELECTED;
 	rq = __task_rq_lock(p, &rf);
 	update_rq_clock(rq);
 	post_init_entity_util_avg(p);
 	trace_android_rvh_new_task_stats(p);
 
-	activate_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_INITIAL);
+	activate_task(rq, p, en_flags);
 	trace_sched_wakeup_new(p);
 	wakeup_preempt(rq, p, wake_flags);
 	if (p->sched_class->task_woken) {
@@ -6276,6 +6372,7 @@ void sched_exec(void)
 
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
+		dest_cpu = prefer_unpaused_cpu(p, dest_cpu);
 		if (dest_cpu == smp_processor_id())
 			return;
 
@@ -6875,7 +6972,7 @@ static struct task_struct *
 pick_next_task(struct rq *rq, struct rq_flags *rf)
 {
 	struct task_struct *next, *p, *max;
-	const struct cpumask *smt_mask;
+	struct sched_dl_entity *max_dl_server;
 	bool fi_before = false;
 	bool core_clock_updated = (rq == rq->core);
 	unsigned long cookie;
@@ -6924,8 +7021,6 @@ pick_next_task(struct rq *rq, struct rq_flags *rf)
 	}
 
 	prev_balance(rq, rf);
-
-	smt_mask = cpu_smt_mask(cpu);
 
 restart:
 	need_sync |= !!rq->core->core_cookie;
@@ -6992,7 +7087,8 @@ restart:
 	 * Tie-break prio towards the current CPU
 	 */
 	max = NULL;
-	for_each_cpu_wrap(i, smt_mask, cpu) {
+	max_dl_server = NULL;
+	for_each_core_cpu_wrap(i, rq) {
 		rq_i = cpu_rq(i);
 
 		/*
@@ -7015,8 +7111,16 @@ restart:
 		rq_i->core_pick = p;
 		rq_i->core_dl_server = rq_i->dl_server;
 
-		if (!max || prio_less(max, p, fi_before))
+		/*
+		 * p->dl_server is only set once @p runs; rank a pick that
+		 * came through a DL server by that server.
+		 */
+		if (!max || __prio_less(max, max_dl_server,
+					p, rq_i->dl_server,
+					fi_before)) {
 			max = p;
+			max_dl_server = rq_i->dl_server;
+		}
 	}
 
 	cookie = rq->core->core_cookie = max->core_cookie;
@@ -7025,7 +7129,7 @@ restart:
 	 * For each thread: try and find a runnable task that matches @max or
 	 * force idle.
 	 */
-	for_each_cpu(i, smt_mask) {
+	for_each_core_cpu(i, rq) {
 		rq_i = cpu_rq(i);
 		p = rq_i->core_pick;
 
@@ -7035,10 +7139,15 @@ restart:
 				p = sched_core_find(rq_i, cookie);
 			if (!p)
 				p = idle_sched_class.pick_task(rq_i, rf);
+
+			/*
+			 * Neither a core tree pick nor idle comes through a
+			 * DL server; drop the one the replaced pick left.
+			 */
+			rq_i->core_dl_server = rq_i->dl_server = NULL;
 		}
 
 		rq_i->core_pick = p;
-		rq_i->core_dl_server = NULL;
 
 		if (p == rq_i->idle) {
 			if (rq_i->nr_running) {
@@ -7071,7 +7180,7 @@ restart:
 	 * their task. This ensures there is no inter-sibling overlap between
 	 * non-matching user state.
 	 */
-	for_each_cpu(i, smt_mask) {
+	for_each_core_cpu(i, rq) {
 		rq_i = cpu_rq(i);
 
 		/*
@@ -7149,7 +7258,7 @@ static bool try_steal_cookie(int this, int that)
 		if (p == src->core_pick || p == src->curr || p == src->donor)
 			goto next;
 
-		if (!is_cpu_allowed(p, this))
+		if (rothko_cpu_paused(this) || !is_cpu_allowed(p, this))
 			goto next;
 
 		if (p->core_occupation > dst->idle->core_occupation)
@@ -7378,7 +7487,7 @@ static bool try_to_block_task(struct rq *rq, struct task_struct *p,
 	unsigned long task_state = *task_state_p;
 
 	if (signal_pending_state(task_state, p)) {
-		p->is_blocked = 0;
+		WRITE_ONCE(p->is_blocked, 0);
 		WRITE_ONCE(p->__state, TASK_RUNNING);
 		*task_state_p = TASK_RUNNING;
 		clear_task_blocked_on(p, NULL);
@@ -7386,7 +7495,7 @@ static bool try_to_block_task(struct rq *rq, struct task_struct *p,
 		return false;
 	}
 
-	p->is_blocked = 1;
+	WRITE_ONCE(p->is_blocked, 1);
 
 	/*
 	 * We check should_block after signal_pending because we
@@ -7627,7 +7736,7 @@ find_proxy_task(struct rq *rq, struct task_struct *donor, struct rq_flags *rf)
 		/* if its PROXY_WAKING, do return migration or run if current */
 		if (blocked_on->lock == PROXY_WAKING) {
 			if (task_current(rq, p)) {
-				p->is_blocked = 0;
+				WRITE_ONCE(p->is_blocked, 0);
 				clear_task_blocked_on(p, PROXY_WAKING);
 				return p;
 			}
@@ -7663,7 +7772,7 @@ find_proxy_task(struct rq *rq, struct task_struct *donor, struct rq_flags *rf)
 			 * just run on this rq), or return-migrate the task.
 			 */
 			if (task_current(rq, p)) {
-				p->is_blocked = 0;
+				WRITE_ONCE(p->is_blocked, 0);
 				__clear_task_blocked_on(p, NULL);
 				return p;
 			}
@@ -7923,8 +8032,13 @@ static void __sched notrace __schedule(int sched_mode)
 	 */
 	prev_state = READ_ONCE(prev->__state);
 	if (sched_mode == SM_IDLE) {
-		/* SCX must consult the BPF scheduler to tell if rq is empty */
-		if (!rq->nr_running && !scx_enabled()) {
+		/*
+		 * SCX must consult the BPF scheduler to tell if rq is empty,
+		 * and core scheduling may need pick_next_task() to end forced
+		 * idle.
+		 */
+		if (!rq->nr_running && !scx_enabled() &&
+		    !sched_core_idle_needs_pick(rq)) {
 			next = prev;
 			goto picked;
 		}
@@ -8929,9 +9043,11 @@ const char *preempt_model_str(void)
 				       brace ? "," : "");
 
 		if (IS_ENABLED(CONFIG_PREEMPT_DYNAMIC)) {
+			int mode = preempt_dynamic_mode;
+
 			seq_buf_printf(&s, "(%s)%s",
-				       preempt_dynamic_mode >= 0 ?
-				       preempt_modes[preempt_dynamic_mode] : "undef",
+				       (mode >= 0 && mode < (int)ARRAY_SIZE(preempt_modes)) ?
+				       preempt_modes[mode] : "undef",
 				       brace ? "}" : "");
 			return seq_buf_str(&s);
 		}
@@ -9551,6 +9667,7 @@ int sched_cpu_deactivate(unsigned int cpu)
 	nohz_balance_exit_idle(rq);
 
 	set_cpu_active(cpu, false);
+	rothko_sched_cpu_deactivate(cpu);
 
 	/*
 	 * From this point forward, this CPU will refuse to run any task that

@@ -2575,24 +2575,30 @@ static struct dma_gen_buf *create_general_buffer_info(struct mtk_vcodec_ctx *ctx
 		return NULL;
 	}
 
-	dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+	if (ret) {
+		mtk_v4l2_err("begin CPU access fail ret %d", ret);
+		goto put_buf;
+	}
 	ret = dma_buf_vmap_unlocked(dmabuf, &map);
-	va = ret ? NULL : map.vaddr;
+	if (ret || iosys_map_is_null(&map)) {
+		mtk_v4l2_err("vmap fail ret %d", ret);
+		goto end_cpu_access;
+	}
+	/* The general buffer stores a normal CPU address for later use. */
+	if (map.is_iomem)
+		goto vunmap;
+	va = map.vaddr;
 
 	buf_att = dma_buf_attach(dmabuf, ctx->general_dev);
 	if (IS_ERR_OR_NULL(buf_att)) {
 		mtk_v4l2_err("attach fail ret %ld", PTR_ERR(buf_att));
-		dma_buf_vunmap_unlocked(dmabuf, &map);
-		dma_buf_put(dmabuf);
-		return NULL;
+		goto vunmap;
 	}
 	sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_BIDIRECTIONAL);
 	if (IS_ERR_OR_NULL(sgt)) {
 		mtk_v4l2_err("map attachment fail ret %ld", PTR_ERR(sgt));
-		dma_buf_detach(dmabuf, buf_att);
-		dma_buf_vunmap_unlocked(dmabuf, &map);
-		dma_buf_put(dmabuf);
-		return NULL;
+		goto detach;
 	}
 	dma_general_addr  = sg_dma_address(sgt->sgl);
 
@@ -2607,18 +2613,21 @@ static struct dma_gen_buf *create_general_buffer_info(struct mtk_vcodec_ctx *ctx
 			gen_buf_info->sgt = sgt;
 			mtk_v4l2_debug(4, "save general buf va %p dmabuf %p addr:%llx at %d",
 				va, dmabuf, (u64)dma_general_addr, i);
-			break;
+			return gen_buf_info;
 		}
 	}
-	if (gen_buf_info == NULL) {
-		mtk_v4l2_err("dma_buf_list is overflow!");
-		dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_BIDIRECTIONAL);
-		dma_buf_detach(dmabuf, buf_att);
-		dma_buf_vunmap_unlocked(dmabuf, &map);
-		dma_buf_put(dmabuf);
-	}
 
-	return gen_buf_info;
+	mtk_v4l2_err("dma_buf_list is overflow!");
+	dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_BIDIRECTIONAL);
+detach:
+	dma_buf_detach(dmabuf, buf_att);
+vunmap:
+	dma_buf_vunmap_unlocked(dmabuf, &map);
+end_cpu_access:
+	dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+put_buf:
+	dma_buf_put(dmabuf);
+	return NULL;
 }
 
 static struct dma_gen_buf *get_general_buffer_info(struct mtk_vcodec_ctx *ctx,
@@ -2651,12 +2660,14 @@ static void release_general_buffer_info(struct dma_gen_buf *gen_buf_info)
 	mtk_v4l2_debug(8, "dma_buf_put general_buf %p, dmabuf:%p, dma_addr:%llx",
 		gen_buf_info->va, gen_buf_info->dmabuf, (u64)gen_buf_info->dma_general_addr);
 
-	iosys_map_set_vaddr(&map, gen_buf_info->va);
 	dmabuf = gen_buf_info->dmabuf;
 
 	dma_buf_unmap_attachment_unlocked(gen_buf_info->buf_att, gen_buf_info->sgt, DMA_BIDIRECTIONAL);
 	dma_buf_detach(dmabuf, gen_buf_info->buf_att);
-	dma_buf_vunmap_unlocked(dmabuf, &map);
+	if (gen_buf_info->va) {
+		iosys_map_set_vaddr(&map, gen_buf_info->va);
+		dma_buf_vunmap_unlocked(dmabuf, &map);
+	}
 	dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 	dma_buf_put(dmabuf);
 
@@ -2731,23 +2742,6 @@ static int vb2ops_venc_buf_prepare(struct vb2_buffer *vb)
 			return -EINVAL;
 		}
 
-		// Check if need to proceed cache operations
-		vb2_v4l2 = container_of(vb, struct vb2_v4l2_buffer, vb2_buf);
-		mtkbuf = container_of(vb2_v4l2, struct mtk_video_enc_buf, vb);
-
-		if (vb->vb2_queue->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-			if (mtkbuf->general_user_fd > 0)
-				set_general_buffer(ctx, &mtkbuf->bs_buf, mtkbuf->general_user_fd);
-			else
-				mtkbuf->bs_buf.dma_general_buf = 0;
-
-			mtk_v4l2_debug(4, "[%d] general_buf fd = %d, dma_buf = %p, DMA=%pad",
-				ctx->id,
-				mtkbuf->general_user_fd,
-				mtkbuf->bs_buf.dma_general_buf,
-				&mtkbuf->bs_buf.dma_general_addr);
-		}
-
 		if (!(mtkbuf->flags & NO_CAHCE_CLEAN)) {
 			struct mtk_vcodec_mem src_mem;
 			struct dma_buf_attachment *buf_att;
@@ -2759,6 +2753,8 @@ static int vb2ops_venc_buf_prepare(struct vb2_buffer *vb)
 			}
 			// #endif OPLUS_BUG_COMPATIBILITY
 			buf_att = dma_buf_attach(vb->planes[i].dbuf, vb->vb2_queue->dev);
+			if (IS_ERR(buf_att))
+				return PTR_ERR(buf_att);
 			buf_att->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 			sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_TO_DEVICE);
 			if (IS_ERR_OR_NULL(sgt)) {
@@ -2784,6 +2780,18 @@ static int vb2ops_venc_buf_prepare(struct vb2_buffer *vb)
 				(unsigned int)src_mem.size,
 				vb->vb2_queue->dev);
 		}
+	}
+
+	/* Acquire the general buffer only after all planes are prepared. */
+	if (vb->vb2_queue->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		if (mtkbuf->general_user_fd > 0)
+			set_general_buffer(ctx, &mtkbuf->bs_buf, mtkbuf->general_user_fd);
+		else
+			mtkbuf->bs_buf.dma_general_buf = 0;
+
+		mtk_v4l2_debug(4, "[%d] general_buf fd = %d, dma_buf = %p, DMA=%pad",
+			ctx->id, mtkbuf->general_user_fd, mtkbuf->bs_buf.dma_general_buf,
+			&mtkbuf->bs_buf.dma_general_addr);
 	}
 
 	return 0;

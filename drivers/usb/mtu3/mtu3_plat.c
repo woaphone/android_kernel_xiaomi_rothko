@@ -489,6 +489,9 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	if (of_property_present(node, "mediatek,usb-mbist")) {
 		ssusb->usb_mbist = syscon_regmap_lookup_by_phandle(node, "mediatek,usb-mbist");
 		if (IS_ERR(ssusb->usb_mbist)) {
+			if (ssusb->clk_mgr)
+				return dev_err_probe(dev, PTR_ERR(ssusb->usb_mbist),
+						     "failed to get usb-mbist regmap\n");
 			dev_warn(dev, "failed to get usb-mbist regmap: %ld\n",
 				 PTR_ERR(ssusb->usb_mbist));
 			ssusb->usb_mbist = NULL;
@@ -759,6 +762,8 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 	int ret = 0;
 
 	/* Vendor clk-mgr manages peripheral/idle clocks and SPM votes directly. */
+	if (READ_ONCE(ssusb->otg_switch.host_cleanup_pending))
+		return -EBUSY;
 	if (ssusb->clk_mgr && !ssusb->is_host)
 		return 0;
 
@@ -794,6 +799,9 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 	}
 
 	ret = wait_for_ip_sleep(ssusb);
+	if (ret)
+		goto sleep_err;
+	ret = ssusb_wait_power_state(ssusb);
 	if (ret)
 		goto sleep_err;
 

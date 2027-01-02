@@ -128,8 +128,11 @@ int _adsp_register_feature(u32 cid, u32 fid, u32 opt)
 	if (!item->name)
 		return -EINVAL;
 
-	if (cid != ADSP_A_ID)
-		_adsp_register_feature(ADSP_A_ID, SYSTEM_FEATURE_ID, 0);
+	if (cid != ADSP_A_ID) {
+		ret = _adsp_register_feature(ADSP_A_ID, SYSTEM_FEATURE_ID, 0);
+		if (ret)
+			return ret;
+	}
 
 	mutex_lock(&ctrl->lock);
 
@@ -143,6 +146,9 @@ int _adsp_register_feature(u32 cid, u32 fid, u32 opt)
 	}
 
 	mutex_unlock(&ctrl->lock);
+	if (ret && cid != ADSP_A_ID)
+		_adsp_deregister_feature(ADSP_A_ID, SYSTEM_FEATURE_ID, 0);
+
 	return ret;
 }
 
@@ -241,10 +247,15 @@ int adsp_register_feature(enum adsp_feature_id fid)
 
 		flag = true;
 		ret = _adsp_register_feature(cid, fid, 0);
-
-		if (ret)
+		if (ret) {
 			pr_info("%s, failed core:%d, fid:%d, ret:%d",
 				__func__, cid, fid, ret);
+			while (--cid >= 0) {
+				if (is_feature_in_set(cid, fid))
+					_adsp_deregister_feature(cid, fid, 0);
+			}
+			return ret;
+		}
 	}
 
 	if (!flag)

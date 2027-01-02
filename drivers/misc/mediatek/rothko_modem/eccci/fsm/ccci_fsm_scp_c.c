@@ -171,7 +171,9 @@ static int scp_set_clk_cg(unsigned int on)
 				CCCI_ERROR_LOG(MD_SYS1, FSM,
 					"open scp clk fail:%s,ret=%d\n",
 					scp_clk_table[idx].clk_name, ret);
-				return -1;
+				while (idx > 0)
+					clk_disable_unprepare(scp_clk_table[--idx].clk_ref);
+				return ret;
 			}
 		} else
 			clk_disable_unprepare(scp_clk_table[idx].clk_ref);

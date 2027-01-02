@@ -968,13 +968,15 @@ static int smmu_pmu_probe(struct platform_device *pdev)
 	}
 
 	smmudev = of_find_device_by_node(smmu_node);
-	if (!smmudev) {
-		dev_err(dev, "Can't find smmu dev\n");
-		of_node_put(smmu_node);
-		return -EINVAL;
-	}
+	of_node_put(smmu_node);
+	if (!smmudev)
+		return -EPROBE_DEFER;
 
 	smmu = platform_get_drvdata(smmudev);
+	put_device(&smmudev->dev);
+	if (!smmu)
+		return -EPROBE_DEFER;
+
 	data = to_mtk_smmu_data(smmu);
 	plat_data = data->plat_data;
 	smmu_pmu->smmu = smmu;
@@ -994,35 +996,35 @@ static int smmu_pmu_probe(struct platform_device *pdev)
 
 	spin_lock_init(&smmu_pmu->pmu_lock);
 	irq = platform_get_irq_optional(pdev, 0);
-	if (irq > 0)
+	if (irq > 0) {
 		smmu_pmu->irq = irq;
-	else {
-		// for smmu with combined irq, register pmu to smmu and get
-		// irq callback
+		err = smmu_pmu_setup_irq(smmu_pmu);
+		if (err) {
+			dev_err(dev, "Setup irq failed, PMU @%pa\n", &res_0->start);
+			return err;
+		}
+	} else if (irq == -ENXIO) {
+		/* The SMMU dispatches the combined IRQ to this PMU. */
 		pmu_device = devm_kzalloc(dev, sizeof(*pmu_device), GFP_KERNEL);
 		if (!pmu_device)
 			return -ENOMEM;
 
 		pmu_device->dev = dev;
 		pmu_device->impl = &smmu_pmu_impl;
-		smmu_pmu->pmu_device = pmu_device;
-
-		mtk_smmu_register_pmu_device(pmu_device);
-	}
-
-	if (irq > 0) {
-		err = smmu_pmu_setup_irq(smmu_pmu);
-		if (err) {
-			dev_err(dev, "Setup irq failed, PMU @%pa\n", &res_0->start);
+		err = mtk_smmu_register_pmu_device(pmu_device);
+		if (err)
 			return err;
-		}
+		smmu_pmu->pmu_device = pmu_device;
+	} else {
+		return irq;
 	}
 
 	name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "smmuv3_pmcg_%llx",
 			      (res_0->start) >> SMMU_PMCG_PA_SHIFT);
 	if (!name) {
 		dev_err(dev, "Create name failed, PMU @%pa\n", &res_0->start);
-		return -EINVAL;
+		err = -ENOMEM;
+		goto out_unregister_irq;
 	}
 
 	if (!dev->of_node)
@@ -1039,7 +1041,7 @@ static int smmu_pmu_probe(struct platform_device *pdev)
 	if (err) {
 		dev_err(dev, "Error %d registering hotplug, PMU @%pa\n",
 			err, &res_0->start);
-		return err;
+		goto out_unregister_irq;
 	}
 
 	err = perf_pmu_register(&smmu_pmu->pmu, name, -1);
@@ -1058,6 +1060,9 @@ static int smmu_pmu_probe(struct platform_device *pdev)
 
 out_unregister:
 	cpuhp_state_remove_instance_nocalls(cpuhp_state_num, &smmu_pmu->node);
+out_unregister_irq:
+	if (smmu_pmu->pmu_device)
+		mtk_smmu_unregister_pmu_device(smmu_pmu->pmu_device);
 	return err;
 }
 

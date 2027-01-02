@@ -8,6 +8,7 @@
 #include <linux/device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/kthread.h>
+#include <linux/sizes.h>
 #include <linux/wait.h>
 
 #include "mtk-dsp-common.h"
@@ -78,6 +79,7 @@ static struct afe_offload_codec_t afe_offload_codec_info = {
 	.has_video = 0,
 };
 
+static DEFINE_SPINLOCK(offload_lock);
 static struct snd_compr_stream *offload_stream;
 
 static struct device *offload_dev;
@@ -87,7 +89,6 @@ static unsigned long ringbuf_writebk;
 static unsigned long long ringbufbridge_writebk;
 
 #ifdef use_wake_lock
-static DEFINE_SPINLOCK(offload_lock);
 struct wakeup_source *Offload_suspend_lock;
 #endif
 static struct mtk_base_dsp *dsp;
@@ -114,6 +115,8 @@ static void offloadservice_setwriteblocked(bool flag)
 
 static void offloadservice_releasewriteblocked(void)
 {
+	guard(spinlock_irqsave)(&offload_lock);
+
 	if (!offload_stream || !offload_stream->runtime) {
 		pr_info("%s offload_stream or offload_stream->runtime is NULL\n", __func__);
 		return;
@@ -242,7 +245,8 @@ static const struct snd_kcontrol_new Audio_snd_dloffload_controls[] = {
 #ifdef use_wake_lock
 static void mtk_compr_offload_int_wakelock(bool enable)
 {
-	spin_lock(&offload_lock);
+	guard(spinlock_irqsave)(&offload_lock);
+
 	if (enable ^ afe_offload_block.wakelock) {
 		if (enable)
 			aud_wake_lock(Offload_suspend_lock);
@@ -250,7 +254,6 @@ static void mtk_compr_offload_int_wakelock(bool enable)
 			aud_wake_unlock(Offload_suspend_lock);
 		afe_offload_block.wakelock = enable;
 	}
-	spin_unlock(&offload_lock);
 }
 #endif
 
@@ -354,62 +357,56 @@ static int mtk_compr_offload_drain(struct snd_compr_stream *stream)
 static int mtk_compr_offload_open(struct snd_soc_component *component,
 				  struct snd_compr_stream *stream)
 {
-	int ret = 0;
+	unsigned int size = READ_ONCE(offload_buffer_size);
+	struct mtk_base_dsp_mem *mem;
+	int ret;
+
+	if (!stream || !stream->device || !stream->runtime ||
+	    size < SZ_256K || size > OFFLOAD_SIZE_BYTES)
+		return -EINVAL;
+	if (offload_stream)
+		return -EBUSY;
+	if (!dsp)
+		dsp = get_dsp_base();
+	if (!dsp)
+		return -ENODEV;
+
+	mem = &dsp->dsp_mem[ID];
+	mem->gen_pool_buffer = mtk_get_adsp_dram_gen_pool(GENPOOL_ID);
+	if (!mem->gen_pool_buffer)
+		return -ENODEV;
+
 #ifdef use_wake_lock
+	if (!Offload_suspend_lock)
+		return -ENODEV;
 	mtk_compr_offload_int_wakelock(true);
 #endif
+	ret = mtk_scp_ipi_send(TASK_SCENE_PLAYBACK_MP3, AUDIO_IPI_MSG_ONLY,
+			       AUDIO_IPI_MSG_NEED_ACK, AUDIO_DSP_TASK_OPEN, 0, 0, NULL);
+	if (ret)
+		goto err_close;
+
+	ret = mtk_adsp_genpool_allocate_sharemem_ring(mem, size, ID);
+	if (ret)
+		goto err_close;
+
 	snd_compr_use_pause_in_draining(stream);
-
-	mtk_scp_ipi_send(TASK_SCENE_PLAYBACK_MP3,
-			 AUDIO_IPI_MSG_ONLY,
-			 AUDIO_IPI_MSG_NEED_ACK,
-			 AUDIO_DSP_TASK_OPEN,
-			 0,
-			 0,
-			 NULL);
-	offload_stream = stream;
-
-	if (dsp == NULL) {
-		dsp = (struct mtk_base_dsp *)get_dsp_base();
-		pr_debug("get_dsp_base again\n");
-	}
-
-	if (offload_buffer_size < 262144) { // 256K
-		pr_debug("%s err offload_buffer_size = %u\n", __func__, offload_buffer_size);
-		return -1;
-	}
-
-	/* gen pool related */
-	dsp->dsp_mem[ID].gen_pool_buffer =
-			mtk_get_adsp_dram_gen_pool(GENPOOL_ID);
-	if (dsp->dsp_mem[ID].gen_pool_buffer != NULL) {
-		pr_debug("gen_pool_avail = %zu poolsize = %zu\n",
-			gen_pool_avail(
-				dsp->dsp_mem[ID].gen_pool_buffer),
-			gen_pool_size(
-				dsp->dsp_mem[ID].gen_pool_buffer));
-
-		/* allocate ring buffer wioth share memory*/
-		ret = mtk_adsp_genpool_allocate_sharemem_ring(
-			      &dsp->dsp_mem[ID],
-			      offload_buffer_size,
-			      ID);
-		pr_debug("%s() allocate offload bufsize = %u\n", __func__, offload_buffer_size);
-
-		if (ret < 0) {
-			pr_debug("%s err\n", __func__);
-			return -1;
-		}
-		pr_debug("gen_pool_avail = %zu poolsize = %zu\n",
-			 gen_pool_avail(
-			 dsp->dsp_mem[ID].gen_pool_buffer),
-			 gen_pool_size(
-			 dsp->dsp_mem[ID].gen_pool_buffer));
-	}
-
 	afe_offload_service.vp_sync_support = adsp_task_get_latency_support();
+	scoped_guard(spinlock_irqsave, &offload_lock)
+		offload_stream = stream;
 
 	return 0;
+
+err_close:
+	/* The DSP may have opened the task even if its ACK was lost. */
+	mtk_scp_ipi_send(TASK_SCENE_PLAYBACK_MP3, AUDIO_IPI_MSG_ONLY,
+			 AUDIO_IPI_MSG_NEED_ACK, AUDIO_DSP_TASK_CLOSE, 0, 0, NULL);
+	scoped_guard(spinlock_irqsave, &offload_lock)
+		offload_stream = NULL;
+#ifdef use_wake_lock
+	mtk_compr_offload_int_wakelock(false);
+#endif
+	return ret;
 }
 
 static int mtk_afe_dloffload_probe(struct snd_soc_component *component)
@@ -428,6 +425,8 @@ static int mtk_afe_dloffload_probe(struct snd_soc_component *component)
 static int mtk_compr_offload_free(struct snd_soc_component *component,
 				  struct snd_compr_stream *stream)
 {
+	scoped_guard(spinlock_irqsave, &offload_lock)
+		offload_stream = NULL;
 	offloadservice_setwriteblocked(false);
 
 	if (dsp)

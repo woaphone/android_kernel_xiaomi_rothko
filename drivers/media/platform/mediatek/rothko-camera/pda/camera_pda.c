@@ -211,6 +211,9 @@ static void EnableClock(bool En)
 		spin_unlock(&g_PDA_SpinLock);
 
 		if (need_disable) {
+#ifdef PDA_MMQOS
+			pda_mmqos_bw_reset();
+#endif
 #ifndef FPGA_UT
 #ifdef FOR_DEBUG
 			LOG_INF("It's real ic load, Disable Clock");
@@ -2373,10 +2376,6 @@ static int PDA_Open(struct inode *a_pstInode, struct file *a_pstFile)
 
 static int PDA_Release(struct inode *a_pstInode, struct file *a_pstFile)
 {
-#ifdef PDA_MMQOS
-	pda_mmqos_bw_reset();
-#endif
-
 	//Disable clock
 	EnableClock(MFALSE);
 	LOG_INF("PDA release g_u4EnableClockCount: %d", g_u4EnableClockCount);

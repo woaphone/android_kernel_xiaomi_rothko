@@ -4719,6 +4719,17 @@ void kbase_device_pm_term(struct kbase_device *kbdev)
 #endif
 }
 
+static void kbase_release_clocks(struct kbase_device *kbdev)
+{
+	while (kbdev->nr_clocks) {
+		unsigned int i = --kbdev->nr_clocks;
+
+		clk_disable_unprepare(kbdev->clocks[i]);
+		clk_put(kbdev->clocks[i]);
+		kbdev->clocks[i] = NULL;
+	}
+}
+
 int power_control_init(struct kbase_device *kbdev)
 {
 #ifndef CONFIG_OF
@@ -4736,9 +4747,9 @@ int power_control_init(struct kbase_device *kbdev)
 	unsigned int i;
 #if defined(CONFIG_REGULATOR)
 	static const char * const regulator_names[] = {
-		"mali", "shadercores"
+		"mali", "shadercores", NULL
 	};
-	BUILD_BUG_ON(ARRAY_SIZE(regulator_names) < BASE_MAX_NR_CLOCKS_REGULATORS);
+	BUILD_BUG_ON(ARRAY_SIZE(regulator_names) - 1 < BASE_MAX_NR_CLOCKS_REGULATORS);
 #endif /* CONFIG_REGULATOR */
 
 	if (!kbdev)
@@ -4797,18 +4808,14 @@ int power_control_init(struct kbase_device *kbdev)
 				"Failed to prepare and enable clock (%d)\n",
 				err);
 			clk_put(kbdev->clocks[i]);
+			kbdev->clocks[i] = NULL;
 			break;
 		}
 	}
-	if (err == -EPROBE_DEFER) {
-		while (i > 0) {
-			clk_disable_unprepare(kbdev->clocks[--i]);
-			clk_put(kbdev->clocks[i]);
-		}
-		goto clocks_probe_defer;
-	}
-
 	kbdev->nr_clocks = i;
+	if (err == -EPROBE_DEFER)
+		goto clocks_probe_defer;
+
 	dev_dbg(&pdev->dev, "Clocks probed: %u\n", kbdev->nr_clocks);
 
 	/* Any error in parsing the OPP table from the device file
@@ -4824,7 +4831,7 @@ int power_control_init(struct kbase_device *kbdev)
 
 		if (kbdev->token < 0) {
 			err = kbdev->token;
-			goto regulators_probe_defer;
+			goto clocks_probe_defer;
 		}
 
 	}
@@ -4835,7 +4842,7 @@ int power_control_init(struct kbase_device *kbdev)
 
 		if (IS_ERR(kbdev->opp_table)) {
 			err = PTR_ERR(kbdev->opp_table);
-			goto regulators_probe_defer;
+			goto clocks_probe_defer;
 		}
 	}
 #endif /* (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE) */
@@ -4845,21 +4852,8 @@ int power_control_init(struct kbase_device *kbdev)
 #endif /* CONFIG_PM_OPP */
 	return 0;
 
-#if defined(CONFIG_PM_OPP) &&                                                                      \
-	((KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE) && defined(CONFIG_REGULATOR))
-regulators_probe_defer:
-	for (i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++) {
-		if (kbdev->clocks[i]) {
-			if (__clk_is_enabled(kbdev->clocks[i]))
-				clk_disable_unprepare(kbdev->clocks[i]);
-			clk_put(kbdev->clocks[i]);
-			kbdev->clocks[i] = NULL;
-		} else
-			break;
-	}
-#endif
-
 clocks_probe_defer:
+	kbase_release_clocks(kbdev);
 #if defined(CONFIG_REGULATOR)
 	for (i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++)
 		regulator_put(kbdev->regulators[i]);
@@ -4870,8 +4864,6 @@ clocks_probe_defer:
 
 void power_control_term(struct kbase_device *kbdev)
 {
-	unsigned int i;
-
 #if defined(CONFIG_PM_OPP)
 	dev_pm_opp_of_remove_table(kbdev->dev);
 #if defined(CONFIG_REGULATOR)
@@ -4885,18 +4877,10 @@ void power_control_term(struct kbase_device *kbdev)
 #endif /* CONFIG_REGULATOR */
 #endif /* CONFIG_PM_OPP */
 
-	for (i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++) {
-		if (kbdev->clocks[i]) {
-			if (__clk_is_enabled(kbdev->clocks[i]))
-				clk_disable_unprepare(kbdev->clocks[i]);
-			clk_put(kbdev->clocks[i]);
-			kbdev->clocks[i] = NULL;
-		} else
-			break;
-	}
+	kbase_release_clocks(kbdev);
 
 #if defined(CONFIG_OF) && defined(CONFIG_REGULATOR)
-	for (i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++) {
+	for (unsigned int i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++) {
 		if (kbdev->regulators[i]) {
 			regulator_put(kbdev->regulators[i]);
 			kbdev->regulators[i] = NULL;

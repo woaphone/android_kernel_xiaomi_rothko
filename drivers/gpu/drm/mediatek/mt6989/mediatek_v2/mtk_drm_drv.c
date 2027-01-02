@@ -1091,6 +1091,10 @@ static void mtk_atomit_doze_update_pq(struct drm_crtc *crtc, unsigned int stage,
 
 	mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
 		mtk_crtc->gce_obj.client[CLIENT_CFG]);
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		kfree(cb_data);
+		goto disable_mbox;
+	}
 	cb_data->crtc = crtc;
 	cb_data->cmdq_handle = cmdq_handle;
 
@@ -1134,9 +1138,13 @@ static void mtk_atomit_doze_update_pq(struct drm_crtc *crtc, unsigned int stage,
 		}
 	}
 
-	if (cmdq_pkt_flush_threaded(cmdq_handle, pq_bypass_cmdq_cb, cb_data) < 0)
+	if (cmdq_pkt_flush_threaded(cmdq_handle, pq_bypass_cmdq_cb, cb_data) < 0) {
 		DDPPR_ERR("failed to flush user_cmd\n");
+		cmdq_pkt_destroy(cmdq_handle);
+		kfree(cb_data);
+	}
 
+disable_mbox:
 #ifndef DRM_CMDQ_DISABLE
 	if (bypass) {
 		cmdq_mbox_stop(client); /* Before power off need stop first */
@@ -2216,6 +2224,29 @@ static void mtk_atomic_check_res_switch(struct mtk_drm_private *private,
 	}
 }
 
+static int mtk_wait_mml_flush(struct mtk_drm_crtc *mtk_crtc, unsigned int pf)
+{
+	atomic_t *pending = &mtk_crtc->wait_mml_last_job_is_flushed;
+	int cookie = atomic_read(pending);
+	long ret;
+
+	/* An unchanged MML layer has no new flush callback to wait for. */
+	if (!cookie)
+		return 0;
+
+	ret = wait_event_interruptible_timeout(mtk_crtc->signal_mml_last_job_is_flushed_wq,
+			atomic_read(pending) != cookie, msecs_to_jiffies(500));
+	if (ret < 0)
+		return ret;
+	if (!ret && atomic_cmpxchg(pending, cookie, 0) == cookie) {
+		wake_up_interruptible(&mtk_crtc->signal_mml_last_job_is_flushed_wq);
+		DDPPR_ERR("MML flush %d timed out, pf:%u\n", cookie, pf);
+		return -ETIMEDOUT;
+	}
+	DDP_PROFILE("[PROFILE] pf:%u mml last job is flushed\n", pf);
+	return 0;
+}
+
 static int mtk_atomic_commit(struct drm_device *drm,
 			     struct drm_atomic_state *state, bool async)
 {
@@ -2260,15 +2291,10 @@ static int mtk_atomic_commit(struct drm_device *drm,
 			return 0;
 		}
 
-		if (mtk_crtc->is_mml) {
-			/* if last frame is mml, need to wait job done before holding lock */
-			ret = wait_event_interruptible(mtk_crtc->signal_mml_last_job_is_flushed_wq,
-					atomic_read(&mtk_crtc->wait_mml_last_job_is_flushed));
-			if (ret) {
-				drm_atomic_helper_unprepare_planes(drm, state);
-				return ret;
-			}
-			DDP_PROFILE("[PROFILE] pf:%u mml last job is flushed\n", pf);
+		ret = mtk_wait_mml_flush(mtk_crtc, pf);
+		if (ret) {
+			drm_atomic_helper_unprepare_planes(drm, state);
+			return ret;
 		}
 		break;
 	}
@@ -2313,8 +2339,6 @@ static int mtk_atomic_commit(struct drm_device *drm,
 		crtc = private->crtc[i];
 		mtk_crtc = to_mtk_crtc(crtc);
 
-		atomic_set(&(mtk_crtc->wait_mml_last_job_is_flushed), 0);
-
 		DRM_MMP_MARK(mutex_lock, (unsigned long)&mtk_crtc->lock, i);
 
 		DDP_MUTEX_LOCK_NESTED(&mtk_crtc->lock, i, __func__, __LINE__);
@@ -2326,6 +2350,15 @@ static int mtk_atomic_commit(struct drm_device *drm,
 		mutex_unlock(&private->res_usage_lock);
 	}
 	mutex_nested_time_start = sched_clock();
+
+	/* A timed-out switch may still be using the current CRTC state. */
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, j) {
+		mtk_crtc = to_mtk_crtc(crtc);
+		if (atomic_read_acquire(&mtk_crtc->singal_for_mode_switch)) {
+			ret = -EBUSY;
+			goto mutex_unlock;
+		}
+	}
 
 	ret = drm_atomic_helper_swap_state(state, 0);
 	if (ret) {
@@ -7284,7 +7317,7 @@ int mtk_drm_disp_test_show(struct drm_crtc *crtc, bool enable)
 	struct mtk_plane_state *plane_state;
 	struct mtk_ddp_comp *ovl_comp = mtk_drm_disp_test_get_top_plane(mtk_crtc);
 	struct cmdq_pkt *cmdq_handle;
-	int layer_id;
+	int layer_id, ret = 0;
 
 	DDPINFO("%s+\n", __func__);
 
@@ -7314,6 +7347,10 @@ int mtk_drm_disp_test_show(struct drm_crtc *crtc, bool enable)
 	mtk_drm_idlemgr_kick(__func__, crtc, 0);
 
 	cmdq_handle = mtk_crtc_gce_commit_begin(crtc, NULL, NULL, false);
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+		return PTR_ERR(cmdq_handle) ?: -ENOMEM;
+	}
 
 	if (mtk_crtc->is_dual_pipe) {
 		struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
@@ -7342,15 +7379,17 @@ int mtk_drm_disp_test_show(struct drm_crtc *crtc, bool enable)
 	}
 
 #ifndef DRM_CMDQ_DISABLE
-	mtk_crtc_gce_flush(crtc, NULL, cmdq_handle, cmdq_handle);
-#endif
-
+	ret = mtk_crtc_gce_flush(crtc, NULL, cmdq_handle, cmdq_handle);
 #ifdef MTK_DRM_CMDQ_ASYNC
-	cmdq_pkt_wait_complete(cmdq_handle);
+	if (ret >= 0)
+		ret = cmdq_pkt_wait_complete(cmdq_handle);
+#endif
 #endif
 
 	cmdq_pkt_destroy(cmdq_handle);
 	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+	if (ret < 0)
+		return ret;
 
 #ifdef DRM_CMDQ_DISABLE
 	DDPMSG("%s: trigger without cmdq\n", __func__);
@@ -10248,6 +10287,7 @@ static void mtk_drm_shutdown(struct platform_device *pdev)
 	if (drm) {
 		/* skip all next atomic commit */
 		atomic_set(&private->kernel_pm.status, KERNEL_SHUTDOWN);
+		wake_up_interruptible(&private->kernel_pm.wq);
 		DDPMSG("%s status(%d)\n", __func__, atomic_read(&private->kernel_pm.status));
 		if (mtk_drm_pm_ctrl(private, DISP_PM_GET)) {
 			dev_err(&pdev->dev, "cannot power display for shutdown\n");

@@ -57,6 +57,39 @@ spinlock_t g_dsu_request_lock;
 
 DEFINE_MUTEX(g_mfg_lock);
 
+#if IS_ENABLED(CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE)
+/* Protected by g_mfg_lock. A failed power-off keeps the current reference. */
+static int gpu_slbc_gid = -1;
+
+static void gpu_slbc_get(void)
+{
+	struct slbc_gid_data slbc_data = { .sign = SLC_DATA_MAGIC };
+	int gid;
+
+	if (gpu_slbc_gid >= 0)
+		return;
+
+	gid = slbc_gid_val(ID_GPU);
+	if (slbc_gid_request(ID_GPU, &gid, &slbc_data))
+		return;
+	if (slbc_validate(ID_GPU, gid)) {
+		slbc_gid_release(ID_GPU, gid);
+		return;
+	}
+	gpu_slbc_gid = gid;
+}
+
+static void gpu_slbc_put(void)
+{
+	if (gpu_slbc_gid < 0)
+		return;
+
+	slbc_invalidate(ID_GPU, gpu_slbc_gid);
+	slbc_gid_release(ID_GPU, gpu_slbc_gid);
+	gpu_slbc_gid = -1;
+}
+#endif
+
 enum gpu_dvfs_status_step {
 	GPU_DVFS_STATUS_STEP_1 = 0x1,
 	GPU_DVFS_STATUS_STEP_2 = 0x2,
@@ -150,18 +183,18 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 	return 0;
 }
 
-static void pm_callback_power_off_nolock(struct kbase_device *kbdev)
+static int pm_callback_power_off_nolock(struct kbase_device *kbdev)
 {
 	dev_dbg(kbdev->dev, "%s\n", __func__);
 
 	if (mtk_common_gpufreq_bringup())
-		return;
+		return 0;
 
 	if (!gpufreq_power_ctrl_enable())
-		return;
+		return 0;
 
 	if (!mtk_common_pm_is_mfg_active())
-		return;
+		return 0;
 
 	gpu_dvfs_status_footprint(GPU_DVFS_STATUS_STEP_5);
 
@@ -179,24 +212,25 @@ static void pm_callback_power_off_nolock(struct kbase_device *kbdev)
 	/* on,off/ SWCG(BG3D)/ MTCMOS/ BUCK */
 	if (gpufreq_power_control(GPU_PWR_OFF) < 0) {
 		KBASE_PLATFORM_LOGE("Power Off Failed");
-		return;
+		mtk_common_pm_mfg_active();
+#if IS_ENABLED(CONFIG_MALI_MIDGARD_DVFS) && IS_ENABLED(CONFIG_MALI_MTK_DVFS_POLICY)
+		ged_dvfs_gpu_clock_switch_notify(GED_POWER_ON);
+#endif
+		return -EBUSY;
 	}
 
 	gpu_dvfs_status_footprint(GPU_DVFS_STATUS_STEP_8);
+	return 0;
 }
 
 
 static int pm_callback_power_on(struct kbase_device *kbdev)
 {
-	int ret = 1;
+	int ret;
 	unsigned long flags;
 #if IS_ENABLED(CONFIG_MALI_MTK_POWER_TRANSITION_TIMEOUT_DEBUG)
 	int ret_warn = 0;
 #endif /* CONFIG_MALI_MTK_POWER_TRANSITION_TIMEOUT_DEBUG */
-#if IS_ENABLED(CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE)
-	int gid = slbc_gid_val(ID_GPU);
-	struct slbc_gid_data slbc_data = {0x51ca11ca,0,0,0,0,0,0,0,0};
-#endif
 
 	dev_dbg(kbdev->dev, "%s %pK\n", __func__, (void *)kbdev->dev->pm_domain);
 
@@ -219,16 +253,16 @@ static int pm_callback_power_on(struct kbase_device *kbdev)
 #endif /* CONFIG_MALI_MTK_POWER_TRANSITION_TIMEOUT_DEBUG */
 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 
-#if IS_ENABLED(CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE)
-	slbc_gid_request(ID_GPU, &gid, &slbc_data);
-	slbc_validate(ID_GPU, slbc_gid_val(ID_GPU));
-#endif
-
 	mutex_lock(&g_mfg_lock);
+#if IS_ENABLED(CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE)
+	gpu_slbc_get();
+#endif
 	ret = pm_callback_power_on_nolock(kbdev);
 	if (unlikely(ret < 0)) {
 		dev_err(kbdev->dev, "[GPU] MFG power on failed (%d), skip power_change(1)\n", ret);
-		ret = 1;
+#if IS_ENABLED(CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE)
+		gpu_slbc_put();
+#endif
 	} else {
 		mtk_notify_gpu_power_change(1);
 	}
@@ -240,7 +274,7 @@ static int pm_callback_power_on(struct kbase_device *kbdev)
 static void pm_callback_power_off(struct kbase_device *kbdev)
 {
 	unsigned long flags;
-	struct arm_smccc_res res;
+	int ret;
 #if IS_ENABLED(CONFIG_MALI_MTK_POWER_TRANSITION_TIMEOUT_DEBUG)
 	int ret_warn = 0;
 #endif /* CONFIG_MALI_MTK_POWER_TRANSITION_TIMEOUT_DEBUG */
@@ -268,13 +302,19 @@ static void pm_callback_power_off(struct kbase_device *kbdev)
 	/* Power down the GPU immediately */
 	mutex_lock(&g_mfg_lock);
 	mtk_notify_gpu_power_change(0);
-	pm_callback_power_off_nolock(kbdev);
-	mutex_unlock(&g_mfg_lock);
-
+	ret = pm_callback_power_off_nolock(kbdev);
+	if (unlikely(ret < 0)) {
+		/* The void callback reports a failed transition via gpu_powered. */
+		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+		kbdev->pm.backend.gpu_powered = true;
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+		mtk_notify_gpu_power_change(1);
+	}
 #if IS_ENABLED(CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE)
-	slbc_invalidate(ID_GPU, slbc_gid_val(ID_GPU));
-	slbc_gid_release(ID_GPU, slbc_gid_val(ID_GPU));
+	else
+		gpu_slbc_put();
 #endif
+	mutex_unlock(&g_mfg_lock);
 }
 
 static void pm_callback_runtime_gpu_active(struct kbase_device *kbdev)
@@ -333,10 +373,10 @@ static void pm_callback_runtime_gpu_active(struct kbase_device *kbdev)
 #if IS_ENABLED(CONFIG_MALI_MTK_AUTOSUSPEND_DELAY)
 	target_fps = ged_kpi_get_target_fps();
 
-	if (target_fps < 0 || target_fps > 120)
+	if (target_fps < 0 || target_fps > 165)
 		target_fps = ged_kpi_get_panel_refresh_rate();
 
-	if (target_fps > 0 && target_fps <= 120) {
+	if (target_fps > 0 && target_fps <= 165) {
 		if (target_fps >= 90)
 			temp_autosuspend_delay_ms = KBASE_PLATFORM_MAX_SUSPEND_DELAY;
 		else
@@ -384,7 +424,6 @@ static void pm_callback_runtime_gpu_idle(struct kbase_device *kbdev)
 #endif /* CONFIG_MALI_MTK_POWER_TRANSITION_TIMEOUT_DEBUG */
 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 
-	pm_runtime_mark_last_busy(kbdev->dev);
 	pm_runtime_put_autosuspend(kbdev->dev);
 	kbdev->pm.runtime_active = false;
 }

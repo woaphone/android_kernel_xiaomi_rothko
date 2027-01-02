@@ -41,7 +41,7 @@
 #include <mt-plat/aee.h>
 #endif
 #include <linux/clk.h>
-#include <linux/suspend.h>
+#include <linux/rwsem.h>
 #include <linux/rtc.h>
 
 #include "modem_secure_base.h"
@@ -59,6 +59,13 @@
 
 #define UIDMASK 0x80000000
 #define TAG "dpmf"
+
+enum dpmaif_suspend_state {
+	DPMAIF_PM_UNINITIALIZED = -1,
+	DPMAIF_PM_ACTIVE,
+	DPMAIF_PM_SUSPENDED,
+	DPMAIF_PM_RESTORE_FAILED,
+};
 
 #ifdef CCCI_KMODULE_ENABLE
 /*
@@ -81,6 +88,7 @@ unsigned int            g_plat_inf;
 struct dpmaif_ctrl     *g_dpmaif_ctl;
 
 static atomic_t         g_tx_busy_assert_on;
+static DECLARE_RWSEM(dpmaif_tx_done_lock);
 
 #ifdef DPMAIF_REDUCE_RX_FLUSH
 int                     g_rx_flush_pkt_cnt;
@@ -1726,29 +1734,6 @@ static int dpmaif_rxqs_start(void)
 	return 0;
 }
 
-static inline int dpmaif_wait_resume_done(void)
-{
-	int cnt = 0;
-
-	while (atomic_read(&dpmaif_ctl->suspend_flag) == 1) {
-		cnt++;
-		if (cnt >= 1600000) {
-			CCCI_NORMAL_LOG(-1, TAG,
-				"[%s] warning: suspend_flag = 1; (cnt: %d)\n",
-				__func__, cnt);
-			pm_system_wakeup();
-			return -1;
-		}
-	}
-
-	if (cnt)
-		CCCI_NORMAL_LOG(-1, TAG,
-			"[%s] suspend_flag = 0; wait cnt: %d\n",
-			__func__, cnt);
-
-	return 0;
-}
-
 static inline unsigned int dpmaif_get_txq_drb_release_cnt(struct dpmaif_tx_queue *txq)
 {
 	unsigned int drb_rd_idx = (ops.drv_ul_get_rdidx(txq->index) / DPMAIF_UL_DRB_ENTRY_WORD);
@@ -1920,7 +1905,8 @@ static int dpmaif_txq_done_thread(void *arg)
 
 	while (1) {
 		ret = wait_event_interruptible(txq->txq_done_wait,
-			(atomic_read(&txq->txq_done) || kthread_should_stop()));
+			kthread_should_stop() || (atomic_read(&txq->txq_done) &&
+			!atomic_read(&dpmaif_ctl->suspend_flag)));
 
 		if (kthread_should_stop())
 			break;
@@ -1928,6 +1914,9 @@ static int dpmaif_txq_done_thread(void *arg)
 		if (ret == -ERESTARTSYS)
 			continue;
 
+		guard(rwsem_read)(&dpmaif_tx_done_lock);
+		if (atomic_read(&dpmaif_ctl->suspend_flag))
+			continue;
 		atomic_set(&txq->txq_done, 0);
 
 		if (dpmaif_ctl->dpmaif_state != DPMAIF_STATE_PWRON)
@@ -1936,13 +1925,6 @@ static int dpmaif_txq_done_thread(void *arg)
 		dpmaif_set_txq_thread_aff(&affinity_set, txq);
 
 		if (g_dpmf_ver < 3) {  //for version 1,2
-			if (dpmaif_wait_resume_done()) {
-				//if resume not done, will waiting 1ms
-				hrtimer_start(&txq->txq_done_timer,
-					ktime_set(0, 1000000), HRTIMER_MODE_REL);
-				continue;
-			}
-
 			if (atomic_read(&txq->txq_resume_done)) {
 				CCCI_NORMAL_LOG(0, TAG,
 					"[%s] txq%d tx_resume_done = %d\n",
@@ -2046,7 +2028,7 @@ static inline int dpmaif_tx_send_skb_check(int qno)
 	if (dpmaif_ctl->dpmaif_state != DPMAIF_STATE_PWRON)
 		return -CCCI_ERR_HIF_NOT_POWER_ON;
 
-	if (dpmaif_wait_resume_done())
+	if (atomic_read(&dpmaif_ctl->suspend_flag))
 		return -EBUSY;
 
 	if (atomic_read(&g_tx_busy_assert_on)) {
@@ -2339,6 +2321,12 @@ static int dpmaif_tx_send_skb_to_md(unsigned char hif_id, int qno,
 
 	spin_lock_irqsave(&txq->txq_lock, flags);
 
+	/* Suspend may have drained this queue after the initial check. */
+	if (atomic_read(&dpmaif_ctl->suspend_flag)) {
+		spin_unlock_irqrestore(&txq->txq_lock, flags);
+		return -EBUSY;
+	}
+
 	atomic_set(&txq->txq_processing, 1);
 
 	smp_mb(); /* for cpu exec. */
@@ -2373,6 +2361,17 @@ static void dpmaif_clear_traffic_data(void)
 }
 #endif
 
+static void dpmaif_reset_and_disable_clocks(void)
+{
+	if (g_dpmf_ver > 1) {
+		dpmaif_set_clk(0, dpmaif_ctl->clk_tbs);
+		ops.drv_hw_reset();
+	} else {
+		ops.drv_hw_reset();
+		dpmaif_set_clk(0, dpmaif_ctl->clk_tbs);
+	}
+}
+
 static int dpmaif_start(unsigned char hif_id)
 {
 	int ret = 0;
@@ -2397,8 +2396,18 @@ static int dpmaif_start(unsigned char hif_id)
 	if (dpmaif_rxqs_start())
 		return -1;
 
-	if (ccci_dpmaif_bat_start())
-		return -1;
+	ret = ccci_dpmaif_bat_start();
+	if (ret) {
+		int i;
+
+		/* BAT may already be visible to DMA. Reset before unmapping it. */
+		for (i = 0; i < dpmaif_ctl->real_rxq_num; i++)
+			dpmaif_ctl->rxq[i].started = false;
+		dpmaif_reset_and_disable_clocks();
+		ccci_dpmaif_bat_stop();
+		dpmaif_ctl->dpmaif_state = DPMAIF_STATE_PWROFF;
+		return ret;
+	}
 
 	if (dpmaif_txqs_start())
 		return -1;
@@ -2412,6 +2421,7 @@ static int dpmaif_start(unsigned char hif_id)
 
 	dpmaif_ctl->dpmaif_state = DPMAIF_STATE_PWRON;
 	atomic_set(&g_tx_busy_assert_on, 0);
+	atomic_cmpxchg(&dpmaif_ctl->suspend_flag, DPMAIF_PM_RESTORE_FAILED, DPMAIF_PM_ACTIVE);
 
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
 	dpmaif_clear_traffic_data();
@@ -2672,13 +2682,7 @@ static int dpmaif_stop(unsigned char hif_id)
 	/* rx bat buf clear */
 	ccci_dpmaif_bat_stop();
 
-	if (g_dpmf_ver > 1) {
-		dpmaif_set_clk(0, dpmaif_ctl->clk_tbs);
-		ops.drv_hw_reset();
-	} else {
-		ops.drv_hw_reset();
-		dpmaif_set_clk(0, dpmaif_ctl->clk_tbs);
-	}
+	dpmaif_reset_and_disable_clocks();
 
 	if (!txq_err && !rxq_err)
 		return 0;
@@ -2966,7 +2970,9 @@ static int dpmaif_empty_query(int qno)
 
 	txq = &dpmaif_ctl->txq[qno];
 
-	return (atomic_read(&txq->txq_budget) > (txq->drb_cnt / 8));
+	/* port_net ignores TX_FULL while the queue reports free space. */
+	return !atomic_read(&dpmaif_ctl->suspend_flag) &&
+		atomic_read(&txq->txq_budget) > txq->drb_cnt / 8;
 }
 
 static struct ccci_hif_ops g_dpmaif_ops = {
@@ -3152,7 +3158,7 @@ static int dpmaif_init_com(struct device *dev)
 	dpmaif_ctl->dev = dev;
 	dpmaif_ctl->hif_id = DPMAIF_HIF_ID;
 	dpmaif_ctl->dpmaif_state = DPMAIF_STATE_MIN;
-	atomic_set(&dpmaif_ctl->suspend_flag, -1);
+	atomic_set(&dpmaif_ctl->suspend_flag, DPMAIF_PM_UNINITIALIZED);
 
 	if (dpmaif_init_register(dev))
 		goto DPMAIF_INIT_FAIL;
@@ -3210,7 +3216,7 @@ static int dpmaif_init_com(struct device *dev)
 
 	ccci_hif_register(DPMAIF_HIF_ID, dpmaif_ctl, &g_dpmaif_ops);
 
-	atomic_set(&dpmaif_ctl->suspend_flag, 0);
+	atomic_set(&dpmaif_ctl->suspend_flag, DPMAIF_PM_ACTIVE);
 
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
 	timer_setup(&dpmaif_ctl->traffic_monitor, dpmaif_traffic_monitor_func, 0);
@@ -3256,14 +3262,62 @@ static int dpmaif_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int dpmaif_suspend(struct device *dev)
+{
+	unsigned long flags;
+	int i;
+
+	if (!dpmaif_ctl || atomic_read(&dpmaif_ctl->suspend_flag) < 0)
+		return 0;
+
+	/* Drain completions before they can race TX_FULL with a TX_IRQ. */
+	guard(rwsem_write)(&dpmaif_tx_done_lock);
+	atomic_set(&dpmaif_ctl->suspend_flag, DPMAIF_PM_SUSPENDED);
+	if (dpmaif_ctl->dpmaif_state != DPMAIF_STATE_PWRON)
+		return 0;
+
+	for (i = 0; i < DPMAIF_TXQ_NUM; i++) {
+		struct dpmaif_tx_queue *txq = &dpmaif_ctl->txq[i];
+
+		spin_lock_irqsave(&txq->txq_lock, flags);
+		if (txq->started)
+			ccci_port_queue_status_notify(dpmaif_ctl->hif_id, i, OUT, TX_FULL);
+		spin_unlock_irqrestore(&txq->txq_lock, flags);
+	}
+	return 0;
+}
+
+static int dpmaif_resume(struct device *dev)
+{
+	bool flow_control;
+	int i;
+
+	/* Also runs on suspend aborts before the noirq phase. */
+	if (!dpmaif_ctl || atomic_cmpxchg(&dpmaif_ctl->suspend_flag,
+			DPMAIF_PM_SUSPENDED, DPMAIF_PM_ACTIVE) != DPMAIF_PM_SUSPENDED)
+		return 0;
+
+	if (dpmaif_ctl->dpmaif_state != DPMAIF_STATE_PWRON)
+		return 0;
+
+	flow_control = ccci_md_get_cap_by_id() & MODEM_CAP_TXBUSY_STOP;
+	for (i = 0; i < DPMAIF_TXQ_NUM; i++) {
+		struct dpmaif_tx_queue *txq = &dpmaif_ctl->txq[i];
+
+		wake_up_all(&txq->txq_done_wait);
+		if (txq->started && !atomic_read(&g_tx_busy_assert_on) &&
+		    (!flow_control || dpmaif_empty_query(i)))
+			ccci_port_queue_status_notify(dpmaif_ctl->hif_id, i, OUT, TX_IRQ);
+	}
+	return 0;
+}
+
 static int dpmaif_suspend_noirq(struct device *dev)
 {
 	CCCI_NORMAL_LOG(-1, TAG, "[%s] dev: %p\n", __func__, dev);
 
 	if ((!dpmaif_ctl) || (atomic_read(&dpmaif_ctl->suspend_flag) < 0))
 		return 0;
-
-	atomic_set(&dpmaif_ctl->suspend_flag, 1);
 
 	if (dpmaif_ctl->dpmaif_state != DPMAIF_STATE_PWRON &&
 		dpmaif_ctl->dpmaif_state != DPMAIF_STATE_EXCEPTION)
@@ -3306,18 +3360,19 @@ static int dpmaif_resume_noirq(struct device *dev)
 
 	ret = ops.drv_resume_noirq(dev);
 	if (ret) {
+		atomic_set(&dpmaif_ctl->suspend_flag, DPMAIF_PM_RESTORE_FAILED);
 		CCCI_ERROR_LOG(0, TAG, "[%s] drv_resume_noirq fail: %d\n",
 			__func__, ret);
 		return ret;
 	}
 
 EXIT_FUNC:
-	atomic_set(&dpmaif_ctl->suspend_flag, 0);
-
 	return ret;
 }
 
 static const struct dev_pm_ops g_dpmaif_pm_ops = {
+	.suspend = dpmaif_suspend,
+	.resume = dpmaif_resume,
 	.suspend_noirq = dpmaif_suspend_noirq,
 	.resume_noirq = dpmaif_resume_noirq,
 };

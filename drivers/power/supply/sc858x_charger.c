@@ -499,7 +499,7 @@ static int sc858x_init_device(struct sc858x_chip *chip, int mode)
 		{ F_PMID2OUT_OVP_TH, cfg->pmid2out_ovp_threshold },
 		{ F_PMID2OUT_UVP_TH, cfg->pmid2out_uvp_threshold },
 		{ F_FSW_SET, cfg->fsw_set },
-		{ F_ACDRV_HI_EN, cfg->acdrv_hi_en ? 1 : 1 },
+		{ F_ACDRV_HI_EN, !!cfg->acdrv_hi_en },
 		{ F_SS_TIMEOUT, cfg->ss_timeout },
 		{ F_WD_TIMEOUT, 0 },
 		{ F_SENSE_R_MOHM, cfg->sense_r_mohm },

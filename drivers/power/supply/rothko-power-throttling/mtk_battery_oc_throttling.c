@@ -151,7 +151,9 @@ struct battery_oc_priv {
 	int unit_fg_cur;
 	int unit_multiple;
 	const struct battery_oc_data_t *ocdata;
-	int ppb_mode;
+	unsigned int ppb_mode;
+	bool irqs_enabled;
+	bool suspended;
 };
 
 struct battery_oc_callback_table {
@@ -162,6 +164,7 @@ struct battery_oc_callback_table {
 static struct battery_oc_callback_table occb_tb[OCCB_MAX_NUM] = { {0}, {0} };
 static int g_battery_oc_stop;
 static struct battery_oc_priv *bat_oc_data;
+static DEFINE_MUTEX(bat_oc_lock);
 
 static int __regmap_update_bits(struct regmap *regmap, const struct reg_t *reg,
 				unsigned int val)
@@ -408,13 +411,35 @@ static unsigned int to_fg_code(struct battery_oc_priv *priv, u64 cur_mA)
 	return (0xFFFF - cur_mA);
 }
 
+/*
+ * Both IRQs start disabled (IRQF_NO_AUTOEN). Mask the old level before
+ * changing oc_level, including when PPB resets it to zero.
+ */
+static void set_oc_irqs(struct battery_oc_priv *priv, bool enable)
+{
+	lockdep_assert_held(&bat_oc_lock);
+	enable = enable && !priv->ppb_mode && !priv->suspended;
+	if (priv->irqs_enabled == enable)
+		return;
+
+	if (priv->oc_enb_l[priv->oc_level]) {
+		if (enable)
+			enable_irq(priv->fg_cur_l_irq);
+		else
+			disable_irq_nosync(priv->fg_cur_l_irq);
+	}
+	if (priv->oc_enb_h[priv->oc_level]) {
+		if (enable)
+			enable_irq(priv->fg_cur_h_irq);
+		else
+			disable_irq_nosync(priv->fg_cur_h_irq);
+	}
+	priv->irqs_enabled = enable;
+}
+
 static void switch_bat_oc_level(struct battery_oc_priv *priv, int step)
 {
-	if (step && priv->oc_enb_h[priv->oc_level])
-		disable_irq_nosync(priv->fg_cur_h_irq);
-
-	if (step && priv->oc_enb_l[priv->oc_level])
-		disable_irq_nosync(priv->fg_cur_l_irq);
+	set_oc_irqs(priv, false);
 
 	// update current level
 	priv->oc_level = priv->oc_level + step;
@@ -426,24 +451,17 @@ static void switch_bat_oc_level(struct battery_oc_priv *priv, int step)
 	__regmap_update_bits(priv->regmap, &priv->ocdata->fg_cur_lth,
 		to_fg_code(priv, priv->oc_thd_l[priv->oc_level]));
 
-	// set property battery current interrupt
-	if (priv->oc_enb_l[priv->oc_level])
-		enable_irq(priv->fg_cur_l_irq);
-
-	if (priv->oc_enb_h[priv->oc_level])
-		enable_irq(priv->fg_cur_h_irq);
+	set_oc_irqs(priv, true);
 }
 
 static irqreturn_t fg_cur_h_int_handler(int irq, void *data)
 {
 	struct battery_oc_priv *priv = data;
 
-	if (priv->oc_level >= BATTERY_OC_LEVEL_NUM || priv->oc_level < BATTERY_OC_LEVEL_1
-		 || priv->ppb_mode != 0) {
-		pr_info("%s: wrong oc_level=%d, ppb_mode=%d\n", __func__, priv->oc_level,
-			priv->ppb_mode);
+	guard(mutex)(&bat_oc_lock);
+	if (!priv->irqs_enabled || priv->oc_level < BATTERY_OC_LEVEL_1 ||
+	    priv->oc_level >= BATTERY_OC_LEVEL_NUM || !priv->oc_enb_h[priv->oc_level])
 		return IRQ_HANDLED;
-	}
 
 	switch_bat_oc_level(priv, -1);
 
@@ -454,12 +472,10 @@ static irqreturn_t fg_cur_l_int_handler(int irq, void *data)
 {
 	struct battery_oc_priv *priv = data;
 
-	// filter wrong level
-	if (priv->oc_level > BATTERY_OC_LEVEL_NUM - 2 || priv->ppb_mode != 0) {
-		pr_info("%s: wrong oc_level=%d, ppb=%d\n", __func__, priv->oc_level,
-			priv->ppb_mode);
+	guard(mutex)(&bat_oc_lock);
+	if (!priv->irqs_enabled || priv->oc_level >= BATTERY_OC_LEVEL_NUM - 1 ||
+	    !priv->oc_enb_l[priv->oc_level])
 		return IRQ_HANDLED;
-	}
 
 	switch_bat_oc_level(priv, 1);
 
@@ -708,12 +724,12 @@ static int battery_oc_throttling_probe(struct platform_device *pdev)
 					fg_cur_h_int_handler, IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					"fg_cur_h", priv);
 	if (ret < 0)
-		dev_notice(&pdev->dev, "request fg_cur_h irq fail\n");
+		return dev_err_probe(&pdev->dev, ret, "request fg_cur_h irq failed\n");
 	ret = devm_request_threaded_irq(&pdev->dev, priv->fg_cur_l_irq, NULL,
 					fg_cur_l_int_handler, IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					"fg_cur_l", priv);
 	if (ret < 0)
-		dev_notice(&pdev->dev, "request fg_cur_l irq fail\n");
+		return dev_err_probe(&pdev->dev, ret, "request fg_cur_l irq failed\n");
 
 	ret = battery_oc_parse_dt(pdev);
 	if (ret < 0) {
@@ -721,32 +737,19 @@ static int battery_oc_throttling_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	guard(mutex)(&bat_oc_lock);
 	switch_bat_oc_level(priv, 0);
 
 	dev_info(&pdev->dev, "%dmA(0x%x), %dmA(0x%x) Done\n",
 		 priv->oc_thd_h[priv->oc_level], to_fg_code(priv, priv->oc_thd_h[priv->oc_level]),
 		 priv->oc_thd_l[priv->oc_level], to_fg_code(priv, priv->oc_thd_l[priv->oc_level]));
 
-	bat_oc_data = priv;
-
-	return battery_oc_throttling_create_proc(priv);
-}
-
-static int battery_oc_throttle_enable(struct battery_oc_priv *priv, int en)
-{
-	if (!en) {
-		//disable all interrupt
-		if (priv->oc_enb_l[priv->oc_level])
-			disable_irq_nosync(priv->fg_cur_l_irq);
-		if (priv->oc_enb_h[priv->oc_level])
-			disable_irq_nosync(priv->fg_cur_h_irq);
-	} else {
-		//enable property interrupt
-		if (priv->oc_enb_l[priv->oc_level])
-			enable_irq(priv->fg_cur_l_irq);
-		if (priv->oc_enb_h[priv->oc_level])
-			enable_irq(priv->fg_cur_h_irq);
+	ret = battery_oc_throttling_create_proc(priv);
+	if (ret) {
+		set_oc_irqs(priv, false);
+		return ret;
 	}
+	bat_oc_data = priv;
 	return 0;
 }
 
@@ -754,28 +757,33 @@ int bat_oc_set_ppb_mode(unsigned int mode)
 {
 	struct battery_oc_priv *priv;
 
-	if (!bat_oc_data) {
-		pr_info("[%s] get battery oc data fail\n", __func__);
-		return 0;
-	}
+	guard(mutex)(&bat_oc_lock);
 	priv = bat_oc_data;
-	priv->ppb_mode = mode;
+	if (!priv || priv->ppb_mode == mode)
+		return 0;
 
-	if (mode != 0) {
-		battery_oc_throttle_enable(priv, 0);
+	priv->ppb_mode = mode;
+	if (mode) {
+		set_oc_irqs(priv, false);
 		if (priv->oc_level) {
 			priv->oc_level = 0;
 			exec_battery_oc_callback(priv->oc_level);
 		}
-	} else
+	} else {
 		switch_bat_oc_level(priv, 0);
-
+	}
 	return 0;
 }
 EXPORT_SYMBOL(bat_oc_set_ppb_mode);
 
 static void battery_oc_throtting_remove(struct platform_device *pdev)
 {
+	struct battery_oc_priv *priv = platform_get_drvdata(pdev);
+
+	scoped_guard(mutex, &bat_oc_lock) {
+		bat_oc_data = NULL;
+		set_oc_irqs(priv, false);
+	}
 	remove_proc_subtree(MTK_BATOC_DIR_NAME, NULL);
 }
 
@@ -783,13 +791,9 @@ static int __maybe_unused battery_oc_throttling_suspend(struct device *d)
 {
 	struct battery_oc_priv *priv = dev_get_drvdata(d);
 
-	//disable all interrupt
-	if (priv->oc_enb_l[priv->oc_level])
-		disable_irq_nosync(priv->fg_cur_l_irq);
-
-	if (priv->oc_enb_h[priv->oc_level])
-		disable_irq_nosync(priv->fg_cur_h_irq);
-
+	guard(mutex)(&bat_oc_lock);
+	priv->suspended = true;
+	set_oc_irqs(priv, false);
 	return 0;
 }
 
@@ -797,13 +801,9 @@ static int __maybe_unused battery_oc_throttling_resume(struct device *d)
 {
 	struct battery_oc_priv *priv = dev_get_drvdata(d);
 
-	//enable property interrupt
-	if (priv->oc_enb_l[priv->oc_level])
-		enable_irq(priv->fg_cur_l_irq);
-
-	if (priv->oc_enb_h[priv->oc_level])
-		enable_irq(priv->fg_cur_h_irq);
-
+	guard(mutex)(&bat_oc_lock);
+	priv->suspended = false;
+	set_oc_irqs(priv, true);
 	return 0;
 }
 

@@ -22992,7 +22992,12 @@ static int mt6681_codec_probe(struct snd_soc_component *cmpnt)
 
 static void mt6681_codec_remove(struct snd_soc_component *cmpnt)
 {
-	snd_soc_component_exit_regmap(cmpnt);
+	/*
+	 * priv->regmap is borrowed from the parent MFD via dev_get_regmap();
+	 * do not call snd_soc_component_exit_regmap(), which calls regmap_exit()
+	 * and frees the parent's regmap (slab double-free on deferred probe).
+	 */
+	cmpnt->regmap = NULL;
 }
 
 static const struct snd_soc_component_driver mt6681_soc_component_driver = {

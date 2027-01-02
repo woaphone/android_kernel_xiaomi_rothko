@@ -254,14 +254,14 @@ CONFIG_MALI_MTK_MEMTRACK=y
 # CONFIG_MALI_KUTF is not set
 # CONFIG_MALI_NO_MALI is not set
 # CONFIG_MALI_MTK_MGMM is not set
-# CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE is not set
+CONFIG_MALI_MTK_SLC_ALL_CACHE_MODE=y
 CONFIG_PM_DEVFREQ=y
 CONFIG_MTK_ROTHKO_DDR_DEVFREQ=y
 CONFIG_MTK_PERFORMANCE_MODULE=y
 CONFIG_MTK_FPSGO_V3=y
 CONFIG_MTK_C2PS=y
 CONFIG_MTK_FPSGO_NATIVE_XGF=y
-CONFIG_MTK_FPSGO_DDR_RESCUE_DEFAULT=y
+CONFIG_MTK_FPSGO_DDR_RESCUE_DEFAULT=n
 CONFIG_DEVFREQ_THERMAL=y
 CONFIG_THERMAL_STATISTICS=y
 CONFIG_MTK_THERMAL=y
@@ -286,8 +286,7 @@ CONFIG_MEDIATEK_WATCHDOG=y
 CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y
 CONFIG_WATCHDOG_OPEN_TIMEOUT=0
 
-# Keep LK clocks until the rebuilt board consumers take ownership.
-CONFIG_CMDLINE="console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan.stacktrace=off kvm-arm.mode=protected bootconfig clk_ignore_unused" # nocheck: The dedicated NoGZ VHE fragment replaces this value.
+CONFIG_CMDLINE="console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan.stacktrace=off kvm-arm.mode=protected bootconfig" # nocheck: The dedicated NoGZ VHE fragment replaces this value.
 
 CONFIG_REGULATOR_ROTHKO_WL2868C=y
 CONFIG_MTK_APUSYS_SUPPORT=y

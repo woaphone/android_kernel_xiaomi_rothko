@@ -1113,12 +1113,14 @@ static void cmdq_task_exec(struct cmdq_pkt *pkt, struct cmdq_thread *thread)
 	} while (++i < alloc_retry_cnt);
 
 	if (!task) {
-		cmdq_task_callback(pkt, -ENOMEM);
+		/* Only the flush wrapper may complete a rejected submission. */
+		if (pkt->flush_item)
+			cmdq_task_callback(pkt, -ENOMEM);
 		cmdq_mtcmos_by_fast(cmdq, false);
 		cmdq_trace_end("%s pkt:%p", __func__, pkt);
 		return;
 	}
-	pkt->task_alloc = true;
+	WRITE_ONCE(pkt->task_alloc, true);
 
 #if IS_ENABLED(CONFIG_CMDQ_MMPROFILE_SUPPORT)
 	mmprofile_log_ex(cmdq_mmp.submit, MMPROFILE_FLAG_PULSE,

@@ -425,10 +425,22 @@ static int apu_init_ipi_top_handler(void *data, unsigned int len, void *priv)
 	return IRQ_HANDLED;
 }
 
+void apu_put_init_power(struct mtk_apu *apu)
+{
+	int ret;
+
+	if (!(apu->platdata->flags & F_FAST_ON_OFF))
+		return;
+
+	/* The platform tests and consumes the INIT reference under power_lock. */
+	ret = apu_power_on_off(apu->pdev, APU_IPI_INIT, 0, 1);
+	if (ret)
+		dev_warn(apu->dev, "failed to release INIT power (%d)\n", ret);
+}
+
 static void apu_init_ipi_bottom_handler(void *data, unsigned int len, void *priv)
 {
 	struct mtk_apu *apu = priv;
-	int ret;
 
 	strscpy(apu->run.fw_ver, data, APU_FW_VER_LEN);
 
@@ -436,9 +448,7 @@ static void apu_init_ipi_bottom_handler(void *data, unsigned int len, void *priv
 	apu->run.signaled = 1;
 	wake_up_interruptible(&apu->run.wq);
 
-	ret = apu_power_on_off(apu->pdev, APU_IPI_INIT, 0, 1);
-	if (ret)
-		dev_info(apu->dev, "%s: call apu_power_on_off fail(%d)\n", __func__, ret);
+	apu_put_init_power(apu);
 }
 
 static irqreturn_t apu_ipi_handler(int irq, void *priv)

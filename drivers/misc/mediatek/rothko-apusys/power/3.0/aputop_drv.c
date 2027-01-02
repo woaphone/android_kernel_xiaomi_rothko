@@ -87,7 +87,9 @@ static int aputop_pwr_on_rpm_cb(struct device *dev)
 	}
 
 	apu_pwr_wake_lock();
-	ret =  pwr_data->plat_aputop_on(dev);
+	ret = pwr_data->plat_aputop_on(dev);
+	if (ret)
+		apu_pwr_wake_unlock();
 
 	return ret;
 }

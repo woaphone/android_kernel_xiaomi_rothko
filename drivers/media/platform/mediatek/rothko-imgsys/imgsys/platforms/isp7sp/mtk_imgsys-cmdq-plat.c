@@ -58,6 +58,8 @@ static u32 is_stream_off;
 static u32 is_sec_task_create;
 #endif
 static struct imgsys_event_history event_hist[IMGSYS_CMDQ_SYNC_POOL_NUM];
+/* Serialize a shortened submission with the ordered completion worker. */
+static DEFINE_MUTEX(imgsys_task_done_lock);
 
 #ifdef IMGSYS_CMDQ_CBPARAM_NUM
 static struct mtk_imgsys_cb_param g_cb_param[IMGSYS_CMDQ_CBPARAM_NUM];
@@ -88,56 +90,87 @@ enum {
 	SMI_WRITE
 };
 
-void imgsys_cmdq_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev, const int nr_imgsys_dev)
+static void imgsys_cmdq_destroy_clients(struct cmdq_client **clients, int count)
+{
+	while (count > 0) {
+		struct cmdq_client *client = clients[--count];
+
+		if (!IS_ERR_OR_NULL(client))
+			cmdq_mbox_destroy(client);
+		clients[count] = NULL;
+	}
+}
+
+static void imgsys_cmdq_release_channels(void)
+{
+#if IMGSYS_SECURE_ENABLE
+	imgsys_cmdq_destroy_clients(imgsys_sec_clt, IMGSYS_SEC_THD);
+#endif
+	imgsys_cmdq_destroy_clients(imgsys_clt, IMGSYS_NOR_THD);
+#if CMDQ_CB_KTHREAD
+	if (imgsys_cmdq_kworker_task) {
+		kthread_stop(imgsys_cmdq_kworker_task);
+		imgsys_cmdq_kworker_task = NULL;
+	}
+#else
+	if (imgsys_cmdq_wq) {
+		destroy_workqueue(imgsys_cmdq_wq);
+		imgsys_cmdq_wq = NULL;
+	}
+#endif
+}
+
+static int imgsys_cmdq_create_clients(struct device *dev, struct cmdq_client **clients,
+				      int first, int count)
+{
+	int i;
+
+	for (i = 0; i < count; i++) {
+		struct cmdq_client *client = cmdq_mbox_create(dev, first + i);
+
+		if (IS_ERR_OR_NULL(client))
+			return dev_err_probe(dev, client ? PTR_ERR(client) : -ENODEV,
+					     "failed to create CMDQ channel %d\n", first + i);
+		clients[i] = client;
+	}
+	return 0;
+}
+
+int imgsys_cmdq_init_plat7sp_checked(struct mtk_imgsys_dev *imgsys_dev, int nr_imgsys_dev);
+
+int imgsys_cmdq_init_plat7sp_checked(struct mtk_imgsys_dev *imgsys_dev, int nr_imgsys_dev)
 {
 	struct device *dev = imgsys_dev->dev;
-	u32 idx = 0;
+	int idx, ret;
 
-	pr_info("%s: +, dev(0x%lx), num(%d)\n", __func__, (unsigned long)dev, nr_imgsys_dev);
-
-	/* Only first user has to do init work queue */
 	if (nr_imgsys_dev == 1) {
 #if CMDQ_CB_KTHREAD
 		kthread_init_worker(&imgsys_cmdq_worker);
 		imgsys_cmdq_kworker_task = kthread_run(kthread_worker_fn,
 			&imgsys_cmdq_worker, "imgsys-cmdqcb");
 		if (IS_ERR(imgsys_cmdq_kworker_task)) {
-			dev_info(dev, "%s: failed to start imgsys_cmdqcb kthread worker\n",
-				__func__);
+			ret = PTR_ERR(imgsys_cmdq_kworker_task);
 			imgsys_cmdq_kworker_task = NULL;
-		} else
-			// #ifndef OPLUS_FEATURE_CAMERA_COMMON
-			// sched_set_normal(imgsys_cmdq_kworker_task, -20);
-			// #else /*OPLUS_FEATURE_CAMERA_COMMON*/
-			sched_set_fifo_low(imgsys_cmdq_kworker_task);
-			// #endif /*OPLUS_FEATURE_CAMERA_COMMON*/
+			return ret;
+		}
+		sched_set_fifo_low(imgsys_cmdq_kworker_task);
 #else
 		imgsys_cmdq_wq = alloc_ordered_workqueue("%s",
 				__WQ_LEGACY | WQ_MEM_RECLAIM |
 				WQ_FREEZABLE | WQ_HIGHPRI,
 			"imgsys_cmdq_cb_wq");
 		if (!imgsys_cmdq_wq)
-			pr_info("%s: Create workquque IMGSYS-CMDQ fail!\n",
-				__func__);
+			return -ENOMEM;
 #endif
-	}
-
-	switch (nr_imgsys_dev) {
-	case 1: /* DIP */
-		/* request thread by index (in dts) 0 */
-		for (idx = 0; idx < IMGSYS_NOR_THD; idx++) {
-			imgsys_clt[idx] = cmdq_mbox_create(dev, idx);
-			pr_info("%s: cmdq_mbox_create(%d, 0x%lx)\n", __func__, idx, (unsigned long)imgsys_clt[idx]);
-		}
+		ret = imgsys_cmdq_create_clients(dev, imgsys_clt, 0, IMGSYS_NOR_THD);
+		if (ret)
+			goto err_release;
 #if IMGSYS_SECURE_ENABLE
 		if (!IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST)) {
-			for (idx = 0; idx < IMGSYS_SEC_THD; idx++) {
-				u32 channel = IMGSYS_NOR_THD + IMGSYS_PWR_THD + idx;
-
-				imgsys_sec_clt[idx] = cmdq_mbox_create(dev, channel);
-				pr_info("%s: cmdq_mbox_create sec_thd(%u, %p)\n",
-					__func__, channel, imgsys_sec_clt[idx]);
-			}
+			ret = imgsys_cmdq_create_clients(dev, imgsys_sec_clt,
+					IMGSYS_NOR_THD + IMGSYS_PWR_THD, IMGSYS_SEC_THD);
+			if (ret)
+				goto err_release;
 		}
 #endif
 		/* parse hardware event */
@@ -149,9 +182,8 @@ void imgsys_cmdq_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev, const int nr_im
 				idx, imgsys_event[idx].dts_name,
 				imgsys_event[idx].event);
 		}
-		break;
-	default:
-		break;
+	} else if (IS_ERR_OR_NULL(imgsys_clt[0])) {
+		return -ENODEV;
 	}
 
 	mtk_imgsys_cmdq_qof_init(imgsys_dev, imgsys_clt[0]);
@@ -163,12 +195,23 @@ void imgsys_cmdq_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev, const int nr_im
 #endif
 	mutex_init(&imgsys_dev->vss_blk_lock);
 	mutex_init(&imgsys_dev->sec_task_lock);
+	return 0;
+
+err_release:
+	imgsys_cmdq_release_channels();
+	return ret;
+}
+
+void imgsys_cmdq_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev, const int nr_imgsys_dev)
+{
+	int ret = imgsys_cmdq_init_plat7sp_checked(imgsys_dev, nr_imgsys_dev);
+
+	if (ret)
+		dev_err(imgsys_dev->dev, "CMDQ init failed: %d\n", ret);
 }
 
 void imgsys_cmdq_release_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 {
-	u32 idx = 0;
-
 	pr_info("%s: +\n", __func__);
 
 	/* QOF frees DMA buffers through the primary client. */
@@ -176,27 +219,7 @@ void imgsys_cmdq_release_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 		MTK_IMGSYS_QOF_NEED_RUN(imgsys_dev->qof_ver,
 			mtk_imgsys_cmdq_qof_release(imgsys_dev, imgsys_clt[0]));
 
-	/* Destroy cmdq client */
-	for (idx = 0; idx < IMGSYS_NOR_THD; idx++) {
-		cmdq_mbox_destroy(imgsys_clt[idx]);
-		imgsys_clt[idx] = NULL;
-	}
-	#if IMGSYS_SECURE_ENABLE
-	for (idx = 0; idx < IMGSYS_SEC_THD; idx++) {
-		cmdq_mbox_destroy(imgsys_sec_clt[idx]);
-		imgsys_sec_clt[idx] = NULL;
-	}
-	#endif
-
-	/* Release work_quque */
-#if CMDQ_CB_KTHREAD
-	if (imgsys_cmdq_kworker_task)
-		kthread_stop(imgsys_cmdq_kworker_task);
-#else
-	flush_workqueue(imgsys_cmdq_wq);
-	destroy_workqueue(imgsys_cmdq_wq);
-	imgsys_cmdq_wq = NULL;
-#endif
+	imgsys_cmdq_release_channels();
 	mutex_destroy(&imgsys_dev->dvfs_qos_lock);
 	mutex_destroy(&imgsys_dev->power_ctrl_lock);
 #ifdef IMGSYS_CMDQ_CBPARAM_NUM
@@ -641,8 +664,6 @@ static void imgsys_cmdq_fence_rmcb_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 		dma_fence_remove_callback(
 							imgsys_fence->kfence,
 							&(imgsys_fence->cb));
-		dma_fence_put(imgsys_fence->kfence);
-		imgsys_fence->kfence = NULL;
 
 		if (imgsys_fence_dbg_enable_plat7sp()) {
 			dev_info(imgsys_dev->dev,
@@ -654,8 +675,45 @@ static void imgsys_cmdq_fence_rmcb_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				imgsys_fence->thd_idx, imgsys_fence->event_id,
 				atomic_read(&imgsys_fence->kfence->refcount.refcount.refs));
 		}
+		dma_fence_put(imgsys_fence->kfence);
+		imgsys_fence->kfence = NULL;
 	}
 
+}
+
+static void imgsys_cmdq_release_task(struct mtk_imgsys_cb_param *cb_param)
+{
+	struct mtk_imgsys_dev *imgsys_dev = cb_param->imgsys_dev;
+
+	imgsys_cmdq_fence_notify_plat7sp(imgsys_dev, cb_param);
+	imgsys_cmdq_fence_rmcb_plat7sp(imgsys_dev, cb_param);
+#ifndef CONFIG_FPGA_EARLY_PORTING
+	mtk_imgsys_power_ctrl_plat7sp(imgsys_dev, false);
+#endif
+}
+
+static void imgsys_cmdq_put_cb_param(struct mtk_imgsys_cb_param *cb_param)
+{
+#ifdef IMGSYS_CMDQ_CBPARAM_NUM
+	if (!cb_param->isDynamic) {
+		mutex_lock(&g_cb_param_lock);
+		cb_param->isOccupy = false;
+		mutex_unlock(&g_cb_param_lock);
+		return;
+	}
+#endif
+	vfree(cb_param);
+}
+
+static void imgsys_cmdq_put_qos(struct mtk_imgsys_dev *imgsys_dev,
+				struct swfrm_info_t *frm_info)
+{
+#if DVFS_QOS_READY
+	mutex_lock(&imgsys_dev->dvfs_qos_lock);
+	mtk_imgsys_mmdvfs_mmqos_cal_plat7sp(imgsys_dev, frm_info, 0);
+	mtk_imgsys_mmdvfs_set_plat7sp(imgsys_dev, frm_info, 0);
+	mutex_unlock(&imgsys_dev->dvfs_qos_lock);
+#endif
 }
 
 #if CMDQ_CB_KTHREAD
@@ -700,12 +758,7 @@ static void imgsys_cmdq_cb_work_plat7sp(struct work_struct *work)
 		cb_param->pkt_ofst[3], cb_param->pkt_ofst[4]);
     }
 
-	imgsys_cmdq_fence_notify_plat7sp(imgsys_dev, cb_param);
-	imgsys_cmdq_fence_rmcb_plat7sp(imgsys_dev, cb_param);
-
-#ifndef CONFIG_FPGA_EARLY_PORTING
-	mtk_imgsys_power_ctrl_plat7sp(imgsys_dev, false);
-#endif
+	imgsys_cmdq_release_task(cb_param);
 
 	if (imgsys_cmdq_ts_enable_plat7sp()) {
 		for (idx = 0; idx < cb_param->task_cnt; idx++) {
@@ -797,8 +850,7 @@ static void imgsys_cmdq_cb_work_plat7sp(struct work_struct *work)
 	req_no = cb_param->frm_info->request_no;
 	frm_no = cb_param->frm_info->frame_no;
 
-	cb_param->frm_info->cb_frmcnt++;
-	cb_frm_cnt = cb_param->frm_info->cb_frmcnt;
+	cb_frm_cnt = READ_ONCE(cb_param->frm_info->cb_frmcnt) + 1;
 
 	if (wpebw_en > 0) {
 		for (idx = 0; idx < cb_param->task_cnt; idx++) {
@@ -873,8 +925,11 @@ static void imgsys_cmdq_cb_work_plat7sp(struct work_struct *work)
 	}
 #endif
 
-	if (cb_param->isBlkLast && cb_param->user_cmdq_cb &&
-		((cb_param->frm_info->total_taskcnt == cb_frm_cnt) || cb_param->is_earlycb)) {
+	mutex_lock(&imgsys_task_done_lock);
+	cb_frm_cnt = ++cb_param->frm_info->cb_frmcnt;
+	isLastTaskInReq = READ_ONCE(cb_param->frm_info->total_taskcnt) == cb_frm_cnt;
+	if (isLastTaskInReq || (cb_param->user_cmdq_cb && cb_param->isBlkLast &&
+				cb_param->is_earlycb)) {
 		struct cmdq_cb_data user_cb_data;
 
 		/* PMQOS API */
@@ -885,28 +940,22 @@ static void imgsys_cmdq_cb_work_plat7sp(struct work_struct *work)
 			cb_param->frm_info->request_no, cb_param->frm_info->request_fd,
 			cb_param->frm_info->frm_owner);
 		/* Calling PMQOS API if last frame */
-		if (cb_param->frm_info->total_taskcnt == cb_frm_cnt) {
-			mutex_lock(&(imgsys_dev->dvfs_qos_lock));
-			#if DVFS_QOS_READY
-			mtk_imgsys_mmdvfs_mmqos_cal_plat7sp(imgsys_dev, cb_param->frm_info, 0);
-			mtk_imgsys_mmdvfs_set_plat7sp(imgsys_dev, cb_param->frm_info, 0);
-			#endif
-			mutex_unlock(&(imgsys_dev->dvfs_qos_lock));
-			if (imgsys_cmdq_ts_enable_plat7sp() || imgsys_wpe_bwlog_enable_plat7sp()) {
+		if (isLastTaskInReq) {
+			imgsys_cmdq_put_qos(imgsys_dev, cb_param->frm_info);
+			if (cb_param->frm_info->hw_ts_log) {
 				IMGSYS_CMDQ_SYSTRACE_BEGIN(
 					"%s_%s|%s",
 					__func__, "hw_ts_trace", cb_param->frm_info->hw_ts_log);
-				cmdq_mbox_buf_free(cb_param->clt,
+				cmdq_mbox_buf_free(imgsys_clt[0],
 					cb_param->taskTs.dma_va, cb_param->taskTs.dma_pa);
 				if (imgsys_cmdq_ts_dbg_enable_plat7sp())
 					dev_info(imgsys_dev->dev, "%s: %s",
 						__func__, cb_param->frm_info->hw_ts_log);
 				vfree(cb_param->frm_info->hw_ts_log);
+				cb_param->frm_info->hw_ts_log = NULL;
 				IMGSYS_CMDQ_SYSTRACE_END();
 			}
-			isLastTaskInReq = 1;
-		} else
-			isLastTaskInReq = 0;
+		}
 		IMGSYS_CMDQ_SYSTRACE_END();
 		tsDvfsQosEnd = ktime_get_boottime_ns()/1000;
 
@@ -918,8 +967,9 @@ static void imgsys_cmdq_cb_work_plat7sp(struct work_struct *work)
 			__func__, "user_cb", cb_param->frm_info->frame_no,
 			cb_param->frm_info->request_no, cb_param->frm_info->request_fd,
 			cb_param->frm_info->frm_owner);
-		cb_param->user_cmdq_cb(user_cb_data, cb_param->frm_idx, isLastTaskInReq,
-			cb_param->batchnum, cb_param->is_capture);
+		if (cb_param->user_cmdq_cb)
+			cb_param->user_cmdq_cb(user_cb_data, cb_param->frm_idx, isLastTaskInReq,
+					       cb_param->batchnum, cb_param->is_capture);
 		IMGSYS_CMDQ_SYSTRACE_END();
 		cb_param->cmdqTs.tsUserCbEnd = ktime_get_boottime_ns()/1000;
 	}
@@ -940,6 +990,7 @@ static void imgsys_cmdq_cb_work_plat7sp(struct work_struct *work)
 		(cb_param->cmdqTs.tsUserCbEnd-cb_param->cmdqTs.tsUserCbStart),
 		(tsDvfsQosEnd-tsDvfsQosStart));
 
+	mutex_unlock(&imgsys_task_done_lock);
 	cmdq_pkt_wait_complete(cb_param->pkt);
 	cmdq_pkt_destroy(cb_param->pkt);
 	cb_param->cmdqTs.tsReqEnd = ktime_get_boottime_ns()/1000;
@@ -962,14 +1013,7 @@ static void imgsys_cmdq_cb_work_plat7sp(struct work_struct *work)
 			(cb_param->cmdqTs.tsUserCbEnd-cb_param->cmdqTs.tsUserCbStart),
 			(tsDvfsQosEnd-tsDvfsQosStart)
 			);
-#ifdef IMGSYS_CMDQ_CBPARAM_NUM
-	if (cb_param->isDynamic)
-		vfree(cb_param);
-	else
-		cb_param->isOccupy = false;
-#else
-	vfree(cb_param);
-#endif
+	imgsys_cmdq_put_cb_param(cb_param);
 }
 
 static void imgsys_cmdq_task_cb_plat7sp(struct cmdq_cb_data data)
@@ -1663,6 +1707,33 @@ static int imgsys_cmdq_task_aee_cb_plat7sp(struct cmdq_cb_data data)
 	return ret;
 }
 
+/* Submitted packets already moved their fences into cb_param. */
+static void imgsys_cmdq_cancel_fences(struct swfrm_info_t *frm_info, u32 first, int err)
+{
+	u32 i, j, count;
+
+	count = min_t(u32, frm_info->total_frmnum, ARRAY_SIZE(frm_info->user_info));
+	for (i = first; i < count; i++) {
+		struct img_swfrm_info *frame = &frm_info->user_info[i];
+		struct dma_fence *fence;
+
+		for (j = 0; j < min_t(u32, frame->notify_fence_num, KFENCE_MAX); j++) {
+			fence = (struct dma_fence *)frame->notify_fence_list[j].dma_fence;
+			if (!fence)
+				continue;
+			frame->notify_fence_list[j].dma_fence = NULL;
+			dma_fence_set_error(fence, err);
+			dma_fence_signal(fence);
+			dma_fence_put(fence);
+		}
+		for (j = 0; j < min_t(u32, frame->wait_fence_num, KFENCE_MAX); j++) {
+			fence = (struct dma_fence *)frame->wait_fence_list[j].dma_fence;
+			frame->wait_fence_list[j].dma_fence = NULL;
+			dma_fence_put(fence);
+		}
+	}
+}
+
 int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				struct swfrm_info_t *frm_info,
 				void (*cmdq_cb)(struct cmdq_cb_data data,
@@ -1698,9 +1769,7 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	u32 cmd_ofst = 0;
 	bool isPack = 0;
 	u32 task_idx = 0;
-	u32 task_id = 0;
 	u32 flushed_tasks = 0;
-	u32 task_num = 0;
 	u32 task_cnt = 0;
 	bool qof_need_sub[ISP7SP_PWR_NUM] = {0};
 	size_t pkt_ofst[MAX_FRAME_IN_TASK] = {0};
@@ -1712,11 +1781,11 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 
 	/* NoGZ has no secure GCE backend. Reject protected work before queuing. */
 	frm_num = READ_ONCE(frm_info->total_frmnum);
+	if (!frm_num || frm_num > ARRAY_SIZE(frm_info->user_info))
+		return -EINVAL;
 	if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST)) {
 		if (READ_ONCE(frm_info->is_secReq))
 			return -EOPNOTSUPP;
-		if (frm_num > ARRAY_SIZE(frm_info->user_info))
-			return -EINVAL;
 		for (frm_idx = 0; frm_idx < frm_num; frm_idx++) {
 			if (READ_ONCE(frm_info->user_info[frm_idx].is_secFrm))
 				return -EOPNOTSUPP;
@@ -1738,11 +1807,9 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	IMGSYS_CMDQ_SYSTRACE_END();
 	tsDvfsQosEnd = ktime_get_boottime_ns()/1000;
 
-	/* is_stream_off = 0; */
-	if (!IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST))
-		frm_num = frm_info->total_frmnum;
 	frm_info->cb_frmcnt = 0;
 	frm_info->total_taskcnt = 0;
+	frm_info->hw_ts_log = NULL;
 	cmd_ofst = sizeof(struct GCERecoder);
 	dvfs_info = &imgsys_dev->dvfs_info;
 
@@ -1758,19 +1825,27 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	}
 	mutex_unlock(&(imgsys_dev->sec_task_lock));
 	if (ret)
-		return ret;
+		goto sendtask_done;
 	#endif
 
 	/* Allocate cmdq buffer for task timestamp */
 	if (imgsys_cmdq_ts_enable_plat7sp() || imgsys_wpe_bwlog_enable_plat7sp()) {
+		if (IS_ERR_OR_NULL(imgsys_clt[0])) {
+			ret = -ENODEV;
+			goto sendtask_done;
+		}
 		pkt_ts_va = cmdq_mbox_buf_alloc(imgsys_clt[0], &pkt_ts_pa);
+		if (IS_ERR_OR_NULL(pkt_ts_va)) {
+			ret = PTR_ERR(pkt_ts_va) ?: -ENOMEM;
+			pkt_ts_va = NULL;
+			goto sendtask_done;
+		}
 		/* if (imgsys_cmdq_ts_dbg_enable_plat7sp()) { */
 			log_sz = ((frm_num / 10) + 1) * 4;
 			frm_info->hw_ts_log = vzalloc(sizeof(char)*MTK_IMGSYS_LOG_LENGTH*log_sz);
 			if (frm_info->hw_ts_log == NULL) {
-				if (pkt_ts_va)
-					cmdq_mbox_buf_free(imgsys_clt[0], pkt_ts_va, pkt_ts_pa);
-				return -ENOMEM;
+				ret = -ENOMEM;
+				goto sendtask_done;
 			}
 			memset((char *)frm_info->hw_ts_log, 0x0, MTK_IMGSYS_LOG_LENGTH*log_sz);
 			frm_info->hw_ts_log[strlen(frm_info->hw_ts_log)] = '\0';
@@ -1793,6 +1868,10 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	for (frm_idx = 0; frm_idx < frm_num; frm_idx++) {
 		cmd_buf = (struct GCERecoder *)frm_info->user_info[frm_idx].g_swbuf;
 
+		if (IS_ERR_OR_NULL(cmd_buf) || !cmd_buf->frame_block) {
+			ret = -EINVAL;
+			goto sendtask_done;
+		}
 		if ((cmd_buf->header_code != 0x5A5A5A5A) ||
 				(cmd_buf->check_pre != 0x55AA55AA) ||
 				(cmd_buf->check_post != 0xAA55AA55) ||
@@ -1812,6 +1891,7 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 		isTimeShared = frm_info->user_info[frm_idx].is_time_shared;
 
 		if (isPack == 0) {
+			clt = NULL;
 			if (frm_info->group_id == -1) {
 				/* Choose cmdq_client base on hw scenario */
 				for (thd_idx = 0; thd_idx < IMGSYS_NOR_THD; thd_idx++) {
@@ -1832,7 +1912,7 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 					clt = imgsys_clt[thd_idx];
 				}
 			} else {
-				if (frm_info->group_id < IMGSYS_NOR_THD) {
+				if ((u32)frm_info->group_id < IMGSYS_NOR_THD) {
 					thd_idx = frm_info->group_id;
 					clt = imgsys_clt[thd_idx];
 				} else {
@@ -1841,7 +1921,8 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 						__func__, frm_info->group_id, IMGSYS_NOR_THD,
 						frm_info->user_info[frm_idx].hw_comb,
 						frm_idx, frm_num);
-					return -1;
+					ret = -EINVAL;
+					goto sendtask_done;
 				}
 			}
 
@@ -1853,11 +1934,12 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				clt = imgsys_clt[thd_idx];
 			}
 
-			if (clt == NULL) {
+			if (IS_ERR_OR_NULL(clt)) {
 				pr_info("%s: [ERROR] No HW Found (0x%x) for frm(%d/%d)!\n",
 					__func__, frm_info->user_info[frm_idx].hw_comb,
 					frm_idx, frm_num);
-				return -1;
+				ret = PTR_ERR(clt) ?: -ENODEV;
+				goto sendtask_done;
 			}
 		}
 
@@ -1878,13 +1960,14 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 			if (isPack == 0) {
 				/* create pkt and hook clt as pkt's private data */
 				pkt = cmdq_pkt_create(clt);
-				if (pkt == NULL) {
+				if (IS_ERR_OR_NULL(pkt)) {
 					pr_info(
 						"%s: [ERROR] cmdq_pkt_create fail in block(%d)!\n",
 						__func__, blk_idx);
 					if (isTimeShared)
 						mutex_unlock(&(imgsys_dev->vss_blk_lock));
-					return -1;
+					ret = PTR_ERR(pkt) ?: -ENOMEM;
+					goto sendtask_done;
 				}
                 if (imgsys_cmdq_dbg_enable_plat7sp()) {
 				pr_debug(
@@ -1909,25 +1992,22 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				&cmd[cmd_idx], hw_comb,
 				(pkt_ts_pa + 4 * pkt_ts_ofst), &pkt_ts_num, thd_idx,
 				imgsys_get_iova, is_singledev_mode);
+			IMGSYS_CMDQ_SYSTRACE_END();
 			if (ret < 0) {
 				pr_info(
 					"%s: [ERROR] parsing idx(%d) with cmd(%d) in block(%d) for frm(%d/%d) fail\n",
 					__func__, cmd_idx, cmd[cmd_idx].opcode,
 					blk_idx, frm_idx, frm_num);
-				cmdq_pkt_destroy(pkt);
 				if (isTimeShared)
 					mutex_unlock(&(imgsys_dev->vss_blk_lock));
 				goto sendtask_done;
 			}
 			cmd_idx += ret;
 
-			IMGSYS_CMDQ_SYSTRACE_END();
-
 			/* Check for packing gce task */
 			if (task_cnt >= MAX_FRAME_IN_TASK) {
 				pr_info("%s: [ERROR] task_cnt(%u) >= MAX_FRAME_IN_TASK(%d)\n",
 					__func__, task_cnt, MAX_FRAME_IN_TASK);
-				cmdq_pkt_destroy(pkt);
 				if (isTimeShared)
 					mutex_unlock(&(imgsys_dev->vss_blk_lock));
 				ret = -EINVAL;
@@ -1965,10 +2045,6 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 							__func__, g_cb_param_idx, blk_idx,
 							frm_idx, frm_num);
 						continue;
-						//mutex_unlock(&g_cb_param_lock);
-						//if (isTimeShared)
-							//mutex_unlock(&(imgsys_dev->vss_blk_lock));
-						//return -1;
 					} else {
 						cb_param->isOccupy = true;
 						break;
@@ -1982,20 +2058,8 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 						frm_idx, frm_num);
 					cb_param =
 						vzalloc(sizeof(struct mtk_imgsys_cb_param));
-					if (cb_param == NULL) {
-						cmdq_pkt_destroy(pkt);
-					dev_info(imgsys_dev->dev,
-						"%s: cb_param is NULL! in block(%d) for frm(%d/%d)!\n",
-						__func__, blk_idx, frm_idx, frm_num);
-					mutex_unlock(&g_cb_param_lock);
-#ifndef CONFIG_FPGA_EARLY_PORTING
-					mtk_imgsys_power_ctrl_plat7sp(imgsys_dev, false);
-#endif
-					if (isTimeShared)
-						mutex_unlock(&(imgsys_dev->vss_blk_lock));
-					return -1;
-					}
-					cb_param->isDynamic = true;
+					if (cb_param)
+						cb_param->isDynamic = true;
 				}
 				mutex_unlock(&g_cb_param_lock);
                 if (imgsys_cmdq_dbg_enable_plat7sp()) {
@@ -2007,23 +2071,25 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 #else
 				cb_param =
 					vzalloc(sizeof(struct mtk_imgsys_cb_param));
+#endif
 				if (cb_param == NULL) {
-					cmdq_pkt_destroy(pkt);
 					dev_info(imgsys_dev->dev,
 						"%s: cb_param is NULL! in block(%d) for frm(%d/%d)!\n",
 						__func__, blk_idx, frm_idx, frm_num);
+#ifndef CONFIG_FPGA_EARLY_PORTING
+					mtk_imgsys_power_ctrl_plat7sp(imgsys_dev, false);
+#endif
 					if (isTimeShared)
 						mutex_unlock(&(imgsys_dev->vss_blk_lock));
-					return -1;
+					ret = -ENOMEM;
+					goto sendtask_done;
 				}
-#endif
                 if (imgsys_cmdq_dbg_enable_plat7sp()) {
 				dev_dbg(imgsys_dev->dev,
 				"%s: cb_param kzalloc success cb(%p) in block(%d) for frm(%d/%d)!\n",
 					__func__, cb_param, blk_idx, frm_idx, frm_num);
                 }
 
-				task_num++;
 				cb_param->pkt = pkt;
 				cb_param->frm_info = frm_info;
 				cb_param->req_fd = frm_info->request_fd;
@@ -2056,12 +2122,11 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				for (task_idx = 0; task_idx < task_cnt; task_idx++)
 					cb_param->pkt_ofst[task_idx] = pkt_ofst[task_idx];
 				task_cnt = 0;
-				cb_param->task_id = task_id;
-				task_id++;
+				cb_param->task_id = flushed_tasks;
 				if ((cb_param->isBlkLast) && (cb_param->isFrmLast)) {
 					cb_param->isTaskLast = 1;
-					cb_param->task_num = task_num;
-					frm_info->total_taskcnt = task_num;
+					cb_param->task_num = flushed_tasks + 1;
+					WRITE_ONCE(frm_info->total_taskcnt, cb_param->task_num);
 				} else {
 					cb_param->isTaskLast = 0;
 					cb_param->task_num = 0;
@@ -2086,10 +2151,9 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 					cb_param->pkt_ofst[4]);
                 }
 
-				if (imgsys_cmdq_ts_enable_plat7sp()
-					|| imgsys_wpe_bwlog_enable_plat7sp()) {
-					cb_param->taskTs.dma_pa = pkt_ts_pa;
-					cb_param->taskTs.dma_va = pkt_ts_va;
+				cb_param->taskTs.dma_pa = pkt_ts_pa;
+				cb_param->taskTs.dma_va = pkt_ts_va;
+				if (pkt_ts_va) {
 					cb_param->taskTs.num = pkt_ts_num;
 					cb_param->taskTs.ofst = pkt_ts_ofst;
 					pkt_ts_ofst += pkt_ts_num;
@@ -2118,20 +2182,30 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 				IMGSYS_CMDQ_SYSTRACE_END();
 
 				tsFlushEnd = ktime_get_boottime_ns()/1000;
-				if (ret_flush < 0)
+				if (ret_flush < 0) {
 					pr_info(
 					"%s: cmdq_pkt_flush_async ret(%d) for frm(%d/%d) ts(%lld)!\n",
 						__func__, ret_flush, frm_idx, frm_num,
 						tsFlushEnd - tsflushStart);
-				else {
-					flushed_tasks++;
+					if (isTimeShared)
+						mutex_unlock(&imgsys_dev->vss_blk_lock);
+					/* No completion will run for this packet. */
+					cb_param->err = ret_flush;
+					imgsys_cmdq_release_task(cb_param);
+					cmdq_pkt_destroy(pkt);
+					pkt = NULL;
+					imgsys_cmdq_put_cb_param(cb_param);
+					ret = ret_flush;
+					goto sendtask_done;
+				}
+				pkt = NULL; /* The callback now owns this packet. */
+				flushed_tasks++;
                     if (imgsys_cmdq_dbg_enable_plat7sp()) {
 					pr_debug(
 					"%s: cmdq_pkt_flush_async success(%d), blk(%d), frm(%d/%d), ts(%lld)!\n",
 						__func__, ret_flush, blk_idx, frm_idx, frm_num,
 						tsFlushEnd - tsflushStart);
                     }
-				}
 				isPack = 0;
 			} else {
 				isPack = 1;
@@ -2143,18 +2217,23 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 
 sendtask_done:
 	if (ret < 0) {
-		if (flushed_tasks == 0) {
-			if (pkt_ts_va)
-				cmdq_mbox_buf_free(imgsys_clt[0], pkt_ts_va, pkt_ts_pa);
-			if (frm_info->hw_ts_log) {
-				vfree(frm_info->hw_ts_log);
-				frm_info->hw_ts_log = NULL;
-			}
-		} else {
-			/* At least one GCE task was already flushed; signal caller
-			 * not to destroy req/working_buf/gce_buffer prematurely. */
-			ret = -EINPROGRESS;
+		if (!IS_ERR_OR_NULL(pkt))
+			cmdq_pkt_destroy(pkt);
+		if (flushed_tasks)
+			imgsys_cmdq_cancel_fences(frm_info, frm_idx, ret);
+		/* Earlier callbacks may have finished before the submission failed. */
+		mutex_lock(&imgsys_task_done_lock);
+		WRITE_ONCE(frm_info->total_taskcnt, flushed_tasks);
+		if (frm_info->cb_frmcnt < flushed_tasks) {
+			mutex_unlock(&imgsys_task_done_lock);
+			return -EINPROGRESS;
 		}
+		mutex_unlock(&imgsys_task_done_lock);
+		imgsys_cmdq_put_qos(imgsys_dev, frm_info);
+		if (pkt_ts_va)
+			cmdq_mbox_buf_free(imgsys_clt[0], pkt_ts_va, pkt_ts_pa);
+		vfree(frm_info->hw_ts_log);
+		frm_info->hw_ts_log = NULL;
 	}
 	return ret;
 }
@@ -2614,9 +2693,7 @@ void imgsys_cmdq_clearevent_plat7sp(int event_id)
 void mtk_imgsys_mmdvfs_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 {
 	struct mtk_imgsys_dvfs *dvfs_info = &imgsys_dev->dvfs_info;
-	u64 freq = 0;
-	int ret = 0, opp_num = 0, opp_idx = 0, idx = 0, volt;
-	struct device_node *np, *child_np = NULL;
+	int ret, opp_num, opp_idx = 0, idx;
 	struct of_phandle_iterator it;
 
 	memset((void *)dvfs_info, 0x0, sizeof(struct mtk_imgsys_dvfs));
@@ -2652,45 +2729,51 @@ void mtk_imgsys_mmdvfs_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 		}
 	}
 
-	if (dvfs_info->reg)
-		opp_num = regulator_count_voltages(dvfs_info->reg);
 	of_for_each_phandle(
 		&it, ret, dvfs_info->dev->of_node, "operating-points-v2", NULL, 0) {
-		np = of_node_get(it.node);
-		if (!np) {
-			dev_info(dvfs_info->dev, "%s: [ERROR] of_node_get fail\n", __func__);
-			return;
+		if (!it.node || opp_idx >= MTK_IMGSYS_OPP_SET) {
+			dev_warn(dvfs_info->dev, "invalid OPP table at index %d\n", opp_idx);
+			of_node_put(it.node);
+			break;
 		}
 
-		do {
-			child_np = of_get_next_available_child(np, child_np);
-			if (child_np) {
-				of_property_read_u64(child_np, "opp-hz", &freq);
-				of_property_read_u32(child_np, "opp-microvolt", &volt);
-				if ((freq == 0) || (volt == 0)) {
-					dev_info(
-						dvfs_info->dev,
-						"%s: [ERROR] parsing zero freq/volt(%llu/%d) at idx(%d)\n",
-						__func__, freq, volt, idx);
-					continue;
-				} else if (volt > IMGSYS_DVFS_MAX_VOLT) {
-					dev_info(
-						dvfs_info->dev,
-						"%s: [ERROR] volt(%d) is over maximum(%d) at idx(%d)\n",
-						__func__, volt, IMGSYS_DVFS_MAX_VOLT, idx);
-					break;
-				}
-				dvfs_info->clklv_dts[opp_idx][idx] = freq;
-				dvfs_info->voltlv_dts[opp_idx][idx] = volt;
-				idx++;
+		idx = 0;
+		for_each_available_child_of_node_scoped(it.node, child_np) {
+			u64 freq;
+			u32 volt;
+
+			if (of_property_read_u64(child_np, "opp-hz", &freq) ||
+			    !freq || freq > U32_MAX ||
+			    of_property_read_u32(child_np, "opp-microvolt", &volt)) {
+				dev_warn(dvfs_info->dev, "invalid OPP %pOF\n", child_np);
+				continue;
 			}
-		} while (child_np);
+			/* MT6989 brackets the working OPPs with a zero vote and max Hz + 1. */
+			if ((!volt && freq < IMGSYS_IMG_CLK_LV4) ||
+			    (volt > IMGSYS_DVFS_MAX_VOLT && freq == IMGSYS_IMG_CLK_LV1 + 1))
+				continue;
+			if (!volt || volt > IMGSYS_DVFS_MAX_VOLT) {
+				dev_warn(dvfs_info->dev, "unsupported voltage %u uV at %pOF\n",
+					 volt, child_np);
+				continue;
+			}
+			if (idx >= MTK_IMGSYS_CLK_LEVEL_CNT) {
+				dev_warn(dvfs_info->dev, "too many OPPs in %pOF\n", it.node);
+				break;
+			}
+			dvfs_info->clklv_dts[opp_idx][idx] = freq;
+			dvfs_info->voltlv_dts[opp_idx][idx] = volt;
+			idx++;
+		}
+		if (!idx) {
+			dev_err(dvfs_info->dev, "no usable OPPs in %pOF\n", it.node);
+			of_node_put(it.node);
+			break;
+		}
 		dvfs_info->clklv_num_dts[opp_idx] = idx;
 		dvfs_info->clklv_target[opp_idx] = dvfs_info->clklv_dts[opp_idx][0];
 		dvfs_info->clklv_idx[opp_idx] = 0;
-		idx = 0;
 		opp_idx++;
-		of_node_put(np);
 	}
 
 	opp_num = opp_idx;
@@ -2811,6 +2894,8 @@ void mtk_imgsys_mmdvfs_set_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 		/* if (hw_comb & IMGSYS_ENG_ME) */
 			/* opp_idx = 1; */
 
+		if (!dvfs_info->clklv_num[opp_idx])
+			return;
 		for (idx = 0; idx < dvfs_info->clklv_num[opp_idx]; idx++) {
 			if (freq <= dvfs_info->clklv[opp_idx][idx])
 				break;
@@ -3011,27 +3096,18 @@ void mtk_imgsys_mmqos_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 void mtk_imgsys_mmqos_uninit_plat7sp(struct mtk_imgsys_dev *imgsys_dev)
 {
 	struct mtk_imgsys_qos *qos_info = &imgsys_dev->qos_info;
-	int idx = 0;
+	int idx;
 
 	for (idx = 0; idx < IMGSYS_M4U_PORT_MAX; idx++) {
-		if (IS_ERR_OR_NULL(qos_info->qos_path[idx].path)) {
-            if (imgsys_cmdq_dbg_enable_plat7sp())
-			dev_dbg(qos_info->dev, "[%s] path of idx(%d) is NULL\n", __func__, idx);
-			continue;
-		}
-        if (imgsys_cmdq_dbg_enable_plat7sp()) {
-		dev_dbg(qos_info->dev, "[%s] idx=%d, path=%p, bw=%llu\n",
-			__func__, idx,
-			qos_info->qos_path[idx].path,
-			qos_info->qos_path[idx].bw);
+		struct icc_path *path = qos_info->qos_path[idx].path;
+
+		/* mtk_icc_put() also clears the bandwidth vote. */
+		if (!IS_ERR_OR_NULL(path))
+			mtk_icc_put(path);
+		qos_info->qos_path[idx].path = NULL;
 		qos_info->qos_path[idx].bw = 0;
-        }
-#ifndef CONFIG_FPGA_EARLY_PORTING
-		mtk_icc_set_bw(qos_info->qos_path[idx].path, 0, 0);
-#endif
 	}
 }
-
 
 void mtk_imgsys_mmqos_monitor_plat7sp(struct mtk_imgsys_dev *imgsys_dev, u32 state)
 {
@@ -3733,7 +3809,7 @@ struct imgsys_cmdq_cust_data imgsys_cmdq_data_7sp = {
 	.mmdvfs_uninit = mtk_imgsys_mmdvfs_uninit_plat7sp,
 	.mmdvfs_set = mtk_imgsys_mmdvfs_set_plat7sp,
 	.mmqos_init = mtk_imgsys_mmqos_init_plat7sp,
-	.mmqos_uninit = mtk_imgsys_mmqos_init_plat7sp,
+	.mmqos_uninit = mtk_imgsys_mmqos_uninit_plat7sp,
 	.mmqos_set_by_scen = mtk_imgsys_mmqos_set_by_scen_plat7sp,
 	.mmqos_reset = mtk_imgsys_mmqos_reset_plat7sp,
 	.mmdvfs_mmqos_cal = mtk_imgsys_mmdvfs_mmqos_cal_plat7sp,

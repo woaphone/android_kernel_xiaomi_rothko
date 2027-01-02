@@ -280,25 +280,27 @@ struct drm_crtc *_get_context(void)
 	return &g_context;
 }
 
-static void mtk_drm_crtc_finish_page_flip(struct mtk_drm_crtc *mtk_crtc)
+static void mtk_drm_crtc_finish_page_flip(struct mtk_drm_crtc *mtk_crtc,
+					   struct drm_pending_vblank_event *event)
 {
 	struct drm_crtc *crtc = &mtk_crtc->base;
 	unsigned long flags;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	drm_crtc_send_vblank_event(crtc, mtk_crtc->event);
-	drm_crtc_vblank_put(crtc);
-	mtk_crtc->event = NULL;
+	if (mtk_crtc->pending_needs_vblank && (!event || event == mtk_crtc->event)) {
+		drm_crtc_send_vblank_event(crtc, mtk_crtc->event);
+		mtk_crtc->event = NULL;
+		mtk_crtc->pending_needs_vblank = false;
+		drm_crtc_vblank_put(crtc);
+	}
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
 static void mtk_drm_finish_page_flip(struct mtk_drm_crtc *mtk_crtc)
 {
 	drm_crtc_handle_vblank(&mtk_crtc->base);
-	if (mtk_crtc->pending_needs_vblank) {
-		mtk_drm_crtc_finish_page_flip(mtk_crtc);
-		mtk_crtc->pending_needs_vblank = false;
-	}
+	if (READ_ONCE(mtk_crtc->pending_needs_vblank))
+		mtk_drm_crtc_finish_page_flip(mtk_crtc, NULL);
 }
 
 static void mtk_drm_crtc_destroy(struct drm_crtc *crtc)
@@ -2103,34 +2105,46 @@ int mtk_drm_setbacklight_grp(struct drm_crtc *crtc, unsigned int level,
 }
 
 #ifdef OPLUS_FEATURE_DISPLAY
-void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
+int mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
 	const char *func, int line);
 #else
-static void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
+static int mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
 	const char *func, int line);
 #endif
 
+static int mtk_crtc_check_pm(struct mtk_drm_private *priv)
+{
+	int status = atomic_read(&priv->kernel_pm.status);
+
+	if (status == KERNEL_SHUTDOWN)
+		return -ESHUTDOWN;
+	if (status == KERNEL_PM_SUSPEND && READ_ONCE(priv->pm_commit_owner) != current)
+		return -EBUSY;
+	return 0;
+}
+
 int mtk_drm_aod_setbacklight(struct drm_crtc *crtc, unsigned int level)
 {
-
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *output_comp, *comp;
 	unsigned int crtc_id = drm_crtc_index(&mtk_crtc->base);
 	struct cmdq_pkt *cmdq_handle;
 	bool is_frame_mode;
 	struct cmdq_client *client;
-	int i, j;
+	int i, j, ret;
 	struct mtk_crtc_state *crtc_state;
 
 	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+	ret = mtk_crtc_check_pm(crtc->dev->dev_private);
+	if (ret)
+		goto unlock;
 
 	crtc_state = to_mtk_crtc_state(crtc->state);
 	if (mtk_crtc->enabled && !crtc_state->prop_val[CRTC_PROP_DOZE_ACTIVE]) {
 		DDPINFO("%s:%d, crtc is on and not in doze mode\n",
 			__func__, __LINE__);
-		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-
-		return -EINVAL;
+		ret = -EINVAL;
+		goto unlock;
 	}
 
 	CRTC_MMP_EVENT_START(0, backlight, 0x123,
@@ -2138,16 +2152,22 @@ int mtk_drm_aod_setbacklight(struct drm_crtc *crtc, unsigned int level)
 
 	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
 	if (unlikely(!output_comp)) {
-		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto end;
 	}
 
 	client = mtk_crtc->gce_obj.client[CLIENT_CFG];
 	/* send LCM CMD */
 	is_frame_mode = mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base);
 
-	if (!mtk_crtc->enabled && is_frame_mode) {
-		mtk_drm_crtc_wk_lock(crtc, 1, __func__, __LINE__);
+	if (!mtk_crtc->enabled) {
+		if (!is_frame_mode) {
+			ret = -ENODEV;
+			goto end;
+		}
+		ret = mtk_drm_crtc_wk_lock(crtc, 1, __func__, __LINE__);
+		if (ret)
+			goto end;
 		/* 1. power on mtcmos */
 		mtk_drm_top_clk_prepare_enable(crtc->dev);
 
@@ -2168,10 +2188,6 @@ int mtk_drm_aod_setbacklight(struct drm_crtc *crtc, unsigned int level)
 			mtk_dump_analysis(comp);
 	}
 
-	else if (!mtk_crtc->enabled && !is_frame_mode){
-		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-		return -ENODEV;
-	}
 	if (is_frame_mode || mtk_crtc->gce_obj.client[CLIENT_DSI_CFG] == NULL)
 		cmdq_handle =
 			cmdq_pkt_create(mtk_crtc->gce_obj.client[CLIENT_CFG]);
@@ -2180,10 +2196,9 @@ int mtk_drm_aod_setbacklight(struct drm_crtc *crtc, unsigned int level)
 			cmdq_pkt_create(
 			mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]);
 
-	if (!cmdq_handle) {
-		DDPPR_ERR("%s:%d NULL cmdq handle\n", __func__, __LINE__);
-		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-		return -EINVAL;
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		ret = PTR_ERR(cmdq_handle) ?: -ENOMEM;
+		goto power_down;
 	}
 
 	if (is_frame_mode) {
@@ -2218,9 +2233,10 @@ int mtk_drm_aod_setbacklight(struct drm_crtc *crtc, unsigned int level)
 	/* Record Vblank end timestamp and calculate duration */
 	mtk_vblank_config_rec_end_cal(mtk_crtc, cmdq_handle, SET_BL);
 
-	cmdq_pkt_flush(cmdq_handle);
+	ret = cmdq_pkt_flush(cmdq_handle);
 	cmdq_pkt_destroy(cmdq_handle);
 
+power_down:
 	if (!mtk_crtc->enabled) {
 
 		if (mtk_crtc_with_trigger_loop(crtc))
@@ -2238,12 +2254,14 @@ int mtk_drm_aod_setbacklight(struct drm_crtc *crtc, unsigned int level)
 		mtk_drm_crtc_wk_lock(crtc, 0, __func__, __LINE__);
 	}
 
+end:
 	CRTC_MMP_EVENT_END(0, backlight, 0x123,
 			level);
 
+unlock:
 	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 
-	return 0;
+	return ret;
 }
 
 int mtk_drm_aod_scp_get_dsi_ulps_wakeup_prd(struct drm_crtc *crtc)
@@ -5403,6 +5421,8 @@ static void mtk_crtc_skip_merge_trigger(struct mtk_drm_crtc *mtk_crtc)
 
 	handle = cmdq_pkt_create(
 			mtk_crtc->gce_obj.client[CLIENT_EVENT_LOOP]);
+	if (IS_ERR_OR_NULL(handle))
+		return;
 
 	cmdq_pkt_write(handle, mtk_crtc->gce_obj.base,
 		mtk_get_gce_backup_slot_pa(mtk_crtc,
@@ -5414,6 +5434,35 @@ static void mtk_crtc_skip_merge_trigger(struct mtk_drm_crtc *mtk_crtc)
 
 void mtk_crtc_load_round_corner_pattern(struct drm_crtc *crtc,
 					struct cmdq_pkt *handle);
+
+/* The worker owns the old state until it publishes NULL or an error pointer. */
+static void mtk_crtc_queue_mode_switch(struct mtk_drm_crtc *mtk_crtc,
+				       struct drm_crtc_state *old_state)
+{
+	if (IS_ERR_OR_NULL(mtk_crtc->mode_switch_task)) {
+		mtk_crtc->old_mode_switch_state = ERR_PTR(-ENODEV);
+		return;
+	}
+
+	/* A signal or timeout may end the commit before the worker is done. */
+	if (old_state)
+		drm_atomic_state_get(old_state->state);
+	WRITE_ONCE(mtk_crtc->old_mode_switch_state, old_state);
+	atomic_set_release(&mtk_crtc->singal_for_mode_switch, 1);
+	wake_up(&mtk_crtc->mode_switch_wq);
+}
+
+static int mtk_crtc_wait_mode_switch(struct mtk_drm_crtc *mtk_crtc)
+{
+	long ret;
+
+	ret = wait_event_interruptible_timeout(mtk_crtc->mode_switch_end_wq,
+		!atomic_read_acquire(&mtk_crtc->singal_for_mode_switch),
+		msecs_to_jiffies(500));
+	if (ret <= 0)
+		return ret ?: -ETIMEDOUT;
+	return PTR_ERR_OR_ZERO(READ_ONCE(mtk_crtc->old_mode_switch_state));
+}
 
 static void mtk_crtc_mode_switch_on_ap_config(struct mtk_drm_crtc *mtk_crtc,
 	struct drm_crtc_state *old_state, struct cmdq_pkt *atomic_cmdq_handle)
@@ -5638,9 +5687,7 @@ static void mtk_crtc_mode_switch_on_ap_config(struct mtk_drm_crtc *mtk_crtc,
 		cmdq_pkt_destroy(cmdq_handle);
 	}
 
-	mtk_crtc->old_mode_switch_state = old_state;
-	atomic_set(&mtk_crtc->singal_for_mode_switch, 1);
-	wake_up_interruptible(&mtk_crtc->mode_switch_wq);
+	mtk_crtc_queue_mode_switch(mtk_crtc, old_state);
 
 	if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base)) {
 		/* set frame done */
@@ -5805,9 +5852,7 @@ static void mtk_crtc_mode_switch_config(struct mtk_drm_crtc *mtk_crtc,
 	cmdq_pkt_flush(cmdq_handle);
 	cmdq_pkt_destroy(cmdq_handle);
 
-	mtk_crtc->old_mode_switch_state = old_state;
-	atomic_set(&mtk_crtc->singal_for_mode_switch, 1);
-	wake_up_interruptible(&mtk_crtc->mode_switch_wq);
+	mtk_crtc_queue_mode_switch(mtk_crtc, old_state);
 
 	/* set frame done */
 	mtk_crtc_pkt_create(&sevent_cmdq_handle, &mtk_crtc->base,
@@ -5958,9 +6003,7 @@ static void mtk_crtc_disp_mode_switch_begin(struct drm_crtc *crtc,
 	} else if (output_comp) {/* Change DSI mipi clk & send LCM cmd */
 		//mtk_ddp_comp_io_cmd(output_comp, NULL, DSI_TIMING_CHANGE, old_state);
 		/* Use thread to accelerate mode_switch */
-		mtk_crtc->old_mode_switch_state = old_state;
-		atomic_set(&mtk_crtc->singal_for_mode_switch, 1);
-		wake_up_interruptible(&mtk_crtc->mode_switch_wq);
+		mtk_crtc_queue_mode_switch(mtk_crtc, old_state);
 	}
 
 	/* scaling path */
@@ -8116,6 +8159,73 @@ static void mtk_crtc_enable_iommu_runtime(struct mtk_drm_crtc *mtk_crtc,
 	}
 }
 
+struct mtk_frame_cb_data {
+	struct mtk_cmdq_cb_data cb;
+	struct drm_pending_vblank_event *event;
+	int mml_cookie;
+};
+
+static void mtk_crtc_finish_frame_event(struct mtk_drm_crtc *mtk_crtc,
+					struct mtk_cmdq_cb_data *cb)
+{
+	struct mtk_frame_cb_data *frame = container_of(cb, struct mtk_frame_cb_data, cb);
+
+	if (frame->event)
+		mtk_drm_crtc_finish_page_flip(mtk_crtc, frame->event);
+}
+
+static void mtk_crtc_arm_frame_event(struct drm_crtc *crtc, struct mtk_frame_cb_data *frame)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct drm_pending_vblank_event *event = crtc->state->event;
+	unsigned long flags;
+	int ret;
+
+	if (!event)
+		return;
+	event->pipe = drm_crtc_index(crtc);
+	ret = drm_crtc_vblank_get(crtc);
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	crtc->state->event = NULL;
+	if (ret || mtk_crtc->event) {
+		/* Never overwrite an older frame or put a failed get. */
+		drm_crtc_send_vblank_event(crtc, event);
+		if (!ret)
+			drm_crtc_vblank_put(crtc);
+	} else {
+		frame->event = event;
+		mtk_crtc->event = event;
+		mtk_crtc->pending_needs_vblank = true;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	if (ret) {
+		DDPPR_ERR("%s: invalid vblank: %d\n", __func__, ret);
+#ifdef OPLUS_TRACKPOINT_REPORT
+		display_exception_trackpoint_report("DisplayDriverID@@503$$ invalid vblank:%d", ret);
+#endif
+	}
+}
+
+static void mtk_crtc_abort_commit(struct drm_crtc *crtc, struct mtk_frame_cb_data *frame)
+{
+	struct mtk_crtc_state *state = to_mtk_crtc_state(crtc->state);
+	struct cmdq_pkt *pkt = state->cmdq_handle;
+	unsigned long flags;
+
+	state->cmdq_handle = NULL;
+	if (!IS_ERR_OR_NULL(pkt))
+		cmdq_pkt_destroy(pkt);
+	if (frame)
+		mtk_crtc_finish_frame_event(to_mtk_crtc(crtc), &frame->cb);
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (state->base.event) {
+		state->base.event->pipe = drm_crtc_index(crtc);
+		drm_crtc_send_vblank_event(crtc, state->base.event);
+		state->base.event = NULL;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
 #ifndef DRM_CMDQ_DISABLE
 static ktime_t mtk_check_preset_fence_timestamp(struct drm_crtc *crtc)
 {
@@ -8179,6 +8289,17 @@ static ktime_t mtk_check_preset_fence_timestamp(struct drm_crtc *crtc)
 	return cur_time;
 }
 #ifdef MTK_DRM_CMDQ_ASYNC
+static void mtk_crtc_finish_mml_flush(struct mtk_drm_crtc *mtk_crtc,
+				      struct mtk_frame_cb_data *frame)
+{
+	int cookie = frame->mml_cookie;
+
+	/* A late callback after timeout must not complete a newer frame. */
+	if (cookie && atomic_cmpxchg(&mtk_crtc->wait_mml_last_job_is_flushed,
+				    cookie, 0) == cookie)
+		wake_up_interruptible(&mtk_crtc->signal_mml_last_job_is_flushed_wq);
+}
+
 #ifdef MTK_DRM_ASYNC_HANDLE
 static void mtk_disp_signal_fence_worker_signal(struct drm_crtc *crtc, struct cmdq_cb_data data)
 {
@@ -8198,15 +8319,18 @@ static void mtk_disp_signal_fence_worker_signal(struct drm_crtc *crtc, struct cm
 	}
 
 	cb_data_s = cb_data->store_cb_data;
-	if (!cb_data_s)
+	if (!cb_data_s) {
 		DDPMSG("create cb_data_s fail\n");
-	else {
+		mtk_crtc_finish_mml_flush(mtk_crtc, data.data);
+	} else {
 		cb_data->signal_ts = ktime_get();
 		cb_data_s->data = data;
 		INIT_LIST_HEAD(&cb_data_s->link);
 		ret = mtk_drm_add_cb_data(cb_data_s, drm_crtc_index(crtc));
-		if (ret != 0)
+		if (ret != 0) {
+			mtk_crtc_finish_mml_flush(mtk_crtc, data.data);
 			kfree(cb_data_s);
+		}
 	}
 
 	atomic_set(&mtk_crtc->cmdq_done, 1);
@@ -8315,11 +8439,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 		}
 	}
 
-	if (cb_data->is_mml) {
-		atomic_set(&(mtk_crtc->wait_mml_last_job_is_flushed), 1);
-		wake_up_interruptible(&(mtk_crtc->signal_mml_last_job_is_flushed_wq));
-	}
-
+	mtk_crtc_finish_mml_flush(mtk_crtc, data.data);
 	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 
 	if ((id == 0) && (priv && priv->power_state)) {
@@ -8475,10 +8595,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 		}
 	}
 
-	if (mtk_crtc->pending_needs_vblank) {
-		mtk_drm_crtc_finish_page_flip(mtk_crtc);
-		mtk_crtc->pending_needs_vblank = false;
-	}
+	mtk_crtc_finish_frame_event(mtk_crtc, cb_data);
 
 	drm_atomic_state_put(atomic_state);
 
@@ -8583,10 +8700,7 @@ static void ddp_cmdq_cb_blocking(struct mtk_cmdq_cb_data *cb_data)
 
 	mtk_crtc_update_hrt_qos(crtc, cb_data->misc);
 
-	if (mtk_crtc->pending_needs_vblank) {
-		mtk_drm_crtc_finish_page_flip(mtk_crtc);
-		mtk_crtc->pending_needs_vblank = false;
-	}
+	mtk_crtc_finish_frame_event(mtk_crtc, cb_data);
 
 	drm_atomic_state_put(atomic_state);
 
@@ -8979,7 +9093,8 @@ void mtk_crtc_start_event_loop(struct drm_crtc *crtc)
 	mtk_crtc->event_loop_cmdq_handle = cmdq_pkt_create(
 			mtk_crtc->gce_obj.client[CLIENT_EVENT_LOOP]);
 	cmdq_handle = mtk_crtc->event_loop_cmdq_handle;
-	if (!cmdq_handle) {
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		mtk_crtc->event_loop_cmdq_handle = NULL;
 		DDPPR_ERR("%s:%d NULL cmdq handle\n", __func__, __LINE__);
 		return;
 	}
@@ -9523,7 +9638,8 @@ void mtk_crtc_start_trig_loop(struct drm_crtc *crtc)
 	mtk_crtc->trig_loop_cmdq_handle = cmdq_pkt_create(
 		mtk_crtc->gce_obj.client[CLIENT_TRIG_LOOP]);
 	cmdq_handle = mtk_crtc->trig_loop_cmdq_handle;
-	if (!cmdq_handle) {
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		mtk_crtc->trig_loop_cmdq_handle = NULL;
 		DDPPR_ERR("%s:%d NULL cmdq handle\n", __func__, __LINE__);
 		return;
 	}
@@ -12029,10 +12145,10 @@ end:
 }
 
 #ifdef OPLUS_FEATURE_DISPLAY
-void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
+int mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
 	const char *func, int line)
 #else
-static void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
+static int mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
 	const char *func, int line)
 #endif
 {
@@ -12042,10 +12158,9 @@ static void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
 
 	if (get) {
 		DDPMSG("Enabling CRTC wakelock\n");
-		ret = wait_event_interruptible(priv->kernel_pm.wq,
-				atomic_read(&priv->kernel_pm.status) == KERNEL_PM_RESUME);
-		if (unlikely(ret != 0))
-			DDPMSG("%s kernel_pm wait queue woke up accidently\n", __func__);
+		ret = mtk_crtc_check_pm(priv);
+		if (unlikely(ret))
+			return ret;
 		__pm_stay_awake(mtk_crtc->wk_lock);
 		atomic_inc(&mtk_crtc->wk_lock_ref);
 	} else {
@@ -12055,6 +12170,7 @@ static void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
 	DDPMSG("CRTC%d %s wakelock(ref %d) %s %d\n",
 		drm_crtc_index(crtc), (get ? "hold" : "release"),
 		atomic_read(&mtk_crtc->wk_lock_ref) - 1, func, line);
+	return 0;
 }
 
 unsigned int mtk_drm_dump_wk_lock(
@@ -12273,7 +12389,10 @@ static void mtk_drm_crtc_atomic_resume(struct drm_crtc *crtc,
 			mtk_crtc->enabled, index);
 
 	/* hold wakelock */
-	mtk_drm_crtc_wk_lock(crtc, 1, __func__, __LINE__);
+	if (mtk_drm_crtc_wk_lock(crtc, 1, __func__, __LINE__)) {
+		CRTC_MMP_EVENT_END((int) index, resume, mtk_crtc->enabled, 1);
+		return;
+	}
 
 	if (index != 0)
 		if (vdisp_func.vlp_disp_vote)
@@ -12841,12 +12960,12 @@ void mtk_drm_crtc_first_enable(struct drm_crtc *crtc)
 		return;
 	}
 	DDPINFO("crtc%d do %s\n", crtc_id, __func__);
+	/* 1. hold wakelock */
+	if (mtk_drm_crtc_wk_lock(crtc, 1, __func__, __LINE__))
+		return;
 #ifndef DRM_CMDQ_DISABLE
 	cmdq_mbox_enable(mtk_crtc->gce_obj.client[CLIENT_CFG]->chan);
 #endif
-
-	/* 1. hold wakelock */
-	mtk_drm_crtc_wk_lock(crtc, 1, __func__, __LINE__);
 
 	/*for dual pipe*/
 	mtk_crtc_prepare_dual_pipe(mtk_crtc);
@@ -13299,6 +13418,8 @@ struct cmdq_pkt *mtk_crtc_gce_commit_begin(struct drm_crtc *crtc,
 	else
 		mtk_crtc_pkt_create(&cmdq_handle, crtc,
 			mtk_crtc->gce_obj.client[CLIENT_CFG]);
+	if (IS_ERR_OR_NULL(cmdq_handle))
+		return NULL;
 
 	if (!mtk_crtc_is_frame_trigger_mode(crtc)) {
 		/* vdo make atomic to stop mml sync*/
@@ -14263,6 +14384,7 @@ static void mtk_drm_crtc_atomic_begin(struct drm_crtc *crtc,
 		return;
 	}
 
+	WRITE_ONCE(mtk_crtc->old_mode_switch_state, NULL);
 	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
 
 	/* When open VDS path switch feature, we will resume VDS crtc
@@ -14339,19 +14461,6 @@ static void mtk_drm_crtc_atomic_begin(struct drm_crtc *crtc,
 
 	mtk_drm_idlemgr_kick(__func__, crtc, 0);
 
-	if (mtk_crtc_state->base.event) {
-		mtk_crtc_state->base.event->pipe = index;
-		if (drm_crtc_vblank_get(crtc) != 0)
-			DDPAEE("%s:%d, invalid vblank:%d, crtc:%p\n",
-				__func__, __LINE__,
-				drm_crtc_vblank_get(crtc), crtc);
-#ifdef OPLUS_TRACKPOINT_REPORT
-		display_exception_trackpoint_report("DisplayDriverID@@503$$ invalid vblank:%d", drm_crtc_vblank_get(crtc));
-#endif
-		mtk_crtc->event = mtk_crtc_state->base.event;
-		mtk_crtc_state->base.event = NULL;
-	}
-
 	/*Msync 2.0: add Msync trace info*/
 	mtk_drm_trace_begin("mtk_drm_crtc_atomic:%u-%llu-%llu-%d",
 				crtc_idx, mtk_crtc_state->prop_val[CRTC_PROP_PRES_FENCE_IDX],
@@ -14369,6 +14478,10 @@ static void mtk_drm_crtc_atomic_begin(struct drm_crtc *crtc,
 
 	mtk_crtc_state->cmdq_handle =
 		mtk_crtc_gce_commit_begin(crtc, old_crtc_state, mtk_crtc_state, true);
+	if (!mtk_crtc_state->cmdq_handle) {
+		mtk_crtc_abort_commit(crtc, NULL);
+		goto end;
+	}
 	CRTC_MMP_MARK(index, atomic_begin, (unsigned long)mtk_crtc_state->cmdq_handle, 0);
 	drm_trace_tag_mark("atomic_begin");
 
@@ -15394,6 +15507,8 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 	struct cmdq_client *client = mtk_crtc->gce_obj.client[CLIENT_CFG];
 	struct mtk_cmdq_cb_data *wb_cb_data;
 	struct mtk_cmdq_cb_data *discrete_cb_data;
+	/* DAL passes the packet itself, atomic flush passes the frame callback. */
+	struct mtk_frame_cb_data *frame = cb_data == cmdq_handle ? NULL : cb_data;
 	unsigned int r_comp_id;
 	struct mtk_ddp_comp *first_comp, *r_comp;
 	struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
@@ -15403,25 +15518,16 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 	int ret = 0;
 
 
-	if (!cmdq_handle) {
-		DDPPR_ERR("%s:%d NULL cmdq handle\n", __func__, __LINE__);
-		kfree(cb_data);
-		return -EINVAL;
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		DDPPR_ERR("%s:%d invalid cmdq handle\n", __func__, __LINE__);
+		ret = PTR_ERR(cmdq_handle) ?: -EINVAL;
+		goto submit_failed;
 	}
 
-	if (mtk_crtc_gec_flush_check(crtc) < 0)	{
-		if (cb_data) {
-			struct drm_crtc_state *crtc_state;
-			struct drm_atomic_state *atomic_state;
-
-			crtc_state = ((struct mtk_cmdq_cb_data *)cb_data)->state;
-			atomic_state = crtc_state->state;
-			drm_atomic_state_put(atomic_state);
-		}
-		cmdq_pkt_destroy(cmdq_handle);
-		kfree(cb_data);
+	ret = mtk_crtc_gec_flush_check(crtc);
+	if (ret < 0) {
 		DDPPR_ERR("flush check failed\n");
-		return -1;
+		goto submit_failed;
 	}
 
 	/* if gce flush is form dal_show, we do not update and disconnect WDMA */
@@ -15449,9 +15555,8 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 			}
 		} else {
 			DDPPR_ERR("%s:%d first_comp is NULL\n", __func__, __LINE__);
-			cmdq_pkt_destroy(cmdq_handle);
-			kfree(cb_data);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto submit_failed;
 		}
 	}
 
@@ -15587,14 +15692,11 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 
 	mtk_crtc->skip_frame = false;
 
-	while (atomic_read(&mtk_crtc->singal_for_mode_switch)) {
-		DDPINFO("Wait event from mode_switch\n");
-		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 3, 0);
-		ret = wait_event_interruptible(mtk_crtc->mode_switch_end_wq,
-			(atomic_read(&mtk_crtc->singal_for_mode_switch) == 0));
-		if (ret)
-		DDPMSG("Wait event result ret = %d\n", ret);
-		}
+	ret = mtk_crtc_wait_mode_switch(mtk_crtc);
+	if (ret < 0) {
+		DDPPR_ERR("mode switch failed: %d\n", ret);
+		goto submit_failed;
+	}
 #ifdef OPLUS_FEATURE_DISPLAY_APOLLO
 	if (!(oplus_apollo_unsupported())) {
 		if(mtk_crtc_is_frame_trigger_mode(crtc)) {
@@ -15607,29 +15709,49 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 #endif /* OPLUS_FEATURE_DISPLAY_APOLLO */
 #ifdef MTK_DRM_CMDQ_ASYNC
 #ifdef MTK_DRM_ASYNC_HANDLE
-	if (gce_cb) {
-		((struct mtk_cmdq_cb_data *)cb_data)->store_cb_data
-			= kzalloc(sizeof(struct cb_data_store), GFP_KERNEL);
-		if (!((struct mtk_cmdq_cb_data *)cb_data)->store_cb_data) {
+	if (frame) {
+		frame->cb.store_cb_data = kzalloc(sizeof(struct cb_data_store), GFP_KERNEL);
+		if (!frame->cb.store_cb_data) {
 			DDPPR_ERR("store_cb_data alloc fail\n");
-			cmdq_pkt_destroy(cmdq_handle);
-			kfree(cb_data);
-			return -EINVAL;
+			ret = -ENOMEM;
+			goto submit_failed;
 		}
 	}
 
 	/* Record Vblank end timestamp and calculate duration */
 	mtk_vblank_config_rec_end_cal(mtk_crtc, cmdq_handle, FRAME_CONFIG);
+#endif
+	if (frame && frame->cb.is_mml) {
+		static atomic_t mml_seq = ATOMIC_INIT(0);
 
-	if (cmdq_pkt_flush_async(cmdq_handle, gce_cb, cb_data) < 0)
-		DDPPR_ERR("failed to flush gce_cb async\n");
+		/* Arm before dispatch as CMDQ can complete inside the submit call. */
+		frame->mml_cookie = atomic_inc_return(&mml_seq);
+		if (!frame->mml_cookie)
+			frame->mml_cookie = atomic_inc_return(&mml_seq);
+		atomic_set(&mtk_crtc->wait_mml_last_job_is_flushed, frame->mml_cookie);
+	}
+	if (frame)
+		mtk_crtc_arm_frame_event(crtc, frame);
+#ifdef MTK_DRM_ASYNC_HANDLE
+	ret = cmdq_pkt_flush_async(cmdq_handle, gce_cb, cb_data);
 #else
-	if (cmdq_pkt_flush_threaded(cmdq_handle, gce_cb, cb_data) < 0)
-		DDPPR_ERR("failed to flush gce_cb threaded\n");
+	ret = cmdq_pkt_flush_threaded(cmdq_handle, gce_cb, cb_data);
 #endif
+	if (ret < 0) {
+		DDPPR_ERR("failed to flush gce_cb: %d\n", ret);
+		goto submit_failed;
+	}
 #else
-	cmdq_pkt_flush(cmdq_handle);
+	if (frame)
+		mtk_crtc_arm_frame_event(crtc, frame);
+	ret = cmdq_pkt_flush(cmdq_handle);
+	if (ret < 0)
+		goto submit_failed;
 #endif
+
+	/* The primary packet now belongs to its completion path. */
+	if (!is_from_dal && state->cmdq_handle == cmdq_handle)
+		state->cmdq_handle = NULL;
 
 	//discrete flush pending job
 	if (mtk_crtc->path_data->is_discrete_path &&
@@ -15644,7 +15766,9 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 			discrete_cb_data->crtc = crtc;
 		} else {
 			DDPPR_ERR("discrete_cb_data alloc fail\n");
-			return -EINVAL;
+			/* The main packet has already been accepted. */
+			cmdq_pkt_destroy(pending_handle);
+			return 0;
 		}
 
 		DDPINFO("[discrete] flush pending hnd:0x%lx\n",
@@ -15652,8 +15776,11 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 		CRTC_MMP_MARK(crtc_index, discrete, 0,
 			(unsigned long)pending_handle);
 		if (cmdq_pkt_flush_threaded(pending_handle,
-			mtk_drm_discrete_cb, discrete_cb_data) < 0)
+			mtk_drm_discrete_cb, discrete_cb_data) < 0) {
 			DDPPR_ERR("failed to flush gce_cb threaded\n");
+			cmdq_pkt_destroy(pending_handle);
+			kfree(discrete_cb_data);
+		}
 	}
 
 	/* For DL write-back path */
@@ -15663,7 +15790,7 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 		wb_cb_data = kmalloc(sizeof(*wb_cb_data), GFP_KERNEL);
 		if (unlikely(wb_cb_data == NULL)) {
 			DDPPR_ERR("%s:%d kmalloc fail\n", __func__, __LINE__);
-			return -EINVAL;
+			goto wb_failed;
 		}
 
 		if (mtk_crtc_check_fb_secure(crtc)) {
@@ -15687,9 +15814,10 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 
 		mtk_crtc_pkt_create(&handle, crtc, client);
 
-		if (!handle) {
+		if (IS_ERR_OR_NULL(handle)) {
 			DDPPR_ERR("%s:%d NULL handle\n", __func__, __LINE__);
-			return -EINVAL;
+			kfree(wb_cb_data);
+			goto wb_failed;
 		}
 
 		if (mtk_crtc->is_dual_pipe) {
@@ -15714,16 +15842,35 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 		wb_cb_data->wb_fence_idx = state->prop_val[CRTC_PROP_OUTPUT_FENCE_IDX];
 		CRTC_MMP_MARK(crtc_index, wbBmpDump, (unsigned long)handle,
 							wb_cb_data->wb_fence_idx);
-		if (cmdq_pkt_flush_threaded(handle, mtk_drm_wb_cb, wb_cb_data) < 0)
+		if (cmdq_pkt_flush_threaded(handle, mtk_drm_wb_cb, wb_cb_data) < 0) {
 			DDPPR_ERR("failed to flush gce_cb threaded\n");
+			cmdq_pkt_destroy(handle);
+			kfree(wb_cb_data);
+			goto wb_failed;
+		}
 	} else if (state->prop_val[CRTC_PROP_OUTPUT_ENABLE]
 		&& crtc_index == 0 && !is_from_dal && mtk_crtc->wb_error) {
+wb_failed:
 		fence_idx = state->prop_val[CRTC_PROP_OUTPUT_FENCE_IDX];
 		session_id = mtk_get_session_id(crtc);
 		mtk_crtc_release_output_buffer_fence_by_idx(crtc, session_id, fence_idx);
 	}
 
 	return 0;
+
+submit_failed:
+	if (frame) {
+		mtk_crtc_abort_commit(crtc, frame);
+#if defined(MTK_DRM_CMDQ_ASYNC) && !defined(DRM_CMDQ_DISABLE)
+		mtk_crtc_finish_mml_flush(mtk_crtc, frame);
+#endif
+		drm_atomic_state_put(frame->cb.state->state);
+		kfree(frame->cb.store_cb_data);
+		kfree(frame);
+	} else if (!IS_ERR_OR_NULL(cmdq_handle) && cb_data != cmdq_handle) {
+		cmdq_pkt_destroy(cmdq_handle);
+	}
+	return ret;
 }
 
 static int mtk_drm_crtc_find_ovl_comp_id(struct mtk_drm_private *priv,
@@ -16587,6 +16734,23 @@ static void sf_cmdq_cb(struct cmdq_cb_data data)
 }
 #endif
 
+static bool mtk_crtc_mml_submitted(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	struct drm_plane_state *plane_state;
+	struct drm_plane *plane;
+	int i;
+
+	/* mtk_atomic_mml sets the mode on updated planes after a successful submit. */
+	for_each_new_plane_in_state(state, plane, plane_state, i) {
+		enum mml_mode mode = to_mtk_plane_state(plane_state)->mml_mode;
+
+		if (plane_state->crtc == crtc &&
+		    (mode == MML_MODE_RACING || mode == MML_MODE_DIRECT_LINK))
+			return true;
+	}
+	return false;
+}
+
 static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 				      struct drm_atomic_state *atomic_state)
 {
@@ -16599,14 +16763,19 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 #endif /* OPLUS_FEATURE_DISPLAY */
 	unsigned int i, j;
 #ifndef DRM_CMDQ_DISABLE
-	unsigned int ret = 0;
+	int ret;
+#ifdef MTK_DRM_CMDQ_ASYNC
+	unsigned long cmd_buf_size;
+#endif
 #endif
 	struct drm_crtc_state *crtc_state = crtc->state;
 	struct mtk_crtc_state *mtk_crtc_state = to_mtk_crtc_state(crtc_state);
 	struct drm_crtc_state *old_crtc_state =
 		drm_atomic_get_old_crtc_state(atomic_state, crtc);
 	struct cmdq_pkt *cmdq_handle = mtk_crtc_state->cmdq_handle;
+	struct mtk_frame_cb_data *frame;
 	struct mtk_cmdq_cb_data *cb_data;
+	bool mml_submitted;
 	struct mtk_ddp_comp *comp;
 	struct mtk_drm_crtc *mtk_crtc0 = to_mtk_crtc(priv->crtc[0]);
 	/*Msync 2.0*/
@@ -16626,7 +16795,7 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 			(unsigned long)old_crtc_state);
 	if (mtk_crtc->ddp_mode == DDP_NO_USE) {
 		CRTC_MMP_MARK((int) index, atomic_flush, 0, 0);
-		goto end;
+		goto abort_commit;
 	}
 
 	if (mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_SPHRT) &&
@@ -16638,21 +16807,25 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 			CRTC_MMP_MARK((int) index, atomic_flush, 0, __LINE__);
 			/* release all fence when opening CRTC */
 			mtk_drm_crtc_release_fence(crtc);
-			goto end;
+			goto abort_commit;
 		} else {
 			only_output = true;
 		}
 	}
 
-	cb_data = kmalloc(sizeof(*cb_data), GFP_KERNEL);
-	if (!cb_data) {
+	if (IS_ERR_OR_NULL(cmdq_handle))
+		goto abort_commit;
+	frame = kzalloc(sizeof(*frame), GFP_KERNEL);
+	if (!frame) {
 		DDPPR_ERR("cb data creation failed\n");
 		CRTC_MMP_MARK((int) index, atomic_flush, 0, 1);
-		goto end;
+		goto abort_commit;
 	}
+	cb_data = &frame->cb;
 
-	if (mtk_crtc->event)
-		mtk_crtc->pending_needs_vblank = true;
+#ifdef DRM_CMDQ_DISABLE
+	mtk_crtc_arm_frame_event(crtc, frame);
+#endif
 
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
 		struct drm_plane *plane = &mtk_crtc->planes[i].base;
@@ -16782,7 +16955,9 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	cb_data->cmdq_handle = cmdq_handle;
 	cb_data->misc = mtk_crtc->ddp_mode;
 	cb_data->msync2_enable = 0;
-	cb_data->is_mml = mtk_crtc->is_mml;
+	mml_submitted = (mtk_crtc->is_mml || mtk_crtc->is_mml_dl) &&
+		mtk_crtc_mml_submitted(crtc, atomic_state);
+	cb_data->is_mml = mtk_crtc->is_mml && mml_submitted;
 	cb_data->hrt_idx = 0;
 
 	if (mtk_crtc_state->prop_val[CRTC_PROP_LYE_IDX] != (unsigned int)-1)
@@ -16849,7 +17024,7 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 	/* need to check mml is submit done */
-	if (mtk_crtc->is_mml || mtk_crtc->is_mml_dl)
+	if (mml_submitted)
 		mtk_drm_wait_mml_submit_done(&(mtk_crtc->mml_cb));
 
 	if (mtk_crtc_state->lye_state.need_repaint) {
@@ -16911,16 +17086,17 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 	}
 #endif /* OPLUS_FEATURE_DISPLAY */
+	cmd_buf_size = cmdq_handle->cmd_buf_size;
 	ret = mtk_crtc_gce_flush(crtc, ddp_cmdq_cb, cb_data, cmdq_handle);
 	if (ret) {
 		DDPPR_ERR("mtk_crtc_gce_flush failed!\n");
 		goto end;
 	}
 	CRTC_MMP_MARK((int) index, atomic_flush, (unsigned long)cmdq_handle,
-			(unsigned long)cmdq_handle->cmd_buf_size);
+			cmd_buf_size);
 	drm_trace_tag_mark("atomic_flush");
 #else
-	ret = mtk_crtc_gce_flush(crtc, NULL, NULL, cmdq_handle);
+	ret = mtk_crtc_gce_flush(crtc, NULL, cb_data, cmdq_handle);
 	if (ret) {
 		DDPPR_ERR("mtk_crtc_gce_flush failed!\n");
 		goto end;
@@ -16940,7 +17116,7 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 		cmdq_handle =
 			cmdq_pkt_create(mtk_crtc->gce_obj.client[CLIENT_CFG]);
 
-		if (!cmdq_handle) {
+		if (IS_ERR_OR_NULL(cmdq_handle)) {
 			DDPPR_ERR("%s:%d NULL cmdq handle\n", __func__, __LINE__);
 			goto end;
 		}
@@ -16949,6 +17125,7 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 		if (!msync_cb_data) {
 			DDPPR_ERR("cb data creation failed\n");
 			CRTC_MMP_MARK((int) index, atomic_flush, 1, 1);
+			cmdq_pkt_destroy(cmdq_handle);
 			goto end;
 		}
 		output_comp = mtk_ddp_comp_request_output(mtk_crtc);
@@ -16989,8 +17166,11 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 		msync_cb_data->cmdq_handle = cmdq_handle;
 		if (cmdq_pkt_flush_threaded(cmdq_handle,
-			msync_cmdq_cb, msync_cb_data) < 0)
+			msync_cmdq_cb, msync_cb_data) < 0) {
 			DDPPR_ERR("failed to flush msync_cmdq_cb\n");
+			cmdq_pkt_destroy(cmdq_handle);
+			kfree(msync_cb_data);
+		}
 	}
 
 	/* When open VDS path switch feature, After VDS created
@@ -17012,7 +17192,10 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 			mtk_need_vds_path_switch(priv->crtc[0]);
 		}
 	}
+	goto end;
 
+abort_commit:
+	mtk_crtc_abort_commit(crtc, NULL);
 end:
 #ifdef OPLUS_FEATURE_DISPLAY_APOLLO
 	if (mtk_crtc->oplus_apollo_br) {
@@ -17824,7 +18007,7 @@ static int mtk_drm_cwb_monitor_thread(void *data)
 
 static int mtk_drm_mode_switch_thread(void *data)
 {
-	int ret __maybe_unused = 0;
+	int ret;
 	struct mtk_drm_crtc *mtk_crtc = (struct mtk_drm_crtc *) data;
 	struct drm_crtc *crtc = &mtk_crtc->base;
 	struct drm_crtc_state *old_crtc_state;
@@ -17835,27 +18018,28 @@ static int mtk_drm_mode_switch_thread(void *data)
 	sched_setscheduler(current, SCHED_RR, &param);
 
 	while (1) {
-		ret = wait_event_interruptible(
-			mtk_crtc->mode_switch_wq,
-			atomic_read(&mtk_crtc->singal_for_mode_switch));
-
-		DDPMSG("%s++\n", __func__);
+		wait_event(mtk_crtc->mode_switch_wq, kthread_should_stop() ||
+			atomic_read_acquire(&mtk_crtc->singal_for_mode_switch));
+		old_crtc_state = READ_ONCE(mtk_crtc->old_mode_switch_state);
+		if (kthread_should_stop()) {
+			ret = -ESHUTDOWN;
+			goto finish;
+		}
 #ifdef OPLUS_FEATURE_DISPLAY
 		g_is_mode_switch_pack = true;
 #endif
 		output_comp = mtk_ddp_comp_request_output(mtk_crtc);
-
-		old_crtc_state = mtk_crtc->old_mode_switch_state;
-
-		if (old_crtc_state == NULL)
-			DDPMSG("%s old_crtc_state NULL\n", __func__);
-
-		if (!output_comp || !old_crtc_state)
-			continue;
+		if (!output_comp || IS_ERR_OR_NULL(old_crtc_state)) {
+			ret = !output_comp ? -ENODEV : -EINVAL;
+			goto finish;
+		}
 
 		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 1, 0);
 
-		mtk_ddp_comp_io_cmd(output_comp, NULL, DSI_TIMING_CHANGE, old_crtc_state);
+		ret = mtk_ddp_comp_io_cmd(output_comp, NULL, DSI_TIMING_CHANGE,
+					   old_crtc_state);
+		if (ret < 0)
+			goto finish;
 
 		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 1, 1);
 
@@ -17892,15 +18076,16 @@ static int mtk_drm_mode_switch_thread(void *data)
 
 		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 1, 2);
 
-		atomic_set(&mtk_crtc->singal_for_mode_switch, 0);
-		wake_up_interruptible(&mtk_crtc->mode_switch_end_wq);
-
-		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 1, 3);
-
-		DDPMSG("%s--\n", __func__);
+finish:
 #ifdef OPLUS_FEATURE_DISPLAY
 		g_is_mode_switch_pack = false;
 #endif
+		if (!IS_ERR_OR_NULL(old_crtc_state))
+			drm_atomic_state_put(old_crtc_state->state);
+		WRITE_ONCE(mtk_crtc->old_mode_switch_state, ret < 0 ? ERR_PTR(ret) : NULL);
+		atomic_set_release(&mtk_crtc->singal_for_mode_switch, 0);
+		wake_up_interruptible(&mtk_crtc->mode_switch_end_wq);
+		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 1, 3);
 
 		if (kthread_should_stop())
 			break;
@@ -18682,13 +18867,14 @@ int mtk_drm_crtc_create(struct drm_device *drm_dev,
 #endif
 	mtk_crtc->mode_switch_task = kthread_create(
 		mtk_drm_mode_switch_thread, mtk_crtc, "mode_switch");
-	cpumask_xor(&cpumask, cpu_all_mask, cpumask_of(0));
-	kthread_bind_mask(mtk_crtc->mode_switch_task, &cpumask);
-
 	atomic_set(&mtk_crtc->singal_for_mode_switch, 0);
 	init_waitqueue_head(&mtk_crtc->mode_switch_wq);
 	init_waitqueue_head(&mtk_crtc->mode_switch_end_wq);
-	wake_up_process(mtk_crtc->mode_switch_task);
+	if (!IS_ERR(mtk_crtc->mode_switch_task)) {
+		cpumask_xor(&cpumask, cpu_all_mask, cpumask_of(0));
+		kthread_bind_mask(mtk_crtc->mode_switch_task, &cpumask);
+		wake_up_process(mtk_crtc->mode_switch_task);
+	}
 
 	if (output_comp && mtk_drm_helper_get_opt(priv->helper_opt,
 				MTK_DRM_OPT_DUAL_TE))
@@ -20359,10 +20545,10 @@ int mtk_crtc_osc_freq_switch(struct drm_crtc *crtc, unsigned int en,
 
 	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 
-	mtk_crtc->panel_osc_hopping_sta = en;
-
-	if (!mtk_crtc->enabled)
+	if (!mtk_crtc->enabled) {
+		mtk_crtc->panel_osc_hopping_sta = en;
 		goto done;
+	}
 
 	comp = mtk_ddp_comp_request_output(mtk_crtc);
 	if (!comp) {
@@ -20372,9 +20558,14 @@ int mtk_crtc_osc_freq_switch(struct drm_crtc *crtc, unsigned int en,
 	}
 
 	mtk_drm_send_lcm_cmd_prepare(crtc, &cmdq_handle);
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+		return PTR_ERR(cmdq_handle) ?: -ENOMEM;
+	}
 
 	if (comp && comp->funcs && comp->funcs->io_cmd)
 		comp->funcs->io_cmd(comp, cmdq_handle, PANEL_OSC_HOPPING, &en);
+	mtk_crtc->panel_osc_hopping_sta = en;
 
 	mtk_drm_send_lcm_cmd_flush(crtc, &cmdq_handle, 0);
 
@@ -21224,14 +21415,16 @@ void mtk_drm_send_lcm_cmd_prepare(struct drm_crtc *crtc, struct cmdq_pkt **cmdq_
 	is_frame_mode = mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base);
 
 	if (is_frame_mode) {
-		if (atomic_read(&mtk_crtc->singal_for_mode_switch)) {
-			 DDPINFO("%s:Wait event from mode_switch\n", __func__);
-			 CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 3, 0);
-		     wait_event_interruptible(mtk_crtc->mode_switch_end_wq,
-				(atomic_read(&mtk_crtc->singal_for_mode_switch) == 0));
+		int ret = mtk_crtc_wait_mode_switch(mtk_crtc);
+
+		if (ret) {
+			*cmdq_handle = ERR_PTR(ret);
+			return;
 		}
 
 		*cmdq_handle = cmdq_pkt_create(mtk_crtc->gce_obj.client[CLIENT_CFG]);
+		if (IS_ERR_OR_NULL(*cmdq_handle))
+			return;
 
 		if (mtk_crtc_with_sub_path(crtc, mtk_crtc->ddp_mode))
 			mtk_crtc_wait_frame_done(mtk_crtc, *cmdq_handle,
@@ -21247,6 +21440,8 @@ void mtk_drm_send_lcm_cmd_prepare(struct drm_crtc *crtc, struct cmdq_pkt **cmdq_
 
 	} else {
 		*cmdq_handle = cmdq_pkt_create(mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]);
+		if (IS_ERR_OR_NULL(*cmdq_handle))
+			return;
 
 		if (mtk_crtc_with_sub_path(crtc, mtk_crtc->ddp_mode))
 			mtk_crtc_wait_frame_done(mtk_crtc, *cmdq_handle,
@@ -21305,14 +21500,16 @@ void mtk_drm_send_lcm_cmd_prepare_wait_for_vsync(struct drm_crtc *crtc, struct c
 	is_frame_mode = mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base);
 
 	if (is_frame_mode) {
-		if (atomic_read(&mtk_crtc->singal_for_mode_switch)) {
-			DDPINFO("%s:Wait event from mode_switch\n", __func__);
-			CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 3, 0);
-			wait_event_interruptible(mtk_crtc->mode_switch_end_wq,
-				(atomic_read(&mtk_crtc->singal_for_mode_switch) == 0));
+		int ret = mtk_crtc_wait_mode_switch(mtk_crtc);
+
+		if (ret) {
+			*cmdq_handle = ERR_PTR(ret);
+			return;
 		}
 
 		*cmdq_handle = cmdq_pkt_create(mtk_crtc->gce_obj.client[CLIENT_CFG]);
+		if (IS_ERR_OR_NULL(*cmdq_handle))
+			return;
 
 		if (mtk_crtc_with_sub_path(crtc, mtk_crtc->ddp_mode))
 			mtk_crtc_wait_frame_done(mtk_crtc, *cmdq_handle,
@@ -21334,6 +21531,8 @@ void mtk_drm_send_lcm_cmd_prepare_wait_for_vsync(struct drm_crtc *crtc, struct c
 
 	} else {
 		*cmdq_handle = cmdq_pkt_create(mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]);
+		if (IS_ERR_OR_NULL(*cmdq_handle))
+			return;
 
 		if (mtk_crtc_with_sub_path(crtc, mtk_crtc->ddp_mode))
 			mtk_crtc_wait_frame_done(mtk_crtc, *cmdq_handle,
@@ -21368,6 +21567,10 @@ int oplus_mtk_drm_setcabc(struct drm_crtc *crtc, unsigned int cabc_mode)
 	}
 
 	mtk_drm_send_lcm_cmd_prepare(crtc, &cmdq_handle);
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+		return PTR_ERR(cmdq_handle) ?: -ENOMEM;
+	}
 
 	/* set hbm */
 	if (comp && comp->funcs && comp->funcs->io_cmd){

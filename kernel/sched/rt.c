@@ -5,6 +5,7 @@
  */
 
 #include <trace/hooks/sched.h>
+#include <linux/rothko_sched.h>
 #undef TRACE_INCLUDE_PATH
 #include "sched.h"
 #include "pelt.h"
@@ -1552,9 +1553,15 @@ bool local_rt_runnable(void)
 }
 #endif /* CONFIG_RT_SOFTIRQ_AWARE_SCHED */
 
+static bool rt_cpu_available(struct task_struct *p, int cpu)
+{
+	return cpu_active(cpu) && !rothko_cpu_paused(cpu);
+}
+
 static bool rt_task_fits_cpu(struct task_struct *p, int cpu)
 {
-	return rt_task_fits_capacity(p, cpu) && !cpu_busy_with_softirqs(cpu);
+	return rt_cpu_available(p, cpu) && rt_task_fits_capacity(p, cpu) &&
+	       !cpu_busy_with_softirqs(cpu);
 }
 
 static int
@@ -1570,7 +1577,9 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 
 	trace_android_rvh_select_task_rq_rt(p, cpu, flags & 0xF,
 					flags, &target_cpu);
-	if (target_cpu >= 0)
+	if ((unsigned int)target_cpu < nr_cpu_ids && task_allowed_on_cpu(p, target_cpu) &&
+	    rt_task_fits_cpu(p, target_cpu) &&
+	    p->prio < READ_ONCE(cpu_rq(target_cpu)->rt.highest_prio.curr))
 		return target_cpu;
 
 	/* For anything but wake ups, just return the task_cpu */
@@ -1621,7 +1630,7 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 	 * Respect the sync flag as long as the task can run on this CPU.
 	 */
 	if (should_honor_rt_sync(this_cpu_rq, p, sync) &&
-	    cpumask_test_cpu(this_cpu, p->cpus_ptr)) {
+	    rt_task_fits_cpu(p, this_cpu) && task_allowed_on_cpu(p, this_cpu)) {
 		cpu = this_cpu;
 		goto out_unlock;
 	}
@@ -1633,7 +1642,8 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 		 * Bail out if we were forcing a migration to find a better
 		 * fitting CPU but our search failed.
 		 */
-		if (!test && target != -1 && !rt_task_fits_cpu(p, target))
+		if (!test && !rothko_cpu_paused(cpu) && target != -1 &&
+		    !rt_task_fits_cpu(p, target))
 			goto out_unlock;
 
 		/*
@@ -1883,11 +1893,20 @@ static int find_lowest_rq(struct task_struct *sched_ctx, struct task_struct *exe
 	 * lowest_mask.
 	 */
 	if (IS_ENABLED(CONFIG_RT_SOFTIRQ_AWARE_SCHED) ||
-	    sched_asym_cpucap_active()) {
+	    sched_asym_cpucap_active() || rothko_pause_active()) {
 
 		ret = cpupri_find_fitness(&task_rq(sched_ctx)->rd->cpupri,
 					  sched_ctx, exec_ctx, lowest_mask,
 					  rt_task_fits_cpu);
+		/*
+		 * cpupri retries without fitness. Keep searching higher priority
+		 * levels for an unpaused CPU even when none meets capacity.
+		 */
+		if (ret && rothko_pause_active() &&
+		    cpumask_subset(lowest_mask, &__cpu_pause_mask))
+			ret = cpupri_find_fitness(&task_rq(sched_ctx)->rd->cpupri,
+						  sched_ctx, exec_ctx, lowest_mask,
+						  rt_cpu_available);
 	} else {
 
 		ret = cpupri_find(&task_rq(sched_ctx)->rd->cpupri,
@@ -1895,11 +1914,17 @@ static int find_lowest_rq(struct task_struct *sched_ctx, struct task_struct *exe
 	}
 
 	trace_android_rvh_find_lowest_rq(sched_ctx, exec_ctx, lowest_mask, ret, &cpu);
-	if (cpu >= 0)
-		return cpu;
-
 	if (!ret)
 		return -1; /* No targets found */
+
+	if (rothko_pause_active())
+		cpumask_andnot(lowest_mask, lowest_mask, &__cpu_pause_mask);
+	if (cpumask_empty(lowest_mask))
+		return -1;
+	if ((unsigned int)cpu < nr_cpu_ids && cpumask_test_cpu(cpu, lowest_mask) &&
+	    rt_cpu_available(sched_ctx, cpu) && (!exec_ctx || task_allowed_on_cpu(exec_ctx, cpu)) &&
+	    sched_ctx->prio < READ_ONCE(cpu_rq(cpu)->rt.highest_prio.curr))
+		return cpu;
 
 	cpu = task_cpu(sched_ctx);
 
@@ -2114,7 +2139,8 @@ static struct rq *find_lock_lowest_rq(struct task_struct *task, struct rq *rq)
 		}
 
 		/* If this rq is still suitable use it. */
-		if (lowest_rq->rt.highest_prio.curr > task->prio && !retry)
+		if (lowest_rq->rt.highest_prio.curr > task->prio && !retry &&
+		    !rothko_cpu_paused(cpu))
 			break;
 
 		/* try again */
@@ -2324,6 +2350,13 @@ static int rto_next_cpu(struct root_domain *rd)
 
 		/* this will be any CPU in the rd->rto_mask, and can be a halted cpu update it */
 		trace_android_rvh_rto_next_cpu(rd->rto_cpu, rd->rto_mask, &cpu);
+		if (cpu < nr_cpu_ids && rothko_cpu_paused(cpu)) {
+			cpumask_t avail;
+
+			cpumask_andnot(&avail, rd->rto_mask,
+				       &__cpu_pause_mask);
+			cpu = cpumask_next(rd->rto_cpu, &avail);
+		}
 
 		rd->rto_cpu = cpu;
 
@@ -2442,7 +2475,7 @@ static void pull_rt_task(struct rq *this_rq)
 	struct rq *src_rq;
 	int rt_overload_count = rt_overloaded(this_rq);
 
-	if (likely(!rt_overload_count))
+	if (likely(!rt_overload_count) || rothko_cpu_paused(this_cpu))
 		return;
 
 	/*

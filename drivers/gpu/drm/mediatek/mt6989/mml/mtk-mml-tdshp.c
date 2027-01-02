@@ -395,9 +395,14 @@ static s32 tdshp_hist_ctrl(struct mml_comp *comp, struct mml_task *task,
 			tdshp->clt = mml_get_cmdq_clt(cfg->mml,
 				ccfg->pipe + GCE_THREAD_START);
 
-		if ((!tdshp->hist_pkts[ccfg->pipe] && tdshp->clt))
+		if (!tdshp->hist_pkts[ccfg->pipe] && tdshp->clt)
 			tdshp->hist_pkts[ccfg->pipe] =
 				cmdq_pkt_create(tdshp->clt);
+		if (IS_ERR_OR_NULL(tdshp->hist_pkts[ccfg->pipe])) {
+			tdshp->hist_pkts[ccfg->pipe] = NULL;
+			mml_pq_tdshp_flag_check(cfg->dual, ccfg->node->out_idx);
+			return -ENOMEM;
+		}
 
 		if (!tdshp->tdshp_hist[ccfg->pipe])
 			tdshp->tdshp_hist[ccfg->pipe] =
@@ -411,7 +416,7 @@ static s32 tdshp_hist_ctrl(struct mml_comp *comp, struct mml_task *task,
 				(u32 *)cmdq_mbox_buf_alloc(tdshp->clt,
 				&tdshp->tdshp_hist[ccfg->pipe]->pa);
 
-		if (tdshp->hist_pkts[ccfg->pipe] && tdshp->tdshp_hist[ccfg->pipe]->va) {
+		if (tdshp->tdshp_hist[ccfg->pipe] && tdshp->tdshp_hist[ccfg->pipe]->va) {
 
 			tdshp->pq_task = task->pq_task;
 			mml_pq_get_pq_task(tdshp->pq_task);
@@ -465,6 +470,9 @@ static s32 tdshp_hist_ctrl(struct mml_comp *comp, struct mml_task *task,
 			}
 
 			queue_work(tdshp->tdshp_hist_wq, &tdshp->tdshp_hist_task);
+		} else {
+			mml_pq_tdshp_flag_check(cfg->dual, ccfg->node->out_idx);
+			return -ENOMEM;
 		}
 	}
 	mml_pq_ir_log("%s end jobid[%d] pipe[%d] engine[%d]",
@@ -1096,12 +1104,38 @@ static const struct mtk_ddp_comp_funcs ddp_comp_funcs __maybe_unused = {
 static struct mml_comp_tdshp *dbg_probed_components[4];
 static int dbg_probed_count;
 
+static void tdshp_hist_cleanup(struct mml_comp_tdshp *tdshp)
+{
+	struct mml_comp *comp = &tdshp->comp;
+
+	if (tdshp->data->rb_mode == RB_EOF_MODE) {
+		mml_clock_lock(tdshp->mml);
+		call_hw_op(comp, clk_disable, tdshp->dpc);
+		/* dpc exception flow off */
+		mml_msg_dpc("%s dpc exception flow off", __func__);
+		mml_dpc_exc_release(tdshp->mml);
+		/* ccf power off */
+		call_hw_op(tdshp->mmlsys_comp, pw_disable);
+		call_hw_op(tdshp->mmlsys_comp, mminfra_pw_disable);
+		mml_clock_unlock(tdshp->mml);
+		mml_lock_wake_lock(tdshp->mml, false);
+	}
+
+	mml_pq_put_pq_task(tdshp->pq_task);
+
+	mml_pq_tdshp_flag_check(tdshp->dual, tdshp->out_idx);
+}
+
 static void tdshp_histdone_cb(struct cmdq_cb_data data)
 {
 	struct cmdq_pkt *pkt = (struct cmdq_pkt *)data.data;
 	struct mml_comp_tdshp *tdshp = (struct mml_comp_tdshp *)pkt->user_data;
-	struct mml_comp *comp = &tdshp->comp;
 	u32 pipe;
+
+	if (data.err) {
+		tdshp_hist_cleanup(tdshp);
+		return;
+	}
 
 	mml_pq_ir_log("%s jobid[%d] tdshp->hist_pkts[0] = [%p] hdr->hist_pkts[1] = [%p]",
 		__func__, tdshp->jobid, tdshp->hist_pkts[0], tdshp->hist_pkts[1]);
@@ -1179,22 +1213,7 @@ static void tdshp_histdone_cb(struct cmdq_cb_data data)
 			tdshp->jobid, TDSHP_CLARITY_STATUS_NUM, TDSHP_CLARITY_HIST_START,
 			tdshp->dual);
 
-	if (tdshp->data->rb_mode == RB_EOF_MODE) {
-		mml_clock_lock(tdshp->mml);
-		call_hw_op(comp, clk_disable, tdshp->dpc);
-		/* dpc exception flow off */
-		mml_msg_dpc("%s dpc exception flow off", __func__);
-		mml_dpc_exc_release(tdshp->mml);
-		/* ccf power off */
-		call_hw_op(tdshp->mmlsys_comp, pw_disable);
-		call_hw_op(tdshp->mmlsys_comp, mminfra_pw_enable);
-		mml_clock_unlock(tdshp->mml);
-		mml_lock_wake_lock(tdshp->mml, false);
-	}
-
-	mml_pq_put_pq_task(tdshp->pq_task);
-
-	mml_pq_tdshp_flag_check(tdshp->dual, tdshp->out_idx);
+	tdshp_hist_cleanup(tdshp);
 
 	mml_pq_ir_log("%s end jobid[%d] pkt[%p] hdr[%p] pipe[%d]",
 		__func__, tdshp->jobid, pkt, tdshp, pipe);
@@ -1222,6 +1241,7 @@ static void tdshp_hist_work(struct work_struct *work_item)
 	struct mml_comp *comp = NULL;
 	struct cmdq_pkt *pkt = NULL;
 	struct cmdq_operand lop, rop;
+	int ret;
 	struct mml_pq_task *pq_task __maybe_unused = NULL;
 
 	const u16 idx_val = CMDQ_THR_SPR_IDX2;
@@ -1244,6 +1264,10 @@ static void tdshp_hist_work(struct work_struct *work_item)
 	comp = &tdshp->comp;
 	base_pa = comp->base_pa;
 	pkt = tdshp->hist_pkts[pipe];
+	if (IS_ERR_OR_NULL(pkt)) {
+		tdshp_hist_cleanup(tdshp);
+		return;
+	}
 	idx_out = tdshp->data->cpr[tdshp->pipe];
 	pq_task = tdshp->pq_task;
 
@@ -1258,6 +1282,7 @@ static void tdshp_hist_work(struct work_struct *work_item)
 		mml_pq_err("%s job_id[%d] eng_id[%d] pipe[%d] pkt[%p] tdshp_hist is null",
 			__func__, tdshp->jobid, comp->id, pipe,
 			tdshp->hist_pkts[pipe]);
+		tdshp_hist_cleanup(tdshp);
 		return;
 	}
 
@@ -1324,7 +1349,12 @@ tdshp_hist_cmd_done:
 		wait_for_completion(&tdshp->pq_task->hdr_curve_ready[tdshp->pipe]);
 
 	cmdq_pkt_refinalize(pkt);
-	cmdq_pkt_flush_threaded(pkt, tdshp_histdone_cb, (void *)tdshp->hist_pkts[pipe]);
+	ret = cmdq_pkt_flush_threaded(pkt, tdshp_histdone_cb, pkt);
+	if (ret < 0) {
+		mml_pq_err("%s job %u flush failed %d", __func__, tdshp->jobid, ret);
+		tdshp_hist_cleanup(tdshp);
+		return;
+	}
 
 	mml_pq_ir_log("%s end job_id[%d] pkts[%p %p] id[%d] size[%zu] cmd_done[%d] irq[%d]",
 		__func__, tdshp->jobid,

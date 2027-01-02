@@ -406,7 +406,9 @@ static bool mtk_wdt_usb_online(void)
 	bool online = false;
 
 	if (psy) {
-		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val))
+		if (!power_supply_get_property(psy,
+				IS_ENABLED(CONFIG_MTK_ROTHKO_USB_POWER_SUPPLY) ?
+				POWER_SUPPLY_PROP_PRESENT : POWER_SUPPLY_PROP_ONLINE, &val))
 			online = val.intval > 0;
 		power_supply_put(psy);
 	}

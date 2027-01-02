@@ -1362,8 +1362,10 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	struct arm_smccc_res res;
 
 	/* 1. state sanity check */
-	if (ctl->curr_state == CCCI_FSM_READY)
-		goto success;
+	if (ctl->curr_state == CCCI_FSM_READY) {
+		fsm_finish_command(ctl, cmd, 1);
+		return;
+	}
 	if (ctl->curr_state != CCCI_FSM_GATED) {
 		fsm_finish_command(ctl, cmd, -1);
 		fsm_routine_zombie(ctl);

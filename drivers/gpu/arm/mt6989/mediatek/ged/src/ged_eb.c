@@ -6,6 +6,7 @@
 #include <linux/semaphore.h>
 #include <linux/time.h>
 #include <linux/jiffies.h>
+#include <linux/rcupdate.h>
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
 #include <linux/module.h>
@@ -73,7 +74,10 @@ static struct mutex gsEBLock;
 struct GED_EB_EVENT eb_notify[MAX_EB_NOTIFY_CNT];
 int eb_notify_index;
 
-static struct work_struct sg_notify_ged_ready_work;
+#define GED_READY_MAX_RETRIES 5
+#define GED_READY_RETRY_MS 100
+static struct delayed_work sg_notify_ged_ready_work;
+static unsigned int ged_ready_retries;
 
 
 static void ged_eb_work_cb(struct work_struct *psWork)
@@ -155,17 +159,18 @@ static int fast_dvfs_eb_event_handler(unsigned int id, void *prdata, void *data,
 int ged_to_fdvfs_command(unsigned int cmd, struct fdvfs_ipi_data *ipi_data)
 {
 	int ret = 0;
+	int send_channel;
 	ktime_t cmd_start, cmd_now, cmd_duration;
 
-	if (ipi_data != NULL &&
-		g_fast_dvfs_ipi_channel >= 0 && g_fdvfs_event_ipi_channel >= 0) {
-		ipi_data->cmd = cmd;
-	} else {
-		GPUFDVFS_LOGI("(%d), Can't send cmd(%d) ipi_data:%p, ch:(%d)(%d)\n",
-			__LINE__, cmd, ipi_data,
-			g_fast_dvfs_ipi_channel, g_fdvfs_event_ipi_channel);
+	/* Keep the reply buffer registered until this polling send completes. */
+	guard(rcu)();
+	/* Pair with fdvfs_init() to observe both IPI registrations. */
+	send_channel = smp_load_acquire(&g_fast_dvfs_ipi_channel);
+	if (!ipi_data || send_channel < 0) {
+		GPUFDVFS_LOGI("Can't send cmd(%d) ipi_data:%p, ch:%d", cmd, ipi_data, send_channel);
 		return -ENOENT;
 	}
+	ipi_data->cmd = cmd;
 
 	GPUFDVFS_LOGD("(%d), send cmd: %d, msg[0]: %d\n",
 		__LINE__,
@@ -189,7 +194,7 @@ int ged_to_fdvfs_command(unsigned int cmd, struct fdvfs_ipi_data *ipi_data)
 	case GPUFDVFS_IPI_SET_DVFS_STRESS_TEST:
 	case GPUFDVFS_IPI_SET_POWER_STATE:
 		ret = mtk_ipi_send_compl(get_gpueb_ipidev(),
-			g_fast_dvfs_ipi_channel,
+			send_channel,
 			IPI_SEND_POLLING, ipi_data,
 			FDVFS_IPI_DATA_LEN,
 			FASTDVFS_IPI_TIMEOUT);
@@ -198,7 +203,7 @@ int ged_to_fdvfs_command(unsigned int cmd, struct fdvfs_ipi_data *ipi_data)
 			GPUFDVFS_LOGI("(%d), cmd: %d, ret: %d, data: %p,"FDVFS_IPI_ATTR"\n",
 				__LINE__, cmd, ret, ipi_data,
 				get_gpueb_ipidev(),
-				g_fast_dvfs_ipi_channel,
+				send_channel,
 				FDVFS_IPI_DATA_LEN, FASTDVFS_IPI_TIMEOUT);
 		} else {
 			ret = fdvfs_ipi_rcv_msg.u.set_para.arg[0];
@@ -211,7 +216,7 @@ int ged_to_fdvfs_command(unsigned int cmd, struct fdvfs_ipi_data *ipi_data)
 	case GPUFDVFS_IPI_GET_CURR_FREQ:
 	case GPUFDVFS_IPI_GET_MODE:
 		ret = mtk_ipi_send_compl(get_gpueb_ipidev(),
-			g_fast_dvfs_ipi_channel,
+			send_channel,
 			IPI_SEND_POLLING, ipi_data,
 			FDVFS_IPI_DATA_LEN,
 			FASTDVFS_IPI_TIMEOUT);
@@ -227,7 +232,7 @@ int ged_to_fdvfs_command(unsigned int cmd, struct fdvfs_ipi_data *ipi_data)
 
 	case GPUFDVFS_IPI_PMU_START:
 		ret = mtk_ipi_send_compl(get_gpueb_ipidev(),
-			g_fast_dvfs_ipi_channel,
+			send_channel,
 			IPI_SEND_POLLING, ipi_data,
 			FDVFS_IPI_DATA_LEN,
 			FASTDVFS_IPI_TIMEOUT);
@@ -476,13 +481,16 @@ EXPORT_SYMBOL(mtk_gpueb_dvfs_get_desire_freq);
 void mtk_gpueb_dvfs_get_desire_freq_dual(unsigned long *stackNewFreqID,
 	unsigned long *topNewFreqID)
 {
+	unsigned long freq_id;
+
 	if (stackNewFreqID == NULL || topNewFreqID == NULL) {
 		GED_LOGE("%s: Stack or Top NewFreqID is NULL", __func__);
 		return;
 	}
 	/* read desire oppidx from sysram */
-	*stackNewFreqID = mtk_gpueb_sysram_read(SYSRAM_GPU_EB_DESIRE_FREQ_ID);
-	*topNewFreqID = mtk_gpueb_sysram_read(SYSRAM_GPU_EB_DESIRE_FREQ_ID);
+	freq_id = mtk_gpueb_sysram_read(SYSRAM_GPU_EB_DESIRE_FREQ_ID);
+	*stackNewFreqID = freq_id;
+	*topNewFreqID = freq_id;
 }
 EXPORT_SYMBOL(mtk_gpueb_dvfs_get_desire_freq_dual);
 
@@ -938,92 +946,102 @@ static void gpu_power_change_notify_fdvfs(int power_on)
 
 static void mtk_set_ged_ready_handler(struct work_struct *work)
 {
-	static int retry_count;
-	int ret = 0;
+	int ret = mtk_set_ged_ready(1);
 
-	do {
-		retry_count += 1;
-		ret = mtk_set_ged_ready(1);
-		GPUFDVFS_LOGI("(attempt %d) mtk_set_ged_ready return %d", retry_count,
-			ret);
-	} while (ret != 0);
+	if (!ret)
+		return;
+	if (ged_ready_retries >= GED_READY_MAX_RETRIES) {
+		GPUFDVFS_LOGE("GED ready failed after %u retries: %d", ged_ready_retries, ret);
+		return;
+	}
+
+	ged_ready_retries++;
+	schedule_delayed_work(&sg_notify_ged_ready_work, msecs_to_jiffies(GED_READY_RETRY_MS));
 }
 
 void fdvfs_init(void)
 {
-	g_is_fastdvfs_enable = 1;
+	struct mtk_ipi_device *ipidev = get_gpueb_ipidev();
+	int send_channel, event_channel, ret;
+
+	g_is_fastdvfs_enable = 0;
 	g_is_fulltrace_enable = 0;
+	hrtimer_setup(&g_HT_fdvfs_debug, ged_fdvfs_debug_cb, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
-	g_fast_dvfs_ipi_channel = -1;
-	g_fdvfs_event_ipi_channel = -1;
-
-	/* init ipi channel */
-	if (g_fast_dvfs_ipi_channel < 0) {
-		g_fast_dvfs_ipi_channel =
-			gpueb_get_send_PIN_ID_by_name("IPI_ID_FAST_DVFS");
-		if (unlikely(g_fast_dvfs_ipi_channel <= 0)) {
-			GPUFDVFS_LOGE("fail to get fast dvfs IPI channel id (ENOENT)");
-			g_is_fastdvfs_enable = -1;
-
-			return;
-		}
-
-		mtk_ipi_register(get_gpueb_ipidev(), g_fast_dvfs_ipi_channel,
-			NULL, NULL, (void *)&fdvfs_ipi_rcv_msg);
-	}
-
-	if (g_fdvfs_event_ipi_channel < 0) {
-		g_fdvfs_event_ipi_channel =
-			gpueb_get_recv_PIN_ID_by_name("IPI_ID_FAST_DVFS_EVENT");
-		if (unlikely(g_fdvfs_event_ipi_channel < 0)) {
-			GPUFDVFS_LOGE("fail to get FDVFS EVENT IPI channel id (ENOENT)");
-
-			return;
-		}
-
-		mtk_ipi_register(get_gpueb_ipidev(), g_fdvfs_event_ipi_channel,
-				(void *)fast_dvfs_eb_event_handler, NULL, &fdvfs_event_ipi_rcv_msg);
-
-		g_psEBWorkQueue =
-			alloc_ordered_workqueue("ged_eb",
-				WQ_FREEZABLE | WQ_MEM_RECLAIM);
-
-		// send ready message to GPUEB so top clock can now be handled
-		if (g_ged_gpu_freq_notify_support) {
-			INIT_WORK(&sg_notify_ged_ready_work, mtk_set_ged_ready_handler);
-			schedule_work(&sg_notify_ged_ready_work);
-		}
-	}
-
-	GPUFDVFS_LOGI("succeed to register channel: (%d)(%d), ipi_size: %zu\n",
-		g_fast_dvfs_ipi_channel,
-		g_fdvfs_event_ipi_channel,
-		FDVFS_IPI_DATA_LEN);
-
-
-	/* init sysram for debug */
-	mtk_gpueb_dvfs_sysram_base_addr =
-		_gpu_fastdvfs_of_ioremap("mediatek,gpu_fdvfs");
-
-	if (mtk_gpueb_dvfs_sysram_base_addr == NULL) {
-		GPUFDVFS_LOGE("can't find fdvfs sysram");
+	send_channel = gpueb_get_send_PIN_ID_by_name("IPI_ID_FAST_DVFS");
+	event_channel = gpueb_get_recv_PIN_ID_by_name("IPI_ID_FAST_DVFS_EVENT");
+	if (send_channel <= 0 || event_channel < 0) {
+		GPUFDVFS_LOGE("invalid FDVFS IPI channels: %d, %d", send_channel, event_channel);
 		return;
 	}
 
-	mtk_register_gpu_power_change("fdvfs", gpu_power_change_notify_fdvfs);
+	g_psEBWorkQueue = alloc_ordered_workqueue("ged_eb", WQ_FREEZABLE | WQ_MEM_RECLAIM);
+	if (!g_psEBWorkQueue) {
+		GPUFDVFS_LOGE("failed to create GED EB workqueue");
+		return;
+	}
 
-	hrtimer_setup(&g_HT_fdvfs_debug, ged_fdvfs_debug_cb, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	/* Other GED users still access this shared mapping after fdvfs_exit(). */
+	if (!mtk_gpueb_dvfs_sysram_base_addr)
+		mtk_gpueb_dvfs_sysram_base_addr = _gpu_fastdvfs_of_ioremap("mediatek,gpu_fdvfs");
+	if (!mtk_gpueb_dvfs_sysram_base_addr) {
+		GPUFDVFS_LOGE("can't find fdvfs sysram");
+		goto destroy_queue;
+	}
 
-	if (g_is_fulltrace_enable == 1)
-		hrtimer_start(&g_HT_fdvfs_debug,
-			ns_to_ktime(GED_FDVFS_TIMER_TIMEOUT), HRTIMER_MODE_REL);
+	ret = mtk_ipi_register(ipidev, send_channel, NULL, NULL, &fdvfs_ipi_rcv_msg);
+	if (ret != IPI_ACTION_DONE) {
+		GPUFDVFS_LOGE("failed to register FDVFS IPI: %d", ret);
+		goto destroy_queue;
+	}
+
+	ret = mtk_ipi_register(ipidev, event_channel, fast_dvfs_eb_event_handler,
+			       NULL, &fdvfs_event_ipi_rcv_msg);
+	if (ret != IPI_ACTION_DONE) {
+		GPUFDVFS_LOGE("failed to register FDVFS event IPI: %d", ret);
+		mtk_ipi_unregister(ipidev, send_channel);
+		goto destroy_queue;
+	}
+
+	g_fdvfs_event_ipi_channel = event_channel;
+	/* Publish the send channel only after both IPI buffers are ready. */
+	smp_store_release(&g_fast_dvfs_ipi_channel, send_channel);
+	g_is_fastdvfs_enable = 1;
+	GPUFDVFS_LOGI("succeed to register channel: (%d)(%d), ipi_size: %zu\n",
+		send_channel, event_channel, FDVFS_IPI_DATA_LEN);
 
 	mutex_init(&gsEBLock);
+	mtk_register_gpu_power_change("fdvfs", gpu_power_change_notify_fdvfs);
+	ged_ready_retries = 0;
+	INIT_DELAYED_WORK(&sg_notify_ged_ready_work, mtk_set_ged_ready_handler);
+	if (g_ged_gpu_freq_notify_support)
+		schedule_delayed_work(&sg_notify_ged_ready_work, 0);
+	return;
+
+destroy_queue:
+	destroy_workqueue(g_psEBWorkQueue);
+	g_psEBWorkQueue = NULL;
 }
 
 void fdvfs_exit(void)
 {
+	struct mtk_ipi_device *ipidev = get_gpueb_ipidev();
+	int send_channel;
+
+	hrtimer_cancel(&g_HT_fdvfs_debug);
+	if (!g_psEBWorkQueue)
+		return;
+
+	cancel_delayed_work_sync(&sg_notify_ged_ready_work);
+	send_channel = xchg(&g_fast_dvfs_ipi_channel, -1);
+	mtk_ipi_unregister(ipidev, g_fdvfs_event_ipi_channel);
+	g_fdvfs_event_ipi_channel = -1;
+
+	/* Drain polling sends and any event ISR already queuing work. */
+	synchronize_rcu();
+	mtk_ipi_unregister(ipidev, send_channel);
 	destroy_workqueue(g_psEBWorkQueue);
+	g_psEBWorkQueue = NULL;
 	mtk_unregister_gpu_power_change("fdvfs");
 	mutex_destroy(&gsEBLock);
 }

@@ -439,9 +439,14 @@ static void sugov_ext_update_adaptive_margin(struct sugov_policy *sg_policy,
 	if (!sampled)
 		return;
 
-	/* Stay at 1.0x while idle, and arm ramp-up for the wakeup burst. */
+	/*
+	 * Stay at 1.0x while idle without arming ramp-up on tiny heartbeats.
+	 * A real wakeup after sleeping > 4ms with active load (> 6.25%) will
+	 * trigger busiest_idle_us > 4000us below, matching stock MT6989 6.1
+	 * update_active_ratio_gear().
+	 */
 	if (max_active <= SUGOV_EXT_AM_IDLE_THRESH) {
-		sg_policy->am_ramp_up = SUGOV_EXT_AM_RAMP_UP_WINDOWS;
+		sg_policy->am_ramp_up = 0;
 		sg_policy->am_his[0] = SUGOV_EXT_AM_FLOOR;
 		sg_policy->am_his[1] = SUGOV_EXT_AM_FLOOR;
 		sg_policy->am_margin = SUGOV_EXT_AM_FLOOR;
@@ -449,17 +454,16 @@ static void sugov_ext_update_adaptive_margin(struct sugov_policy *sg_policy,
 	}
 
 	/*
-	 * Match stock MT6989 6.1 nonlinear_opp_cap.c (update_active_ratio_gear /
-	 * update_adaptive_margin): after idle > 4ms, ramp margin to util_scale
-	 * (1280 = 1.25x) for 2 windows instead of deadlocking at 1.0x.
+	 * Match stock MT6989 6.1 update_active_ratio_gear() + update_adaptive_margin():
+	 * after busiest CPU idle > 4ms, give 1280 (1.25x) for 2 windows WITHOUT
+	 * overwriting am_his[0..1], so the 3rd window drops back immediately if
+	 * load is light instead of staying pinned at 1280 for a 3rd window (12ms).
 	 */
 	if (busiest_idle_us > (SUGOV_EXT_AM_WINDOW_NS / NSEC_PER_USEC))
 		sg_policy->am_ramp_up = SUGOV_EXT_AM_RAMP_UP_WINDOWS;
 
 	if (sg_policy->am_ramp_up) {
 		sg_policy->am_ramp_up--;
-		sg_policy->am_his[0] = SUGOV_EXT_AM_CEILING;
-		sg_policy->am_his[1] = SUGOV_EXT_AM_CEILING;
 		sg_policy->am_margin = SUGOV_EXT_AM_CEILING;
 		return;
 	}
@@ -493,19 +497,22 @@ static inline unsigned long sugov_ext_apply_margin(struct sugov_policy *sg_polic
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int gear = sugov_ext_gear_id(policy->cpu);
 	unsigned long tp_freq = READ_ONCE(sugov_ext_turn_point_freq[gear]);
-	unsigned int m_high = READ_ONCE(sugov_ext_target_margin[gear]);
+	unsigned int am = sg_policy->am_margin;
+	unsigned int m_high = min_t(unsigned int, am,
+				    READ_ONCE(sugov_ext_target_margin[gear]));
 
 	/*
-	 * Match stock MT6989 6.1 nonlinear_opp_cap.c: scale util by 1.25x
-	 * (1280 >> 10) before comparing against turn_point_util, then apply
-	 * the zone margin to the original util and clamp at turn_point_util.
+	 * Respect adaptive margin (am_margin: 1.0x when idle/light, 1.25x under
+	 * active load) even when userspace sets sched_turn_point_freq, so light
+	 * UI/monitor wakeups do not suffer permanent +25% frequency inflation.
 	 */
 	if (tp_freq && policy->cpuinfo.max_freq) {
 		unsigned long max_cap = arch_scale_cpu_capacity(policy->cpu);
 		unsigned long tp_util = div_u64((u64)tp_freq * max_cap,
 						policy->cpuinfo.max_freq);
-		unsigned long scaled_util = (util * 1280) >> SCHED_CAPACITY_SHIFT;
-		unsigned int m_low = READ_ONCE(sugov_ext_target_margin_low[gear]);
+		unsigned long scaled_util = (util * am) >> SCHED_CAPACITY_SHIFT;
+		unsigned int m_low = min_t(unsigned int, am,
+					   READ_ONCE(sugov_ext_target_margin_low[gear]));
 
 		if (scaled_util > tp_util)
 			return max(tp_util, (util * m_high) >> SCHED_CAPACITY_SHIFT);
@@ -514,7 +521,6 @@ static inline unsigned long sugov_ext_apply_margin(struct sugov_policy *sg_polic
 		return tp_util;
 	}
 
-	m_high = min_t(unsigned int, sg_policy->am_margin, m_high);
 	return (util * m_high) >> SCHED_CAPACITY_SHIFT;
 }
 #endif
@@ -849,12 +855,14 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time,
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
 		unsigned long boost;
+		/* Always decay per-CPU iowait boost even for idle siblings (stock parity). */
+		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
+
 		/* Match stock MT6989 6.1 ignore_idle_ctrl: immediately ignore idle sibling CPUs. */
 		if (sg_policy->extended && j != sg_cpu->cpu &&
 		    available_idle_cpu(j))
 			continue;
 
-		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
 		sugov_get_util(j_sg_cpu, boost, j == sg_cpu->cpu ? flags : 0);
 
 		if (j != sg_cpu->cpu)

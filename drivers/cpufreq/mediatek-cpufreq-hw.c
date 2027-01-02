@@ -391,7 +391,14 @@ static unsigned int mtk_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 	struct mtk_cpufreq_domain *data = policy->driver_data;
 	unsigned int index, resolved_freq;
 
-	index = cpufreq_table_find_index_dl(policy, target_freq, false);
+	/*
+	 * The governor normally just resolved this OPP. Limits or a vendor
+	 * hook can change the request, so validate the index against the LUT.
+	 */
+	index = READ_ONCE(policy->cached_resolved_idx);
+	if (index >= data->nr_opp ||
+	    policy->freq_table[index].frequency != target_freq)
+		index = cpufreq_table_find_index_dl(policy, target_freq, false);
 
 	resolved_freq = policy->freq_table[index].frequency;
 

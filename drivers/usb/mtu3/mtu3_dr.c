@@ -139,7 +139,7 @@ static int ssusb_xhci_attach(struct ssusb_mtk *ssusb)
 	return ret;
 }
 
-static void ssusb_ip_sleep(struct ssusb_mtk *ssusb)
+static int ssusb_ip_sleep(struct ssusb_mtk *ssusb)
 {
 	void __iomem *ibase = ssusb->ippc_base;
 	u32 value;
@@ -165,6 +165,7 @@ static void ssusb_ip_sleep(struct ssusb_mtk *ssusb)
 				 (value & SSUSB_IP_SLEEP_STS), 100, 100000);
 	if (ret)
 		dev_info(ssusb->dev, "ip sleep failed!!! (sts1=0x%x)\n", value);
+	return ret;
 }
 
 static int switch_port_to_on(struct ssusb_mtk *ssusb, enum phy_mode mode)
@@ -201,19 +202,36 @@ err_clks:
 	return ret;
 }
 
-static void switch_port_to_off(struct ssusb_mtk *ssusb)
+static int switch_port_to_off(struct ssusb_mtk *ssusb)
 {
+	int ret;
+
 	dev_info(ssusb->dev, "port off\n");
 
 	if (ssusb->u3d && ssusb->u3d->irq > 0)
 		synchronize_irq(ssusb->u3d->irq);
-	if (ssusb->clk_enabled)
-		ssusb_ip_sleep(ssusb);
-	ssusb_phy_set_mode(ssusb, PHY_MODE_INVALID);
+	ret = ssusb_wait_power_state(ssusb);
+	if (ret)
+		return ret;
+	if (ssusb->is_host) {
+		ret = ssusb_host_disable(ssusb);
+		if (ret)
+			return ret;
+		ssusb->is_host = false;
+		ssusb->otg_switch.current_role = USB_ROLE_NONE;
+	}
+	ret = ssusb_ip_sleep(ssusb);
+	if (ret)
+		return ret;
+	ret = ssusb_phy_set_mode(ssusb, PHY_MODE_INVALID);
+	if (ret)
+		return ret;
 	ssusb_phy_power_off(ssusb);
-	if (ssusb->clk_enabled)
-		ssusb_set_power_state(ssusb, MTU3_STATE_POWER_OFF);
+	ret = ssusb_set_power_state(ssusb, MTU3_STATE_POWER_OFF);
+	if (ret)
+		return ret;
 	ssusb_clks_disable(ssusb);
+	return 0;
 }
 
 static int switch_port_to_host(struct ssusb_mtk *ssusb)
@@ -243,7 +261,7 @@ static int switch_port_to_host(struct ssusb_mtk *ssusb)
 	return 0;
 }
 
-static void switch_port_to_device(struct ssusb_mtk *ssusb)
+static int switch_port_to_device(struct ssusb_mtk *ssusb)
 {
 	u32 check_clk = 0;
 
@@ -256,7 +274,7 @@ static void switch_port_to_device(struct ssusb_mtk *ssusb)
 		check_clk = SSUSB_U3_MAC_RST_B_STS;
 	}
 
-	ssusb_check_clocks(ssusb, check_clk);
+	return ssusb_check_clocks(ssusb, check_clk);
 }
 
 int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
@@ -288,8 +306,8 @@ static int ssusb_leave_host(struct ssusb_mtk *ssusb)
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
 	int ret;
 
-	otg_sx->host_cleanup_pending = true;
-	ssusb->is_host = false;
+	/* Keep HOST visible until VBUS, xHCI and the bus have all quiesced. */
+	WRITE_ONCE(otg_sx->host_cleanup_pending, true);
 	ret = ssusb_set_vbus(otg_sx, 0);
 	if (ret)
 		return ret;
@@ -297,12 +315,32 @@ static int ssusb_leave_host(struct ssusb_mtk *ssusb)
 	ret = ssusb_xhci_detach(ssusb);
 	if (ret)
 		return ret;
-	ssusb_wait_power_state(ssusb);
-	ssusb_host_disable(ssusb);
-	switch_port_to_off(ssusb);
+	ret = switch_port_to_off(ssusb);
+	if (ret)
+		return ret;
 	msleep(50);
-	otg_sx->host_cleanup_pending = false;
+	WRITE_ONCE(otg_sx->host_cleanup_pending, false);
 	return 0;
+}
+
+static void ssusb_stop_gadget(struct mtu3 *mtu)
+{
+	unsigned long flags;
+	bool connected;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	connected = mtu->connected;
+	mtu->connected = false;
+	mtu->g.speed = USB_SPEED_UNKNOWN;
+	if (mtu->is_active) {
+		mtu3_stop(mtu);
+		mtu3_gadget_disconnect(mtu);
+	}
+	spin_unlock_irqrestore(&mtu->lock, flags);
+
+	/* The link-speed IRQ took a reference on connection. */
+	if (connected)
+		pm_runtime_put(mtu->dev);
 }
 
 static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desired_role)
@@ -313,7 +351,8 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 	unsigned long flags, expire;
 	int ret, cleanup_ret;
 
-	if (current_role == desired_role && !otg_sx->host_cleanup_pending)
+	if (current_role == desired_role && !otg_sx->host_cleanup_pending &&
+	    (current_role != USB_ROLE_NONE || !ssusb->clk_enabled))
 		return 0;
 
 	dev_info(ssusb->dev, "set role (clk_mgr): %s -> %s\n",
@@ -331,7 +370,6 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 		return ret;
 
 	/* Step 1: leave current role and cleanly power off IP/PHY/SPM/clks */
-	otg_sx->current_role = USB_ROLE_NONE;
 	switch (otg_sx->host_cleanup_pending ? USB_ROLE_HOST : current_role) {
 	case USB_ROLE_HOST:
 		ret = ssusb_leave_host(ssusb);
@@ -339,17 +377,21 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 			goto out_put;
 		break;
 	case USB_ROLE_DEVICE:
-		spin_lock_irqsave(&mtu->lock, flags);
-		if (mtu->is_active) {
-			mtu3_stop(mtu);
-			mtu3_gadget_disconnect(mtu);
-		}
-		spin_unlock_irqrestore(&mtu->lock, flags);
+		ssusb_stop_gadget(mtu);
 		mtu3_device_disable(mtu);
-		switch_port_to_off(ssusb);
+		otg_sx->current_role = USB_ROLE_NONE;
+		ret = switch_port_to_off(ssusb);
 		pm_relax(ssusb->dev);
+		if (ret)
+			goto out_put;
 		break;
 	case USB_ROLE_NONE:
+		/* Retry an incomplete device power-off before another IP reset. */
+		if (ssusb->clk_enabled) {
+			ret = switch_port_to_off(ssusb);
+			if (ret)
+				goto out_put;
+		}
 		break;
 	default:
 		dev_err(ssusb->dev, "invalid current role: %d\n", current_role);
@@ -363,13 +405,14 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 			dev_err(ssusb->dev, "failed to power on for host: %d\n", ret);
 			goto out_put;
 		}
+		ssusb->is_host = true;
 		ret = ssusb_host_enable(ssusb);
 		if (ret)
-			goto disable_host;
+			goto detach_host;
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
 		ret = switch_port_to_host(ssusb);
 		if (ret)
-			goto disable_host;
+			goto detach_host;
 		ret = ssusb_xhci_attach(ssusb);
 		if (ret) {
 			dev_err(ssusb->dev, "failed to attach xhci child: %d\n", ret);
@@ -379,7 +422,6 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 		ret = ssusb_set_vbus(otg_sx, 1);
 		if (ret)
 			goto detach_host;
-		ssusb->is_host = true;
 		break;
 	case USB_ROLE_DEVICE:
 		pm_stay_awake(ssusb->dev);
@@ -390,9 +432,13 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 			goto out_put;
 		}
 		ssusb->is_host = false;
-		mtu3_device_enable(mtu);
+		ret = mtu3_device_enable(mtu);
+		if (ret)
+			goto disable_device;
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
-		switch_port_to_device(ssusb);
+		ret = switch_port_to_device(ssusb);
+		if (ret)
+			goto disable_device;
 		spin_lock_irqsave(&mtu->lock, flags);
 		if (!mtu->is_active)
 			mtu3_start(mtu);
@@ -412,12 +458,18 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 
 detach_host:
 	cleanup_ret = ssusb_leave_host(ssusb);
-	if (cleanup_ret)
+	if (cleanup_ret) {
+		if (ssusb->is_host)
+			otg_sx->current_role = USB_ROLE_HOST;
 		dev_err(ssusb->dev, "failed to unwind host: %d\n", cleanup_ret);
+	}
 	goto out_put;
-disable_host:
-	ssusb_host_disable(ssusb);
-	switch_port_to_off(ssusb);
+disable_device:
+	mtu3_device_disable(mtu);
+	cleanup_ret = switch_port_to_off(ssusb);
+	if (cleanup_ret)
+		dev_err(ssusb->dev, "failed to unwind device: %d\n", cleanup_ret);
+	pm_relax(ssusb->dev);
 out_put:
 	pm_runtime_put(ssusb->dev);
 	return ret;
@@ -452,30 +504,37 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 
 	switch (desired_role) {
 	case USB_ROLE_HOST:
-		spin_lock_irqsave(&mtu->lock, flags);
-		if (mtu->is_active) {
-			mtu3_stop(mtu);
-			mtu3_gadget_disconnect(mtu);
-		}
-		spin_unlock_irqrestore(&mtu->lock, flags);
+		ssusb_stop_gadget(mtu);
+		otg_sx->current_role = USB_ROLE_NONE;
 		ret = ssusb_phy_set_mode(ssusb, PHY_MODE_USB_HOST);
 		if (ret)
 			goto mode_err;
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
-		ssusb_host_enable(ssusb);
-		switch_port_to_host(ssusb);
-		ssusb_set_vbus(otg_sx, 1);
+		ret = ssusb_host_enable(ssusb);
+		if (ret)
+			goto mode_err;
+		ret = switch_port_to_host(ssusb);
+		if (ret)
+			goto mode_err;
+		ret = ssusb_set_vbus(otg_sx, 1);
+		if (ret)
+			goto mode_err;
 		ssusb->is_host = true;
 		otg_sx->current_role = USB_ROLE_HOST;
 		break;
 	case USB_ROLE_DEVICE:
-		ssusb_set_vbus(otg_sx, 0);
+		ret = ssusb_set_vbus(otg_sx, 0);
+		if (ret)
+			goto mode_err;
 		ret = ssusb_phy_set_mode(ssusb, PHY_MODE_USB_DEVICE);
 		if (ret)
 			goto mode_err;
 		ssusb->is_host = false;
+		otg_sx->current_role = USB_ROLE_NONE;
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
-		switch_port_to_device(ssusb);
+		ret = switch_port_to_device(ssusb);
+		if (ret)
+			goto mode_err;
 		spin_lock_irqsave(&mtu->lock, flags);
 		if (!mtu->is_active)
 			mtu3_start(mtu);
@@ -483,7 +542,9 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 		otg_sx->current_role = USB_ROLE_DEVICE;
 		break;
 	case USB_ROLE_NONE:
-		ssusb_set_vbus(otg_sx, 0);
+		ret = ssusb_set_vbus(otg_sx, 0);
+		if (ret)
+			goto mode_err;
 		if (current_role == USB_ROLE_HOST) {
 			ret = ssusb_phy_set_mode(ssusb, PHY_MODE_USB_DEVICE);
 			if (ret)
@@ -491,14 +552,11 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 		}
 		ssusb->is_host = false;
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
-		spin_lock_irqsave(&mtu->lock, flags);
-		if (mtu->is_active) {
-			mtu3_stop(mtu);
-			mtu3_gadget_disconnect(mtu);
-		}
-		spin_unlock_irqrestore(&mtu->lock, flags);
-		switch_port_to_device(ssusb);
+		ssusb_stop_gadget(mtu);
 		otg_sx->current_role = USB_ROLE_NONE;
+		ret = switch_port_to_device(ssusb);
+		if (ret)
+			goto mode_err;
 		break;
 	default:
 		dev_err(ssusb->dev, "invalid role\n");
@@ -507,7 +565,7 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	return;
 
 mode_err:
-	dev_err(ssusb->dev, "failed to change PHY mode: %d\n", ret);
+	dev_err(ssusb->dev, "failed to switch USB role: %d\n", ret);
 	pm_runtime_put(ssusb->dev);
 }
 
@@ -661,29 +719,27 @@ static int ssusb_role_sw_register(struct otg_switch_mtk *otg_sx)
 		otg_sx->default_role = USB_ROLE_NONE;
 
 	if (otg_sx->default_role == USB_ROLE_NONE) {
-		ssusb_set_vbus(otg_sx, 0);
-		ssusb->is_host = false;
 		if (ssusb->clk_mgr) {
-			/*
-			 * Align with stock clk-mgr boot idle: detach xhci child
-			 * (and block auto-probe), clear OTG_SEL/DUAL_MODE, and
-			 * power down PHY/SPM/clks so idle never blocks s2idle.
-			 */
-			ret = ssusb_xhci_detach(ssusb);
+			/* Keep the switch available to retry a failed boot-idle transition. */
+			ret = ssusb_leave_host(ssusb);
+			if (ret)
+				dev_warn(dev, "initial host cleanup pending: %d\n", ret);
+		} else {
+			ret = ssusb_set_vbus(otg_sx, 0);
+			if (!ret)
+				ret = ssusb_phy_set_mode(ssusb, PHY_MODE_USB_DEVICE);
+			if (!ret) {
+				ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
+				ret = switch_port_to_device(ssusb);
+			}
 			if (ret) {
 				mutex_unlock(&otg_sx->role_lock);
 				usb_role_switch_unregister(otg_sx->role_sw);
 				return ret;
 			}
-			ssusb_wait_power_state(ssusb);
-			ssusb_host_disable(ssusb);
-			switch_port_to_off(ssusb);
-		} else {
-			ssusb_phy_set_mode(ssusb, PHY_MODE_USB_DEVICE);
-			ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
-			switch_port_to_device(ssusb);
+			ssusb->is_host = false;
+			otg_sx->current_role = USB_ROLE_NONE;
 		}
-		otg_sx->current_role = USB_ROLE_NONE;
 		WRITE_ONCE(otg_sx->desired_role, USB_ROLE_NONE);
 	} else {
 		ssusb_set_mode(otg_sx, otg_sx->default_role);
@@ -709,6 +765,8 @@ int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 	}
 	INIT_WORK(&otg_sx->dr_work,
 		  ssusb->clk_mgr ? ssusb_mode_sw_work_v2 : ssusb_mode_sw_work);
+	if (ssusb->clk_mgr && ssusb->is_host)
+		otg_sx->current_role = USB_ROLE_HOST;
 
 	if (otg_sx->manual_drd_enabled)
 		ssusb_dr_debugfs_init(ssusb);
@@ -730,7 +788,10 @@ void ssusb_otg_switch_exit(struct ssusb_mtk *ssusb)
 		otg_sx->role_ready = false;
 	}
 	cancel_work_sync(&otg_sx->dr_work);
-	if (ssusb->clk_mgr && otg_sx->current_role == USB_ROLE_DEVICE)
-		pm_relax(ssusb->dev);
+	if (otg_sx->current_role == USB_ROLE_DEVICE) {
+		ssusb_stop_gadget(ssusb->u3d);
+		if (ssusb->clk_mgr)
+			pm_relax(ssusb->dev);
+	}
 	usb_role_switch_unregister(otg_sx->role_sw);
 }

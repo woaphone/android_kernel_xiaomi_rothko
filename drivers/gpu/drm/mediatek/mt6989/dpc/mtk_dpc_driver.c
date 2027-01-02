@@ -153,6 +153,8 @@ struct mtk_dpc {
 	atomic_t dpc_en_cnt;
 	bool skip_force_power;
 	spinlock_t skip_force_power_lock;
+	/* Nested CPU keeps share one VLP bit and one runtime PM reference. */
+	u32 keep_count[DISP_VIDLE_FORCE_KEEP + 1];
 	wait_queue_head_t dpc_state_wq;
 	atomic_t dpc_state;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
@@ -3235,44 +3237,38 @@ out:
 
 static int dpc_res_init(struct mtk_dpc *priv)
 {
-	int i;
-	int ret = 0;
 	struct resource *res;
+	void __iomem *base;
+	int i;
 
 	for (i = 0; i < DPC_SYS_REGS_CNT; i++) {
 		res = platform_get_resource_byname(priv->pdev, IORESOURCE_MEM, reg_names[i]);
-		if (res == NULL) {
-			DPCERR("miss reg in node, i:%d, %s", i, reg_names[i]);
-			ret = -1;
-			continue;
-		}
-		priv->sys_va[i] = devm_ioremap_resource(priv->dev, res);
-		if (IS_ERR_OR_NULL(priv->sys_va[i])) {
-			if (IS_ERR_OR_NULL(res)) {
-				DPCERR("failed to get %s, i:%d invalid res", reg_names[i], i);
-				ret = -1;
-				continue;
-			}
-			priv->sys_va[i] = ioremap(res->start, (res->end - res->start + 1));
-			if (IS_ERR_OR_NULL(priv->sys_va[i])) {
-				DPCERR("failed to force map %s, pa:0x%llx~0x%llx",
-					reg_names[i], res->start, res->end);
-				priv->sys_va[i] = NULL;
-			} else
-				DPCDUMP("force map %s, va:0x%lx, pa:0x%llx~0x%llx",
-					reg_names[i], (unsigned long)priv->sys_va[i],
-					res->start, res->end);
-		}
+		if (!res)
+			return dev_err_probe(priv->dev, -EINVAL, "missing %s resource\n",
+					     reg_names[i]);
 
-		if (!priv->dpc_pa && i == DPC_BASE && res)
+		/* The power controller and DVFSRC own these shared windows. */
+		if (i == SPM_BASE || i == VDISP_DVFSRC_EN || i == VCORE_DVFSRC_DEBUG) {
+			base = devm_ioremap(priv->dev, res->start, resource_size(res));
+			if (!base)
+				return dev_err_probe(priv->dev, -ENOMEM, "failed to map %s %pR\n",
+						     reg_names[i], res);
+		} else {
+			base = devm_ioremap_resource(priv->dev, res);
+			if (IS_ERR(base))
+				return PTR_ERR(base);
+		}
+		priv->sys_va[i] = base;
+
+		if (!priv->dpc_pa && i == DPC_BASE)
 			priv->dpc_pa = res->start;
-		if (!priv->vlp_pa && i == VLP_BASE && res)
+		if (!priv->vlp_pa && i == VLP_BASE)
 			priv->vlp_pa = res->start;
 	}
 
 	dpc_base = priv->sys_va[DPC_BASE];
 
-	return ret;
+	return 0;
 }
 
 static void dpc_enable_merge_irq(bool enable)
@@ -3480,6 +3476,9 @@ int dpc_vidle_power_keep(const enum mtk_vidle_voter_user user)
 {
 	unsigned long flags = 0;
 
+	if ((unsigned int)user >= ARRAY_SIZE(g_priv->keep_count))
+		return -EINVAL;
+
 	spin_lock_irqsave(&g_priv->skip_force_power_lock, flags);
 	if (unlikely(g_priv->skip_force_power)) {
 		spin_unlock_irqrestore(&g_priv->skip_force_power_lock, flags);
@@ -3487,14 +3486,17 @@ int dpc_vidle_power_keep(const enum mtk_vidle_voter_user user)
 		return -1;
 	}
 
-	if (dpc_pm_ctrl(true)) {
-		spin_unlock_irqrestore(&g_priv->skip_force_power_lock, flags);
-		DPCFUNC("%s: user %u failed to force power", __func__, user);
-		return -1;
+	if (!g_priv->keep_count[user]) {
+		if (dpc_pm_ctrl(true)) {
+			spin_unlock_irqrestore(&g_priv->skip_force_power_lock, flags);
+			DPCFUNC("%s: user %u failed to force power", __func__, user);
+			return -1;
+		}
+		mtk_disp_vlp_vote_by_cpu(VOTE_SET, user);
 	}
+	g_priv->keep_count[user]++;
 	spin_unlock_irqrestore(&g_priv->skip_force_power_lock, flags);
 
-	mtk_disp_vlp_vote_by_cpu(VOTE_SET, user);
 	udelay(50);
 	return 0;
 }
@@ -3504,15 +3506,16 @@ void dpc_vidle_power_release(const enum mtk_vidle_voter_user user)
 {
 	unsigned long flags = 0;
 
+	if ((unsigned int)user >= ARRAY_SIZE(g_priv->keep_count))
+		return;
+
 	spin_lock_irqsave(&g_priv->skip_force_power_lock, flags);
-	if (unlikely(g_priv->skip_force_power)) {
+	if (!g_priv->keep_count[user] || --g_priv->keep_count[user]) {
 		spin_unlock_irqrestore(&g_priv->skip_force_power_lock, flags);
-		DPCFUNC("user %u skip release power", user);
 		return;
 	}
-	spin_unlock_irqrestore(&g_priv->skip_force_power_lock, flags);
-
 	mtk_disp_vlp_vote_by_cpu(VOTE_CLR, user);
+	spin_unlock_irqrestore(&g_priv->skip_force_power_lock, flags);
 
 	dpc_pm_ctrl(false);
 }
@@ -3649,21 +3652,25 @@ out:
 static int dpc_pm_notifier(struct notifier_block *notifier, unsigned long pm_event, void *unused)
 {
 	unsigned long flags;
-	u32 force_release = 0;
+	unsigned long active = 0;
+	unsigned int user;
 
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
 		spin_lock_irqsave(&g_priv->skip_force_power_lock, flags);
 		g_priv->skip_force_power = true;
-		if (g_priv->pd_dev) {
-			while (atomic_read(&g_priv->pd_dev->power.usage_count) > 0) {
-				force_release++;
-				pm_runtime_put_sync(g_priv->pd_dev);
-			}
+		for (user = 0; user < ARRAY_SIZE(g_priv->keep_count); user++) {
+			if (!g_priv->keep_count[user])
+				continue;
+			active |= BIT(user);
+			g_priv->keep_count[user] = 0;
 		}
 		spin_unlock_irqrestore(&g_priv->skip_force_power_lock, flags);
-		if (unlikely(force_release))
-			DPCFUNC("dpc_dev dpc_pm unbalanced(%u)", force_release);
+		/* The power domain is shared. Drop only the CPU votes claimed above. */
+		for_each_set_bit(user, &active, ARRAY_SIZE(g_priv->keep_count)) {
+			mtk_disp_vlp_vote_by_cpu(VOTE_CLR, user);
+			dpc_pm_ctrl(false);
+		}
 		dpc_mmp(skip_vote, MMPROFILE_FLAG_PULSE, U32_MAX, 1);
 		return NOTIFY_OK;
 	case PM_POST_SUSPEND:
@@ -3944,6 +3951,10 @@ static int mtk_dpc_probe(struct platform_device *pdev)
 	}
 	priv->pdev = pdev;
 	priv->dev = dev;
+	ret = dpc_res_init(priv);
+	if (ret)
+		return ret;
+
 	g_priv = priv;
 	platform_set_drvdata(pdev, priv);
 
@@ -3958,12 +3969,6 @@ static int mtk_dpc_probe(struct platform_device *pdev)
 		DPCERR("%s:failed to get vidle mask:0x%x",
 			dev_name(dev), priv->vidle_mask);
 		priv->vidle_mask = 0x0;
-	}
-
-	ret = dpc_res_init(priv);
-	if (ret) {
-		DPCERR("res init failed:%d", ret);
-		return ret;
 	}
 
 	ret = dpc_irq_init(priv);

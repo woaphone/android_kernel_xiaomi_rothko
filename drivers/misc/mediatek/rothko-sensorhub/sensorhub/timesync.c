@@ -137,6 +137,8 @@ static int timesync_comm_with(void)
 
 static void timesync_work_func(struct work_struct *work)
 {
+	if (!READ_ONCE(timesync_started) || READ_ONCE(timesync_suspend_flag))
+		return;
 	timesync_comm_with();
 }
 
@@ -233,6 +235,7 @@ void timesync_stop(void)
 	WRITE_ONCE(timesync_started, false);
 	spin_unlock_irqrestore(&timesync_lock, flags);
 	timer_delete_sync(&timesync_timer);
+	cancel_work_sync(&timesync_work);
 }
 
 void timesync_resume(void)
@@ -263,10 +266,13 @@ void timesync_suspend(void)
 	WRITE_ONCE(timesync_suspend_flag, true);
 	spin_unlock_irqrestore(&timesync_lock, flags);
 	timer_delete_sync(&timesync_timer);
+	cancel_work_sync(&timesync_work);
 }
 
 int timesync_init(void)
 {
+	timesync_started = false;
+	timesync_suspend_flag = false;
 	INIT_WORK(&timesync_work, timesync_work_func);
 	timer_setup(&timesync_timer, timesync_timer_func, TIMER_DEFERRABLE);
 	wakeup_src = wakeup_source_register(NULL, "timesync");
@@ -281,7 +287,6 @@ int timesync_init(void)
 void timesync_exit(void)
 {
 	timesync_stop();
-	cancel_work_sync(&timesync_work);
 	wakeup_source_unregister(wakeup_src);
 	wakeup_src = NULL;
 }

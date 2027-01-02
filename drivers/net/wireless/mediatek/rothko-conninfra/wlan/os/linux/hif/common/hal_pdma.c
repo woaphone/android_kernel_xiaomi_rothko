@@ -84,6 +84,7 @@ static const char delayTypeChar[] = {'D', 'C', 'M', 'A', 'F'};
  *******************************************************************************
  */
 static void halDumpMsduReportStats(struct ADAPTER *prAdapter);
+int halRxWorkOnce(struct GLUE_INFO *prGlueInfo);
 
 /*******************************************************************************
  *                              F U N C T I O N S
@@ -692,6 +693,7 @@ u_int8_t halSetDriverOwn(struct ADAPTER *prAdapter,
 	DBGLOG(INIT, TRACE, "DRIVER OWN Start\n");
 
 	/* PCIE/AXI need to do clear own, then could start polling status */
+	u4CurrTick = kalGetTimeTick();
 	KAL_REC_TIME_START();
 	HAL_LP_OWN_CLR(prAdapter, &fgResult);
 	KAL_REC_TIME_END();
@@ -712,7 +714,6 @@ u_int8_t halSetDriverOwn(struct ADAPTER *prAdapter,
 	fgResult = FALSE;
 
 	KAL_REC_TIME_START();
-	u4CurrTick = kalGetTimeTick();
 
 	while (1) {
 		/* Delay for LP engine to complete its operation. */
@@ -745,42 +746,24 @@ u_int8_t halSetDriverOwn(struct ADAPTER *prAdapter,
 			HAL_LP_OWN_RD(prAdapter, &fgResult);
 
 #if IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE)
-		if (test_bit(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
-			&prAdapter->prGlueInfo->fgIsInSuspend)
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-		    && !READ_ONCE(prHifInfo->fgPciSuspending)
-#endif
-		   ) {
-			DBGLOG(INIT, LOUD, "Bypass timeout in suspend\n");
-			u4CurrTick = kalGetTimeTick();
-		} else if (test_and_clear_bit(SUSPEND_FLAG_FOR_WAKEUP_REASON,
-			&prAdapter->prGlueInfo->fgIsInSuspend)) {
-			/* Do driver own again when resume */
+		if (!test_bit(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
+			      &prAdapter->prGlueInfo->fgIsInSuspend) &&
+		    test_and_clear_bit(SUSPEND_FLAG_FOR_WAKEUP_REASON,
+				       &prAdapter->prGlueInfo->fgIsInSuspend)) {
+			/* Reissue on resume within the original request deadline. */
 			HAL_LP_OWN_CLR(prAdapter, &fgResult);
 			fgResult = FALSE;
-			/* A resumed request gets its own timeout budget. */
-			u4CurrTick = kalGetTimeTick();
-			u4chkTick = u4CurrTick;
-			fgTimeout = FALSE;
-		} else
-#endif /* IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE) */
-		{
-#if IS_ENABLED(CFG_MTK_WIFI_HOST_CSR_IRQ_EN_CHK)
-			/* Check HOST_CSR_IRQ_EN */
-			if ((u4chkTick - u4CurrTick) > 1000 &&
-				prChipInfo->checkHostCsrIrqEnable)
-				prChipInfo->checkHostCsrIrqEnable(prAdapter);
-#endif
-			u4chkTick = kalGetTimeTick();
-			if (prAdapter->u4CasanLoadType == 1)
-				fgTimeout = ((kalGetTimeTick() - u4CurrTick) >
-					LP_OWN_BACK_TOTAL_DELAY_CASAN_MS)
-					? TRUE : FALSE;
-			else
-				fgTimeout = ((u4chkTick - u4CurrTick) >
-					LP_OWN_BACK_TOTAL_DELAY_MS)
-					? TRUE : FALSE;
 		}
+#endif /* IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE) */
+		u4chkTick = kalGetTimeTick();
+#if IS_ENABLED(CFG_MTK_WIFI_HOST_CSR_IRQ_EN_CHK)
+		if ((u4chkTick - u4CurrTick) > 1000 &&
+		    prChipInfo->checkHostCsrIrqEnable)
+			prChipInfo->checkHostCsrIrqEnable(prAdapter);
+#endif
+		fgTimeout = (u4chkTick - u4CurrTick) >
+			(prAdapter->u4CasanLoadType == 1 ?
+			 LP_OWN_BACK_TOTAL_DELAY_CASAN_MS : LP_OWN_BACK_TOTAL_DELAY_MS);
 
 		if (fgResult) {
 #if IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE)
@@ -1118,6 +1101,10 @@ void halSetFWOwn(struct ADAPTER *prAdapter, u_int8_t fgEnableGlobalInt)
 #endif
 
 		HAL_LP_OWN_SET(prAdapter, &fgResult);
+		if (!fgResult) {
+			DBGLOG_LIMITED(INIT, ERROR, "FW OWN failed, retaining driver ownership\n");
+			goto unlock;
+		}
 
 		prAdapter->fgIsFwOwn = TRUE;
 		prHifInfo->fgIsBackupIntSta = false;
@@ -2304,6 +2291,35 @@ static void halDefaultProcessMsduReport(struct ADAPTER *prAdapter,
 	}
 }
 
+#if CFG_SUPPORT_MULTITHREAD
+static bool halHasPendingTxData(struct ADAPTER *prAdapter)
+{
+	struct GL_HIF_INFO *prHifInfo = &prAdapter->prGlueInfo->rHifInfo;
+	uint32_t i;
+#if CFG_TX_HIF_PORT_QUEUE
+	uint32_t tc;
+#endif
+
+	if (nicTxGetMsduPendingCnt(prAdapter))
+		return true;
+
+	/* Include retries held outside the normal TX port queues. */
+#if CFG_TX_HIF_PORT_QUEUE
+	for (i = 0; i < MAX_BSSID_NUM; i++) {
+		for (tc = 0; tc < TC_NUM; tc++) {
+			if (READ_ONCE(prAdapter->rTxHifPQueue[i][tc].u4NumElem))
+				return true;
+		}
+	}
+#endif
+	for (i = 0; i < NUM_OF_TX_RING; i++) {
+		if (READ_ONCE(prHifInfo->u4TxDataQLen[i]))
+			return true;
+	}
+	return false;
+}
+#endif
+
 void halRxProcessMsduReport(struct ADAPTER *prAdapter,
 	struct SW_RFB *prSwRfb)
 {
@@ -2329,7 +2345,15 @@ void halRxProcessMsduReport(struct ADAPTER *prAdapter,
 		wlanGetTxPendingFrameCount(prAdapter) > 0)
 		kalSetEvent(prAdapter->prGlueInfo);
 #if CFG_SUPPORT_MULTITHREAD
-	kalSetTxEvent2Hif(prAdapter->prGlueInfo);
+	if (READ_ONCE(prAdapter->rTxCmdQueue.u4NumElem) ||
+	    !list_empty(&prAdapter->prGlueInfo->rHifInfo.rTxCmdQ))
+		kalSetTxCmdEvent2Hif(prAdapter->prGlueInfo);
+#if CFG_TX_MGMT_BY_DATA_Q
+	if (READ_ONCE(prAdapter->rMgmtDirectTxQueue.u4NumElem))
+		kalSetMgmtDirectTxEvent2Hif(prAdapter->prGlueInfo);
+#endif
+	if (halHasPendingTxData(prAdapter))
+		kalSetTxEvent2Hif(prAdapter->prGlueInfo);
 #endif
 }
 
@@ -4896,9 +4920,16 @@ void halRxTasklet(unsigned long data)
 
 void halRxWork(struct GLUE_INFO *prGlueInfo)
 {
+	halRxWorkOnce(prGlueInfo);
+}
+
+/* Keep the tasklet entry point void. Only the sleepable worker retries OWN. */
+int halRxWorkOnce(struct GLUE_INFO *prGlueInfo)
+{
 	struct ADAPTER *prAdapter;
 	struct BUS_INFO *prBusInfo;
 	bool fgEnInt = FALSE;
+	int ret = -ESHUTDOWN;
 
 	prAdapter = prGlueInfo->prAdapter;
 	prBusInfo = prAdapter->chip_info->bus_info;
@@ -4906,7 +4937,7 @@ void halRxWork(struct GLUE_INFO *prGlueInfo)
 	if (!HAL_IS_RX_DIRECT(prAdapter)) {
 		DBGLOG(INIT, ERROR,
 		       "Valid in RX-direct mode only\n");
-		return;
+		return -EINVAL;
 	}
 
 #if CFG_ENABLE_WAKE_LOCK && CFG_SUPPORT_RX_WORK
@@ -4943,7 +4974,7 @@ void halRxWork(struct GLUE_INFO *prGlueInfo)
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
 	if (!nicpmSetDriverOwn(prAdapter)) {
 		/* halSetDriverOwn released the failed request's reference. */
-		/* Do not consume pending RX work without driver ownership. */
+		ret = -EAGAIN;
 		goto release_wakelock;
 	}
 #else
@@ -4984,22 +5015,22 @@ void halRxWork(struct GLUE_INFO *prGlueInfo)
 	RX_INC_CNT(&prAdapter->rRxCtrl, RX_TASKLET_COUNT);
 #endif /* CFG_SUPPORT_RX_WORK */
 
-	if (kalRxTaskWorkDone(prGlueInfo, fgEnInt)) {
-		/* interrupt is not enabled, keep int bit */
+	if (kalRxTaskWorkDone(prGlueInfo, fgEnInt) == WLAN_STATUS_PENDING && fgEnInt) {
+		/* Only restore a hardware interrupt consumed by this pass. */
 		KAL_SET_BIT(GLUE_FLAG_RX_DIRECT_INT_BIT,
 			prGlueInfo->ulFlag);
 	}
 
 	RECLAIM_POWER_CONTROL_TO_PM(prAdapter, FALSE);
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	ret = 0;
 release_wakelock:
-#endif
 #if CFG_ENABLE_WAKE_LOCK && CFG_SUPPORT_RX_WORK
 	if (KAL_WAKE_LOCK_ACTIVE(prAdapter,
 				 prGlueInfo->rRxWorkerLock))
 		KAL_WAKE_UNLOCK(prAdapter,
 				prGlueInfo->rRxWorkerLock);
 #endif
+	return ret;
 }
 
 void halTxCompleteTasklet(unsigned long data)
@@ -5023,7 +5054,13 @@ uint32_t halHifPowerOffWifi(struct ADAPTER *prAdapter)
 
 	DBGLOG(INIT, INFO, "Power off Wi-Fi!\n");
 
-	ACQUIRE_POWER_CONTROL_FROM_PM(prAdapter);
+	rStatus = wlanAcquirePowerControl(prAdapter);
+	if (rStatus != WLAN_STATUS_SUCCESS) {
+#if CFG_MTK_MDDP_SUPPORT
+		mddpUnregisterMdStateCB();
+#endif
+		return rStatus;
+	}
 
 	prAdapter->fgIsPwrOffProcIST = TRUE;
 

@@ -23,11 +23,12 @@
 #include "clk-mt6989-mtk.h"
 #include "clk-mt6989-gate.h"
 
-#define MTK_POLL_HWV_VOTE_CNT		(2500)
+#define MTK_POLL_HWV_VOTE_CNT		250
 #define MTK_POLL_HWV_VOTE_US		2
 #define MTK_POLL_DELAY_US		10
-#define MTK_POLL_300MS_TIMEOUT		(300 * USEC_PER_MSEC)
-#define MTK_POLL_1S_TIMEOUT		(5000 * USEC_PER_MSEC)
+#define MTK_HWV_ATOMIC_ACK_US		(5 * USEC_PER_MSEC)
+#define MTK_HWV_ACK_TIMEOUT_US		(300 * USEC_PER_MSEC)
+#define MTK_VCP_READY_TIMEOUT_US	(5 * USEC_PER_SEC)
 
 #define MMINFRA_DONE_STA		BIT(0)
 #define VCP_READY_STA			BIT(1)
@@ -35,7 +36,8 @@
 #define VCP_VOTE_READY_STA		BIT(3)
 
 static DEFINE_SPINLOCK(mminfra_vote_lock);
-static unsigned int mminfra_clk_users;
+static unsigned int mminfra_clk_users[32];
+static u32 mminfra_added_votes;
 static ATOMIC_NOTIFIER_HEAD(mtk_clk_notifier_list);
 static struct ipi_callbacks *g_clk_cb;
 static struct mtk_hwv_domain mminfra_hwv_domain;
@@ -119,6 +121,24 @@ static int mtk_vcp_is_ready(struct mtk_hwv_domain *hwvd)
 	return 0;
 }
 
+int mt6989_clk_hwv_prepare(struct clk_hw *hw)
+{
+	struct mtk_hwv_domain *hwvd = &mminfra_hwv_domain;
+	int ready, ret;
+
+	if (!(clk_hw_get_flags(hw) & CLK_EN_MM_INFRA_PWR))
+		return 0;
+	if (!hwvd->data)
+		return -EPROBE_DEFER;
+
+	/* VCP boot may take seconds. Only .prepare can sleep here. */
+	ret = readx_poll_timeout(mtk_vcp_is_ready, hwvd, ready, ready,
+				 USEC_PER_MSEC, MTK_VCP_READY_TIMEOUT_US);
+	if (ret)
+		dev_warn(hwvd->dev, "%s: VCP ready timeout\n", clk_hw_get_name(hw));
+	return ret;
+}
+
 static int mtk_mminfra_hwv_is_enable_done(struct mtk_hwv_domain *hwvd)
 {
 	u32 val = 0, mask = 0;
@@ -135,106 +155,93 @@ static int mtk_mminfra_hwv_is_enable_done(struct mtk_hwv_domain *hwvd)
 	return 0;
 }
 
+static int mtk_mminfra_write_vote(struct mtk_hwv_domain *hwvd, u32 mask, bool on)
+{
+	u32 ofs = on ? hwvd->data->set_ofs : hwvd->data->clr_ofs;
+	u32 val;
+	int i, ret;
+
+	/* Write twice to prevent clock idle. Keep readback bounded under the lock. */
+	regmap_write(hwvd->regmap, ofs, mask);
+	for (i = 0; i <= MTK_POLL_HWV_VOTE_CNT; i++) {
+		ret = regmap_write(hwvd->regmap, ofs, mask);
+		if (ret)
+			return ret;
+		ret = regmap_read(hwvd->regmap, hwvd->data->en_ofs, &val);
+		if (ret)
+			return ret;
+		if (!!(val & mask) == on)
+			return 0;
+		udelay(MTK_POLL_HWV_VOTE_US);
+	}
+	return -ETIMEDOUT;
+}
+
 static int __mminfra_hwv_power_ctrl(struct mtk_hwv_domain *hwvd,
 			unsigned int vote_msk, bool onoff)
 {
-	u32 en_ofs;
-	u32 vote_ofs;
-	u32 vote_ack;
-	u32 val = 0;
-	unsigned long flags = 0;
-	int ret = 0;
-	int tmp = 0;
-	int i = 0;
-	bool shared = vote_msk == BIT(hwvd->data->en_shift);
+	unsigned int *users = &mminfra_clk_users[__ffs(vote_msk)];
+	bool sleepable = !irqs_disabled() && !in_atomic();
+	unsigned long flags;
+	u32 val;
+	int ready, ret = 0;
 
 	spin_lock_irqsave(&mminfra_vote_lock, flags);
-
-	/*
-	 * CCF serializes gate operations and rate changes with different
-	 * locks. Both use the same AP vote across their HWV transactions.
-	 * Consume the last put even on timeout: callers cannot retry it.
-	 */
-	if (shared && !onoff) {
-		if (WARN_ON_ONCE(!mminfra_clk_users)) {
+	if (!onoff) {
+		if (WARN_ON_ONCE(!*users)) {
 			spin_unlock_irqrestore(&mminfra_vote_lock, flags);
 			return -EINVAL;
 		}
-		if (--mminfra_clk_users)
+		if (--*users)
 			goto out;
+		mminfra_added_votes &= ~vote_msk;
+		ret = mtk_mminfra_write_vote(hwvd, vote_msk, false);
+		goto out;
 	}
 
-	/* wait until VCP_READY_ACK = 1 */
-	ret = readx_poll_timeout_atomic(mtk_vcp_is_ready, hwvd, tmp, tmp > 0,
-			MTK_POLL_DELAY_US, MTK_POLL_1S_TIMEOUT);
-	if (ret < 0)
-		goto err_hwv_prepare;
-
-	en_ofs = hwvd->data->en_ofs;
-	if (shared && onoff && mminfra_clk_users) {
-		/* Recheck the hardware in case VCP reset between requests. */
-		regmap_read(hwvd->regmap, en_ofs, &val);
-		if ((val & vote_msk) && mtk_mminfra_hwv_is_enable_done(hwvd)) {
-			mminfra_clk_users++;
-			goto out;
-		}
+	/* VCP may have reset since prepare, even with existing voters. */
+	if (!mtk_vcp_is_ready(hwvd)) {
+		ret = -ETIMEDOUT;
+		goto out;
 	}
-	if (onoff) {
-		vote_ofs = hwvd->data->set_ofs;
-		vote_ack = vote_msk;
-	} else {
-		vote_ofs = hwvd->data->clr_ofs;
-		vote_ack = 0x0;
-	}
-	/* write twice to prevent clk idle */
-	regmap_write(hwvd->regmap, vote_ofs, vote_msk);
-	do {
-		regmap_write(hwvd->regmap, vote_ofs, vote_msk);
-		regmap_read(hwvd->regmap, en_ofs, &val);
-		if ((val & vote_msk) == vote_ack)
-			break;
-
-		if (i > MTK_POLL_HWV_VOTE_CNT) {
-			ret = -ETIMEDOUT;
-			goto err_hwv_vote;
-		}
-
-		udelay(MTK_POLL_HWV_VOTE_US);
-		i++;
-	} while (1);
-
-	if (onoff) {
-		/* wait until VOTER_ACK = 1 */
-		ret = readx_poll_timeout_atomic(mtk_mminfra_hwv_is_enable_done, hwvd, tmp, tmp > 0,
-				MTK_POLL_DELAY_US, MTK_POLL_300MS_TIMEOUT);
-		if (ret < 0)
-			goto err_hwv_done;
-		if (shared)
-			mminfra_clk_users++;
+	ret = regmap_read(hwvd->regmap, hwvd->data->en_ofs, &val);
+	if (ret)
+		goto out;
+	if (!(val & vote_msk)) {
+		mminfra_added_votes |= vote_msk;
+		ret = mtk_mminfra_write_vote(hwvd, vote_msk, true);
+		if (ret)
+			goto rollback;
 	}
 
+	/* Pin the vote across the unlocked ACK wait, including concurrent gets. */
+	(*users)++;
+	spin_unlock_irqrestore(&mminfra_vote_lock, flags);
+	if (sleepable)
+		ret = readx_poll_timeout(mtk_mminfra_hwv_is_enable_done, hwvd, ready,
+					 ready, MTK_POLL_DELAY_US, MTK_HWV_ACK_TIMEOUT_US);
+	else
+		ret = readx_poll_timeout_atomic(mtk_mminfra_hwv_is_enable_done, hwvd, ready,
+						ready, MTK_POLL_DELAY_US, MTK_HWV_ATOMIC_ACK_US);
+	if (!ret)
+		return 0;
+
+	spin_lock_irqsave(&mminfra_vote_lock, flags);
+	--*users;
+rollback:
+	if (!*users && (mminfra_added_votes & vote_msk)) {
+		mminfra_added_votes &= ~vote_msk;
+		if (mtk_mminfra_write_vote(hwvd, vote_msk, false))
+			dev_err_ratelimited(hwvd->dev, "Failed to undo MMINFRA vote %#x\n", vote_msk);
+	}
 out:
 	spin_unlock_irqrestore(&mminfra_vote_lock, flags);
-
-	return 0;
-
-err_hwv_done:
-	regmap_read(hwvd->regmap, hwvd->data->done_ofs, &val);
-	dev_err(hwvd->dev, "Failed to hwv done timeout %s(%x)\n", hwvd->data->name, val);
-err_hwv_vote:
-	regmap_read(hwvd->regmap, en_ofs, &val);
-	dev_err(hwvd->dev, "Failed to hwv vote %s timeout %s(%d %x %x)\n", onoff ? "on" : "off",
-			hwvd->data->name, ret, vote_msk, val);
-err_hwv_prepare:
-	regmap_read(hwvd->regmap, hwvd->data->done_ofs, &val);
-	dev_err(hwvd->dev, "Failed to vcp boot-up timeout %s(%x)\n", hwvd->data->name, val);
-
-	spin_unlock_irqrestore(&mminfra_vote_lock, flags);
-
-	mt6989_clk_notify(NULL, hwvd->regmap, hwvd->data->name,
-			hwvd->data->en_ofs, 0,
-			onoff, CLK_EVT_MMINFRA_HWV_TIMEOUT);
-
+	if (ret) {
+		dev_err_ratelimited(hwvd->dev, "%s vote %#x %s failed: %d\n",
+				    hwvd->data->name, vote_msk, onoff ? "on" : "off", ret);
+		mt6989_clk_notify(NULL, hwvd->regmap, hwvd->data->name,
+				hwvd->data->en_ofs, 0, onoff, CLK_EVT_MMINFRA_HWV_TIMEOUT);
+	}
 	return ret;
 }
 

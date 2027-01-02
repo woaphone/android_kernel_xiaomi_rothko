@@ -410,7 +410,8 @@ static int is_dmabuf_from_dma_heap(const struct dma_buf *dmabuf)
 {
 	if (is_mtk_mm_heap_dmabuf(dmabuf) ||
 	    is_system_heap_dmabuf(dmabuf) ||
-	    is_mtk_sec_heap_dmabuf(dmabuf))
+	    (IS_REACHABLE(CONFIG_MTK_TRUSTED_MEMORY_SUBSYSTEM) &&
+	     is_mtk_sec_heap_dmabuf(dmabuf)))
 		return 1;
 
 	return 0;
@@ -2346,4 +2347,5 @@ module_init(mtk_dma_heap_debug);
 module_exit(mtk_dma_heap_debug_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_IMPORT_NS("DMA_BUF");
+MODULE_IMPORT_NS("DMA_BUF_HEAP");
 MODULE_IMPORT_NS("MINIDUMP");

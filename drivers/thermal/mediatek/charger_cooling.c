@@ -6,6 +6,8 @@
 /* Copyright (c) 2020 MediaTek Inc. */
 
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
@@ -15,6 +17,8 @@
 
 struct charger_cooling {
 	struct power_supply *psy;
+	struct mutex lock;
+	struct notifier_block mode_nb;
 	unsigned long state;
 	bool last_fast;
 };
@@ -69,10 +73,30 @@ static int charger_cooling_get(struct thermal_cooling_device *cdev, unsigned lon
 
 static int charger_cooling_set(struct thermal_cooling_device *cdev, unsigned long state)
 {
+	struct charger_cooling *cooler = cdev->devdata;
+
 	if (state >= CHARGER_LIMITS_COUNT)
 		return -EINVAL;
-	return charger_cooling_apply(cdev->devdata, state);
+	guard(mutex)(&cooler->lock);
+	return charger_cooling_apply(cooler, state);
 }
+
+#ifdef CONFIG_ROTHKO_SC858X
+extern struct blocking_notifier_head rothko_fastchg_notifier;
+
+static int charger_cooling_mode_changed(struct notifier_block *nb, unsigned long mode, void *data)
+{
+	struct charger_cooling *cooler = container_of(nb, struct charger_cooling, mode_nb);
+
+	guard(mutex)(&cooler->lock);
+	return notifier_from_errno(charger_cooling_apply(cooler, cooler->state));
+}
+
+static void charger_cooling_unregister_notifier(void *data)
+{
+	blocking_notifier_chain_unregister(&rothko_fastchg_notifier, data);
+}
+#endif
 
 static const struct thermal_cooling_device_ops charger_cooling_ops = {
 	.get_max_state = charger_cooling_max,
@@ -132,6 +156,16 @@ static int charger_cooling_probe(struct platform_device *pdev)
 						POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX) <= 0)
 		return dev_err_probe(dev, -EOPNOTSUPP, "charger has no thermal current limit\n");
 
+	mutex_init(&cooler->lock);
+#ifdef CONFIG_ROTHKO_SC858X
+	cooler->mode_nb.notifier_call = charger_cooling_mode_changed;
+	ret = blocking_notifier_chain_register(&rothko_fastchg_notifier, &cooler->mode_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, charger_cooling_unregister_notifier, &cooler->mode_nb);
+	if (ret)
+		return ret;
+#endif
 	cdev = devm_thermal_of_cooling_device_register(dev, dev->of_node,
 						       dev->of_node->name, cooler,
 						       &charger_cooling_ops);

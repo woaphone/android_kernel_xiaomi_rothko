@@ -210,7 +210,10 @@ if test -n "$rothko_release"; then
 		exit 1
 	fi
 	rothko_suffix=$(printf '%s' "$rothko_release" | sed "s/{GIT_SHA}/${rothko_sha}/g")
-	echo "${KERNELVERSION}${rothko_suffix}"
+	case "$rothko_suffix" in
+	-*) echo "${KERNELVERSION}${rothko_suffix}" ;;
+	*)  echo "${rothko_suffix}" ;;
+	esac
 	exit 0
 fi
 

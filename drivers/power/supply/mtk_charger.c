@@ -150,8 +150,8 @@ void _wake_up_charger(struct mtk_charger *info)
 	spin_lock_irqsave(&info->slock, flags);
 	if (!info->charger_wakelock->active)
 		__pm_stay_awake(info->charger_wakelock);
+	WRITE_ONCE(info->charger_thread_timeout, true);
 	spin_unlock_irqrestore(&info->slock, flags);
-	info->charger_thread_timeout = true;
 	wake_up_interruptible(&info->wait_que);
 }
 
@@ -2919,37 +2919,28 @@ static void charger_send_kpoc_uevent(struct mtk_charger *info)
 	}
 }
 
-static void kpoc_power_off_check(struct mtk_charger *info)
+static bool kpoc_unplugged(struct mtk_charger *info)
 {
-	unsigned int boot_mode = info->bootmode;
-	int vbus = 0;
-	int counter = 0;
-	/* 8 = KERNEL_POWER_OFF_CHARGING_BOOT */
-	/* 9 = LOW_POWER_OFF_CHARGING_BOOT */
-	if (boot_mode == 8 || boot_mode == 9) {
-		vbus = get_vbus(info);
-		if (vbus >= 0 && vbus < 2500 && !mtk_is_charger_on(info) &&
-			info->ta_status[info->select_adapter_idx] != TA_HARD_RESET) {
-			chr_err("Unplug Charger/USB in KPOC mode, vbus=%d, shutdown\n", vbus);
-			while (1) {
-				if (counter >= 20000) {
-					chr_err("%s, wait too long\n", __func__);
-					kernel_power_off();
-					break;
-				}
-				if (info->is_suspend == false) {
-					chr_err("%s, not in suspend, shutdown\n", __func__);
-					kernel_power_off();
-					break;
-				} else {
-					chr_err("%s, suspend! cannot shutdown\n", __func__);
-					msleep(20);
-				}
-				counter++;
-			}
-		}
-		charger_send_kpoc_uevent(info);
-	}
+	union power_supply_propval online;
+	int vbus = get_vbus(info);
+
+	if (vbus < 0 || vbus >= 2500 || IS_ERR_OR_NULL(info->bc12_psy) ||
+	    power_supply_get_property(info->bc12_psy, POWER_SUPPLY_PROP_ONLINE, &online) ||
+	    online.intval)
+		return false;
+
+	guard(mutex)(&info->ta_lock);
+	return info->ta_status[info->select_adapter_idx] != TA_HARD_RESET;
+}
+
+static bool kpoc_power_off_check(struct mtk_charger *info)
+{
+	/* 8 = KERNEL_POWER_OFF_CHARGING_BOOT, 9 = LOW_POWER_OFF_CHARGING_BOOT */
+	if (info->bootmode != 8 && info->bootmode != 9)
+		return false;
+
+	charger_send_kpoc_uevent(info);
+	return kpoc_unplugged(info);
 }
 
 static void charger_status_check(struct mtk_charger *info)
@@ -3009,7 +3000,7 @@ static int charger_routine_thread(void *arg)
 	unsigned long flags;
 	unsigned int init_times = 3;
 	static bool is_module_init_done;
-	bool is_charger_on, temperature_valid;
+	bool is_charger_on, temperature_valid, shutdown_requested;
 	int ret;
 	int vbat_min = 0;
 	int vbat_max = 0;
@@ -3017,7 +3008,7 @@ static int charger_routine_thread(void *arg)
 
 	while (1) {
 		ret = wait_event_interruptible(info->wait_que,
-			(info->charger_thread_timeout == true));
+			READ_ONCE(info->charger_thread_timeout));
 		if (ret < 0) {
 			chr_err("%s: wait event been interrupted(%d)\n", __func__, ret);
 			continue;
@@ -3030,16 +3021,20 @@ static int charger_routine_thread(void *arg)
 					info->enable_sw_safety_timer = false;
 					charger_dev_enable_safety_timer(info->chg1_dev, false);
 				}
-			}
-			else {
-				if (init_times > 0) {
-					chr_err("retry to init charger\n");
-					init_times = init_times - 1;
-					msleep(10000);
-				} else {
-					chr_err("holding to init charger\n");
-					msleep(60000);
-				}
+			} else {
+				unsigned int delay = init_times ? 10 : 60;
+
+				if (init_times)
+					init_times--;
+				spin_lock_irqsave(&info->slock, flags);
+				WRITE_ONCE(info->charger_thread_timeout, false);
+				__pm_relax(info->charger_wakelock);
+				spin_unlock_irqrestore(&info->slock, flags);
+				wait_event_interruptible_timeout(info->wait_que,
+					READ_ONCE(info->charger_thread_timeout), delay * HZ);
+				spin_lock_irqsave(&info->slock, flags);
+				__pm_stay_awake(info->charger_wakelock);
+				spin_unlock_irqrestore(&info->slock, flags);
 			}
 		}
 
@@ -3047,8 +3042,8 @@ static int charger_routine_thread(void *arg)
 		spin_lock_irqsave(&info->slock, flags);
 		if (!info->charger_wakelock->active)
 			__pm_stay_awake(info->charger_wakelock);
+		WRITE_ONCE(info->charger_thread_timeout, false);
 		spin_unlock_irqrestore(&info->slock, flags);
-		info->charger_thread_timeout = false;
 
 		ret = get_battery_temperature(info, &info->battery_temp);
 		temperature_valid = !ret;
@@ -3083,7 +3078,7 @@ static int charger_routine_thread(void *arg)
 		check_dynamic_mivr(info);
 		charger_check_status(info, temperature_valid);
 		mtk_check_ta_status(info);
-		kpoc_power_off_check(info);
+		shutdown_requested = kpoc_power_off_check(info);
 
 		{
 			bool allowed = temperature_valid && !is_disable_charger(info) &&
@@ -3101,12 +3096,27 @@ static int charger_routine_thread(void *arg)
 			&& info->bootmode != 8 && info->bootmode != 9)
 			smart_charging(info);
 		spin_lock_irqsave(&info->slock, flags);
-		if (!rothko_pd_cp_switching(info))
+		if (!shutdown_requested && !info->charger_thread_timeout &&
+		    !rothko_pd_cp_switching(info))
 			__pm_relax(info->charger_wakelock);
 		spin_unlock_irqrestore(&info->slock, flags);
 		chr_debug("%s end , %d\n",
 			__func__, info->charger_thread_timeout);
 		mutex_unlock(&info->charger_lock);
+
+		/* mtk_charger_shutdown() takes charger_lock during power-off. */
+		if (shutdown_requested) {
+			int retries = 20000;
+
+			while (READ_ONCE(info->is_suspend) && retries--)
+				msleep(20);
+			if (kpoc_unplugged(info)) {
+				chr_err("Unplug Charger/USB in KPOC mode, shutdown\n");
+				kernel_power_off();
+			}
+			_wake_up_charger(info);
+			continue;
+		}
 
 		if (info->enable_boot_volt &&
 			ktime_get_seconds() > RESET_BOOT_VOLT_TIME &&
@@ -3138,11 +3148,11 @@ static int charger_pm_event(struct notifier_block *notifier,
 
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
-		info->is_suspend = true;
+		WRITE_ONCE(info->is_suspend, true);
 		chr_debug("%s: enter PM_SUSPEND_PREPARE\n", __func__);
 		break;
 	case PM_POST_SUSPEND:
-		info->is_suspend = false;
+		WRITE_ONCE(info->is_suspend, false);
 		chr_debug("%s: enter PM_POST_SUSPEND\n", __func__);
 		ktime_now = ktime_get_boottime();
 		now = ktime_to_timespec64(ktime_now);
@@ -3875,7 +3885,6 @@ static int mtk_charger_probe(struct platform_device *pdev)
 
 	mutex_init(&info->cable_out_lock);
 	mutex_init(&info->charger_lock);
-	rothko_pd_cp_init(info);
 	mutex_init(&info->pd_lock);
 	mutex_init(&info->ta_lock);
 	for (i = 0; i < CHG2_SETTING + 1; i++) {
@@ -3890,6 +3899,7 @@ static int mtk_charger_probe(struct platform_device *pdev)
 	spin_lock_init(&info->slock);
 
 	init_waitqueue_head(&info->wait_que);
+	rothko_pd_cp_init(info);
 	info->polling_interval = CHARGING_INTERVAL;
 	mtk_charger_init_timer(info);
 #ifdef CONFIG_PM

@@ -398,6 +398,11 @@ int drm_show_dal(struct drm_crtc *crtc, bool enable)
 
 	/* set DAL config and trigger display */
 	cmdq_handle = mtk_crtc_gce_commit_begin(crtc, NULL, NULL, false);
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		plane_state->base.crtc = NULL;
+		ret = PTR_ERR(cmdq_handle) ?: -ENOMEM;
+		goto unlock;
+	}
 
 	disable_attached_layer(crtc, ovl_comp, layer_id, cmdq_handle);
 
@@ -410,18 +415,20 @@ int drm_show_dal(struct drm_crtc *crtc, bool enable)
 
 #ifdef MTK_DRM_ASYNC_HANDLE
 	ret = mtk_crtc_gce_flush(crtc, NULL, cmdq_handle, cmdq_handle);
-	if (ret == -1) {
-		DDPPR_ERR("%s mtk_crtc_gce_flush failed %d\n", __func__, __LINE__);
-	} else {
-		cmdq_pkt_wait_complete(cmdq_handle);
-		cmdq_pkt_destroy(cmdq_handle);
-	}
+	if (ret >= 0)
+		ret = cmdq_pkt_wait_complete(cmdq_handle);
+	cmdq_pkt_destroy(cmdq_handle);
 #else
-	mtk_crtc_gce_flush(crtc, mtk_drm_cmdq_done, cmdq_handle, cmdq_handle);
+	ret = mtk_crtc_gce_flush(crtc, mtk_drm_cmdq_done, cmdq_handle, cmdq_handle);
+	if (ret < 0)
+		cmdq_pkt_destroy(cmdq_handle);
 #endif
+	if (ret < 0)
+		DDPPR_ERR("%s DAL flush failed: %d\n", __func__, ret);
+unlock:
 	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 	DDP_COMMIT_UNLOCK(&priv->commit.lock, __func__, __LINE__);
-	return 0;
+	return ret;
 #endif
 }
 

@@ -27,22 +27,26 @@ static const struct mtk_gate_regs ifrao_cg_regs = {
 	.sta_ofs = 0x90,
 };
 
-#define GATE_IFRAO(_id, _name, _parent, _shift) {	\
+#define GATE_IFRAO_FLAGS(_id, _name, _parent, _shift, _flags) {	\
 		.id = _id,				\
 		.name = _name,				\
 		.parent_name = _parent,			\
 		.regs = &ifrao_cg_regs,			\
 		.shift = _shift,			\
 		.ops = &mt6989_clk_gate_ops_setclr,	\
+		.flags = _flags,			\
 	}
+
+#define GATE_IFRAO(_id, _name, _parent, _shift)	\
+		GATE_IFRAO_FLAGS(_id, _name, _parent, _shift, 0)
 
 static const struct mtk_gate ifrao_clks[] = {
 	GATE_IFRAO(CLK_IFRAO_DPMAIF_MAIN, "ifrao_dpmaif_main",
 			"dpmaif_main_ck"/* parent */, 22),
 	GATE_IFRAO(CLK_IFRAO_RG_MMW_DPMAIF26M, "ifrao_dpmaif_26m",
 			"f26m_ck"/* parent */, 25),
-	GATE_IFRAO(CLK_IFRAO_RG_SOCSYS_FATB, "ifrao_socsys_fatb",
-			"atb_ck"/* parent */, 28),
+	GATE_IFRAO_FLAGS(CLK_IFRAO_RG_SOCSYS_FATB, "ifrao_socsys_fatb",
+			"atb_ck"/* parent */, 28, CLK_IGNORE_UNUSED),
 	GATE_IFRAO(CLK_IFRAO_RG_SOCSYS_SDF, "ifrao_socsys_sdf",
 			"sdf_ck"/* parent */, 30),
 };

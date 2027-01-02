@@ -19,6 +19,7 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/suspend.h>
+#include <linux/workqueue.h>
 
 #include "ready.h"
 #include "sensor_comm.h"
@@ -36,6 +37,7 @@ struct transceiver_config {
 
 struct transceiver_state {
 	bool enable;
+	bool disable_pending;
 	uint8_t flush;
 	struct sensor_comm_batch batch;
 	struct transceiver_config *config;
@@ -47,6 +49,11 @@ struct transceiver_device {
 	struct timesync_filter filter;
 
 	struct mutex enable_lock;
+	struct delayed_work retry_work;
+	unsigned long retry_delay;
+	bool online;
+	bool suspended;
+	bool unmask_pending;
 	struct mutex flush_lock;
 	struct mutex config_lock;
 	struct transceiver_state state[SENSOR_TYPE_SENSOR_MAX];
@@ -535,6 +542,8 @@ static int transceiver_comm_with(int sensor_type, int cmd,
 
 	ctrl_size = ipi_comm_size(sizeof(*ctrl) + length);
 	ctrl = kzalloc(ctrl_size, GFP_KERNEL);
+	if (!ctrl)
+		return -ENOMEM;
 	ctrl->sensor_type = sensor_type;
 	ctrl->command = cmd;
 	ctrl->length = length;
@@ -543,6 +552,83 @@ static int transceiver_comm_with(int sensor_type, int cmd,
 	ret = sensor_comm_ctrl_send(ctrl, ctrl_size);
 	kfree(ctrl);
 	return ret;
+}
+
+static bool transceiver_retry_pending_locked(struct transceiver_device *dev)
+{
+	int id;
+
+	if (dev->unmask_pending)
+		return true;
+	for (id = 0; id < SENSOR_TYPE_SENSOR_MAX; id++) {
+		if (dev->state[id].disable_pending)
+			return true;
+	}
+	return false;
+}
+
+static void transceiver_schedule_retry_locked(struct transceiver_device *dev)
+{
+	if (!transceiver_retry_pending_locked(dev)) {
+		dev->retry_delay = HZ;
+		return;
+	}
+	if (dev->online && !dev->suspended)
+		queue_delayed_work(system_freezable_wq, &dev->retry_work, dev->retry_delay);
+}
+
+/* The manager drops its request even if the firmware missed DISABLE. */
+static int transceiver_disable_locked(struct transceiver_device *dev, int sensor_type)
+{
+	struct transceiver_state *state = &dev->state[sensor_type];
+	int ret;
+
+	state->disable_pending = true;
+	if (!dev->online)
+		return -EAGAIN;
+	ret = transceiver_comm_with(sensor_type, SENS_COMM_CTRL_DISABLE_CMD, NULL, 0);
+	if (ret < 0)
+		return ret;
+
+	state->disable_pending = false;
+	state->enable = false;
+	state->batch.delay = S64_MAX;
+	state->batch.latency = S64_MAX;
+	sensor_deregister_freq(sensor_type);
+	return 0;
+}
+
+static int transceiver_unmask_locked(struct transceiver_device *dev)
+{
+	int ret = -EAGAIN;
+
+	if (dev->online)
+		ret = transceiver_comm_with(SENSOR_TYPE_INVALID,
+				SENS_COMM_CTRL_UNMASK_NOTIFY_CMD, NULL, 0);
+	dev->unmask_pending = ret < 0;
+	if (ret < 0)
+		pr_err_ratelimited("unmask notify failed %d\n", ret);
+	return ret;
+}
+
+static void transceiver_retry_work(struct work_struct *work)
+{
+	struct transceiver_device *dev = container_of(to_delayed_work(work),
+			struct transceiver_device, retry_work);
+	int id;
+
+	guard(mutex)(&dev->enable_lock);
+	if (!dev->online || dev->suspended)
+		return;
+	if (dev->unmask_pending && !transceiver_unmask_locked(dev))
+		timesync_resume();
+	for (id = 0; id < SENSOR_TYPE_SENSOR_MAX; id++) {
+		if (dev->state[id].disable_pending)
+			transceiver_disable_locked(dev, id);
+	}
+	/* Back off once per round, regardless of the number of failed sensors. */
+	dev->retry_delay = min(dev->retry_delay * 2, 60UL * HZ);
+	transceiver_schedule_retry_locked(dev);
 }
 
 static int transceiver_enable(struct hf_device *hf_dev,
@@ -559,17 +645,16 @@ static int transceiver_enable(struct hf_device *hf_dev,
 		ret = transceiver_comm_with(sensor_type,
 			SENS_COMM_CTRL_ENABLE_CMD,
 			&state->batch, sizeof(state->batch));
-		if (ret >= 0)
+		if (ret >= 0) {
 			state->enable = true;
-		else
+			state->disable_pending = false;
+		} else if (!state->enable) {
 			sensor_deregister_freq(sensor_type);
+		}
 	} else {
-		ret = transceiver_comm_with(sensor_type,
-			SENS_COMM_CTRL_DISABLE_CMD, NULL, 0);
-		state->batch.delay = S64_MAX;
-		state->batch.latency = S64_MAX;
-		state->enable = false;
-		sensor_deregister_freq(sensor_type);
+		ret = transceiver_disable_locked(dev, sensor_type);
+		if (ret < 0)
+			transceiver_schedule_retry_locked(dev);
 		/*
 		 * NOTE: different from nanohub architecture(change: 2464846),
 		 * disable no need send flush, due to sensorhub architecture
@@ -598,8 +683,10 @@ static int transceiver_batch(struct hf_device *hf_dev,
 
 	ret = transceiver_comm_with(sensor_type,
 		SENS_COMM_CTRL_ENABLE_CMD, &batch, sizeof(batch));
-	if (ret >= 0)
+	if (ret >= 0) {
 		state->batch = batch;
+		state->disable_pending = false;
+	}
 	mutex_unlock(&dev->enable_lock);
 	return ret;
 }
@@ -723,6 +810,10 @@ static void transceiver_restore_sensor(struct transceiver_device *dev)
 	for (index = 0; index < dev->support_size; index++) {
 		sensor_type = dev->support_list[index].sensor_type;
 		state = &dev->state[sensor_type];
+		if (state->disable_pending) {
+			transceiver_disable_locked(dev, sensor_type);
+			continue;
+		}
 		if (!state->enable)
 			continue;
 		ret = transceiver_comm_with(sensor_type,
@@ -797,23 +888,36 @@ static void transceiver_sensor_bootup(struct transceiver_device *dev)
 		pr_err("share mem config fail %d\n", ret);
 		return;
 	}
-	if (likely(atomic_xchg(&dev->first_bootup, false))) {
-		timesync_start();
+	if (atomic_read(&dev->first_bootup)) {
 		ret = transceiver_create_manager(dev);
 		if (ret < 0) {
 			pr_err("create manager fail %d\n", ret);
 			return;
 		}
+		atomic_set(&dev->first_bootup, false);
 	} else {
 		transceiver_restore_sensor(dev);
 	}
+	mutex_lock(&dev->enable_lock);
+	timesync_start();
+	mutex_unlock(&dev->enable_lock);
 }
 
 static int transceiver_ready_notifier_call(struct notifier_block *this,
 		unsigned long event, void *ptr)
 {
-	if (event)
-		transceiver_sensor_bootup(&transceiver_dev);
+	struct transceiver_device *dev = &transceiver_dev;
+
+	mutex_lock(&dev->enable_lock);
+	dev->online = !!event;
+	if (!event)
+		timesync_stop();
+	mutex_unlock(&dev->enable_lock);
+	if (event) {
+		transceiver_sensor_bootup(dev);
+		guard(mutex)(&dev->enable_lock);
+		transceiver_schedule_retry_locked(dev);
+	}
 
 	return NOTIFY_DONE;
 }
@@ -826,21 +930,35 @@ static struct notifier_block transceiver_ready_notifier = {
 static int transceiver_pm_notifier_call(struct notifier_block *notifier,
 		unsigned long pm_event, void *unused)
 {
+	struct transceiver_device *dev = &transceiver_dev;
+	int ret;
+
+	guard(mutex)(&dev->enable_lock);
 	switch (pm_event) {
 	case PM_POST_SUSPEND:
-		transceiver_comm_with(SENSOR_TYPE_INVALID,
-			SENS_COMM_CTRL_UNMASK_NOTIFY_CMD, NULL, 0);
-		timesync_resume();
+		dev->suspended = false;
+		if (!transceiver_unmask_locked(dev))
+			timesync_resume();
+		transceiver_schedule_retry_locked(dev);
 		return NOTIFY_DONE;
 	case PM_SUSPEND_PREPARE:
-		transceiver_comm_with(SENSOR_TYPE_INVALID,
-			SENS_COMM_CTRL_MASK_NOTIFY_CMD, NULL, 0);
+		if (dev->online) {
+			ret = transceiver_comm_with(SENSOR_TYPE_INVALID,
+					SENS_COMM_CTRL_MASK_NOTIFY_CMD, NULL, 0);
+			if (ret < 0) {
+				pr_err("mask notify failed %d\n", ret);
+				/* PM skips this notifier when unwinding its own error. */
+				transceiver_unmask_locked(dev);
+				transceiver_schedule_retry_locked(dev);
+				return notifier_from_errno(ret);
+			}
+		}
+		dev->suspended = true;
 		timesync_suspend();
 		return NOTIFY_DONE;
 	default:
 		return NOTIFY_OK;
 	}
-	return NOTIFY_OK;
 }
 
 static struct notifier_block transceiver_pm_notifier = {
@@ -886,14 +1004,11 @@ static void mtk_sensorhub_shutdown(struct platform_device *pdev)
 	struct transceiver_state *state = transceiver_dev.state;
 
 	pr_err("mtk_sensorhub_shutdown\n");
+	disable_delayed_work_sync(&transceiver_dev.retry_work);
 	mutex_lock(&transceiver_dev.enable_lock);
 	for (id = 0; id < SENSOR_TYPE_SENSOR_MAX; id++) {
-		if (state[id].enable) {
-			ret = transceiver_comm_with(id,
-						SENS_COMM_CTRL_DISABLE_CMD, NULL, 0);
-			state[id].batch.delay = S64_MAX;
-			state[id].batch.latency = S64_MAX;
-			state[id].enable = false;
+		if (state[id].enable || state[id].disable_pending) {
+			ret = transceiver_disable_locked(&transceiver_dev, id);
 			if (ret < 0)
 				pr_err("fail to set sensor:%d in shutdwn\n", id);
 		}
@@ -937,6 +1052,11 @@ static int transceiver_probe(struct platform_device *pdev)
 	}
 
 	mutex_init(&dev->enable_lock);
+	INIT_DEFERRABLE_WORK(&dev->retry_work, transceiver_retry_work);
+	dev->retry_delay = HZ;
+	dev->online = false;
+	dev->suspended = false;
+	dev->unmask_pending = false;
 	mutex_init(&dev->flush_lock);
 	mutex_init(&dev->config_lock);
 	dev->wakeup_src = wakeup_source_register(NULL, "trans_data");
@@ -1068,6 +1188,7 @@ out_ready:
 out_pm_notify:
 	unregister_pm_notifier(&transceiver_pm_notifier);
 out_timesync:
+	disable_delayed_work_sync(&dev->retry_work);
 	timesync_exit();
 out_timesync_filter:
 	timesync_filter_exit(&dev->filter);
@@ -1103,6 +1224,7 @@ static void transceiver_remove(struct platform_device *pdev)
 		kthread_stop(dev->task);
 	}
 	unregister_pm_notifier(&transceiver_pm_notifier);
+	disable_delayed_work_sync(&dev->retry_work);
 	timesync_exit();
 	timesync_filter_exit(&dev->filter);
 	custom_cmd_exit();

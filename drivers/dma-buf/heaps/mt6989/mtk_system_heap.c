@@ -24,6 +24,7 @@
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/refcount.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/swap.h>
@@ -95,9 +96,11 @@ struct system_heap_buffer {
 
 	/* private part for system heap */
 	struct mtk_deferred_freelist_item deferred_free;
+	unsigned long trace_ino;
 };
 
 static bool smmu_v3_enable;
+static bool mtk_heaps_ready;
 
 static struct iova_cache_data *get_iova_cache(struct system_heap_buffer *buffer, u64 tab_id)
 {
@@ -810,11 +813,10 @@ static void mtk_mm_heap_dma_buf_release(struct dma_buf *dmabuf)
 
 	spin_lock(&dmabuf->name_lock);
 	pr_debug("%s: inode:%lu, size:%lu, name:%s\n", __func__,
-		 file_inode(dmabuf->file)->i_ino, buffer->len,
+		 buffer->trace_ino, buffer->len,
 		 dmabuf->name?:"NULL");
 	spin_unlock(&dmabuf->name_lock);
-        //add by zhenghaiqing for dma debug
-        trace_mtk_dma_free(buffer->len, dmabuf->__kabi_reserved2, dmabuf->name?:"NULL");
+	trace_mtk_dma_free(buffer->len, buffer->trace_ino, dmabuf->name ?: "NULL");
 	dmabuf_release_check(dmabuf);
 
 	/* unmap all domains' iova */
@@ -860,8 +862,8 @@ static void system_heap_dma_buf_release(struct dma_buf *dmabuf)
 	struct sg_table *table;
 	struct scatterlist *sg;
 	int i, j;
-        //add by zhenghaiqing for dma debug
-        trace_mtk_dma_free(buffer->len, dmabuf->__kabi_reserved2, dmabuf->name?:"NULL");
+
+	trace_mtk_dma_free(buffer->len, buffer->trace_ino, dmabuf->name ?: "NULL");
 	dmabuf_release_check(dmabuf);
 
 	heap_priv = dma_heap_get_drvdata(buffer->heap);
@@ -1114,7 +1116,6 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 					       unsigned long len,
 					       u32 fd_flags,
 					       u64 heap_flags,
-					       bool uncached,
 					       const struct dma_buf_ops *ops)
 {
 	struct system_heap_buffer *buffer;
@@ -1129,11 +1130,20 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	int i, ret = -ENOMEM;
 	struct task_struct *task = current->group_leader;
 	struct mtk_dmabuf_page_pool **page_pools;
-	struct mtk_heap_priv_info *heap_priv = dma_heap_get_drvdata(heap);
+	struct mtk_heap_priv_info *heap_priv;
 	u64 tm1, tm2;
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL)
-	struct boost_pool *boost_pool = has_boost_pool(heap);
+	struct boost_pool *boost_pool;
+#endif
+
+	/* dma_heap_add() exposes the heaps before all of them are ready. */
+	if (unlikely(!smp_load_acquire(&mtk_heaps_ready)))
+		return ERR_PTR(-EBUSY);
+
+	heap_priv = dma_heap_get_drvdata(heap);
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL)
+	boost_pool = has_boost_pool(heap);
 
 	/* for size < 32K, we do not need alloc from boost pool. */
 	if (len < SZ_32K)
@@ -1167,7 +1177,7 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	mutex_init(&buffer->lock);
 	buffer->heap = heap;
 	buffer->len = len;
-	buffer->uncached = uncached;
+	buffer->uncached = heap_priv && heap_priv->uncached;
 
 	INIT_LIST_HEAD(&pages);
 	i = 0;
@@ -1240,13 +1250,8 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 		ret = PTR_ERR(dmabuf);
 		goto free_pages;
 	}
-        //add by zhenghaiqing for dma debug
-        /*
-	 * use __kabi_reserved2 as inode no. but it has potential risk if
-	 * google uses it.
-	 */
-	dmabuf->__kabi_reserved2 = file_inode(dmabuf->file)->i_ino;
-        trace_mtk_dma_alloc(buffer->len, dmabuf->__kabi_reserved2, exp_info.exp_name?:"NULL");
+	buffer->trace_ino = file_inode(dmabuf->file)->i_ino;
+	trace_mtk_dma_alloc(buffer->len, buffer->trace_ino, exp_info.exp_name ?: "NULL");
 
 	/*
 	 * For uncached buffers, we need to initially flush cpu cache, since
@@ -1298,10 +1303,7 @@ static struct dma_buf *system_heap_allocate(struct dma_heap *heap,
 					    u32 fd_flags,
 					    u64 heap_flags)
 {
-	struct mtk_heap_priv_info *heap_priv = dma_heap_get_drvdata(heap);
-
 	return system_heap_do_allocate(heap, len, fd_flags, heap_flags,
-				       heap_priv ? heap_priv->uncached : false,
 				       &system_heap_buf_ops);
 }
 
@@ -1310,10 +1312,7 @@ static struct dma_buf *mtk_mm_heap_allocate(struct dma_heap *heap,
 					    u32 fd_flags,
 					    u64 heap_flags)
 {
-	struct mtk_heap_priv_info *heap_priv = dma_heap_get_drvdata(heap);
-
 	return system_heap_do_allocate(heap, len, fd_flags, heap_flags,
-				       heap_priv ? heap_priv->uncached : false,
 				       &mtk_mm_heap_buf_ops);
 }
 
@@ -1322,7 +1321,7 @@ static struct dma_buf *mtk_slc_heap_allocate(struct dma_heap *heap,
 					    u32 fd_flags,
 					    u64 heap_flags)
 {
-	return system_heap_do_allocate(heap, len, fd_flags, heap_flags, false,
+	return system_heap_do_allocate(heap, len, fd_flags, heap_flags,
 				       &mtk_slc_heap_buf_ops);
 }
 
@@ -1458,130 +1457,137 @@ static struct mtrack_debugger mtk_dmabuf_debugger = {
 };
 #endif /* CONFIG_OPLUS_FEATURE_MM_OSVELTE */
 
-static int mtk_heap_create(const char *name, const struct dma_heap_ops *ops,
-			   bool uncached, bool pool)
+struct mtk_heap_pair {
+	refcount_t refs;
+	struct dma_heap *cached;
+	struct dma_heap *uncached;
+	struct mtk_heap_priv_info cached_priv;
+	struct mtk_heap_priv_info uncached_priv;
+	char *uncached_name;
+};
+
+static void mtk_heap_pair_put(struct mtk_heap_pair *heaps)
 {
-	struct dma_heap_export_info exp_info;
-	struct mtk_heap_priv_info *heap_priv;
-	struct mtk_heap_priv_info *heap_priv_uncache = NULL;
+	if (!refcount_dec_and_test(&heaps->refs))
+		return;
+
+	/* Both variants share the cached heap's page pools. */
+	dynamic_page_pools_free(heaps->cached_priv.page_pools, NUM_ORDERS);
+	kfree(heaps->uncached_name);
+	kfree(heaps);
+}
+
+static void mtk_heap_dev_release(struct device *dev, void *res)
+{
+	struct mtk_heap_pair **owner = res;
+
+	mtk_heap_pair_put(*owner);
+}
+
+static struct dma_heap *mtk_heap_add(struct mtk_heap_pair *heaps,
+				     const struct dma_heap_export_info *info)
+{
+	struct mtk_heap_pair **owner;
 	struct dma_heap *heap;
-	char *name_uncache = NULL;
+
+	/* A concurrent dma_heap_find() can keep a heap alive past rollback. */
+	owner = devres_alloc(mtk_heap_dev_release, sizeof(*owner), GFP_KERNEL);
+	if (!owner)
+		return ERR_PTR(-ENOMEM);
+
+	heap = dma_heap_add(info);
+	if (IS_ERR(heap)) {
+		devres_free(owner);
+		return heap;
+	}
+
+	*owner = heaps;
+	refcount_inc(&heaps->refs);
+	devres_add(dma_heap_get_dev(heap), owner);
+	return heap;
+}
+
+static void mtk_heap_destroy(struct mtk_heap_pair *heaps)
+{
+	/* Balance the extra get_device() taken by this tree's dma_heap_add(). */
+	if (heaps->uncached) {
+		put_device(dma_heap_get_dev(heaps->uncached));
+		dma_heap_put(heaps->uncached);
+	}
+	if (heaps->cached) {
+		put_device(dma_heap_get_dev(heaps->cached));
+		dma_heap_put(heaps->cached);
+	}
+	mtk_heap_pair_put(heaps);
+}
+
+static int mtk_heap_create(const char *name, const struct dma_heap_ops *ops,
+			   bool uncached, bool pool, struct mtk_heap_pair **out)
+{
+	struct dma_heap_export_info exp_info = { .name = name, .ops = ops };
+	struct mtk_dmabuf_page_pool **page_pools;
+	struct mtk_heap_pair *heaps;
+	struct dma_heap *heap;
 	int ret;
 
-	heap_priv = kzalloc(sizeof(*heap_priv), GFP_KERNEL);
-	if (!heap_priv) {
-		ret = -ENOMEM;
-		goto out;
-	}
+	heaps = kzalloc(sizeof(*heaps), GFP_KERNEL);
+	if (!heaps)
+		return -ENOMEM;
+	refcount_set(&heaps->refs, 1);
 
 	if (uncached) {
-		name_uncache = kasprintf(GFP_KERNEL, "%s-uncached", name);
-		if (!name_uncache) {
+		heaps->uncached_name = kasprintf(GFP_KERNEL, "%s-uncached", name);
+		if (!heaps->uncached_name) {
 			ret = -ENOMEM;
-			goto out_free_heap;
-		}
-		heap_priv_uncache = kzalloc(sizeof(*heap_priv), GFP_KERNEL);
-		if (!heap_priv_uncache) {
-			ret = -ENOMEM;
-			goto out_free_heap_1;
+			goto err_destroy;
 		}
 	}
-
-	exp_info.priv = heap_priv;
-	exp_info.name = name;
-	exp_info.ops = ops;
 
 	if (pool) {
-		heap_priv->page_pools = dynamic_page_pools_create(mtk_dmabuf_orders, NUM_ORDERS);
-		if (IS_ERR(heap_priv->page_pools)) {
-			ret = -ENOMEM;
-			goto out_free_heap_2;
+		page_pools = dynamic_page_pools_create(mtk_dmabuf_orders, NUM_ORDERS);
+		if (IS_ERR(page_pools)) {
+			ret = PTR_ERR(page_pools);
+			goto err_destroy;
 		}
+		heaps->cached_priv.page_pools = page_pools;
 	}
-	heap_priv->uncached = false;
-	heap_priv->buf_priv_dump = system_heap_buf_priv_dump;
-
-	heap = dma_heap_add(&exp_info);
+	heaps->cached_priv.buf_priv_dump = system_heap_buf_priv_dump;
+	exp_info.priv = &heaps->cached_priv;
+	heap = mtk_heap_add(heaps, &exp_info);
 	if (IS_ERR(heap)) {
-		ret = -ENOMEM;
-		goto out_free_pools;
+		ret = PTR_ERR(heap);
+		goto err_destroy;
 	}
-	/* Once dma_heap_add() succeeds, heap_priv and page_pools are permanently live. */
+	heaps->cached = heap;
 	ret = set_heap_dev_dma(dma_heap_get_dev(heap));
-	if (ret) {
-		kfree(heap_priv_uncache);
-		kfree(name_uncache);
-		goto out;
-	}
-
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL)
-	if (strcmp(name, "mtk_mm") == 0) {
-		mtk_mm_heap = heap;
-		mtk_mm_boost_pool = boost_pool_create(exp_info.name,
-						      smmu_v3_enable);
-
-		if (!mtk_mm_boost_pool)
-			pr_warn("mtk_mm_boost_pool create failed\n");
-		else
-			pr_info("mtk_mm_boost_pool create success\n");
-	}
-#endif /* CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL */
+	if (ret)
+		goto err_destroy;
 
 	pr_info("%s add heap[%s] success\n", __func__, exp_info.name);
-	/* Add uncached heap if need */
 	if (uncached) {
-		exp_info.priv = heap_priv_uncache;
-		exp_info.name = name_uncache;
-		exp_info.ops = ops;
-
-		heap_priv_uncache->page_pools = heap_priv->page_pools;
-		heap_priv_uncache->uncached = true;
-		heap_priv_uncache->buf_priv_dump = system_heap_buf_priv_dump;
-
-		heap = dma_heap_add(&exp_info);
+		heaps->uncached_priv = heaps->cached_priv;
+		heaps->uncached_priv.uncached = true;
+		exp_info.priv = &heaps->uncached_priv;
+		exp_info.name = heaps->uncached_name;
+		heap = mtk_heap_add(heaps, &exp_info);
 		if (IS_ERR(heap)) {
-			ret = -ENOMEM;
-			kfree(heap_priv_uncache);
-			kfree(name_uncache);
-			goto out;
+			ret = PTR_ERR(heap);
+			goto err_destroy;
 		}
-
+		heaps->uncached = heap;
 		ret = set_heap_dev_dma(dma_heap_get_dev(heap));
 		if (ret)
-			goto out;
+			goto err_destroy;
 
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL)
-		if (strcmp(name_uncache, "mtk_mm-uncached") == 0) {
-			mtk_mm_uncached_heap = heap;
-			mtk_mm_uncached_boost_pool = boost_pool_create(exp_info.name,
-								       smmu_v3_enable);
-
-			if (!mtk_mm_uncached_boost_pool)
-				pr_warn("mtk_mm_uncached_boost_pool create failed\n");
-			else
-				pr_info("mtk_mm_uncached_boost_pool create success\n");
-		}
-#endif /* CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL */
 		pr_info("%s add heap[%s] success\n", __func__, exp_info.name);
 	}
 
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_OSVELTE)
-		register_mtrack_debugger(MTRACK_DMABUF, &mtk_dmabuf_debugger);
-#endif /* CONFIG_OPLUS_FEATURE_MM_OSVELTE */
-
+	*out = heaps;
 	return 0;
 
-out_free_pools:
-	dynamic_page_pools_free(heap_priv->page_pools, NUM_ORDERS);
-out_free_heap_2:
-	kfree(heap_priv_uncache);
-out_free_heap_1:
-	kfree(name_uncache);
-out_free_heap:
-	kfree(heap_priv);
-out:
-	pr_info("%s: failed to create heap %s with error %d\n",
-		__func__, name, ret);
+err_destroy:
+	mtk_heap_destroy(heaps);
+	pr_info("%s: failed to create heap %s with error %d\n", __func__, name, ret);
 	return ret;
 }
 
@@ -1633,16 +1639,28 @@ EXPORT_SYMBOL_GPL(mtk_dma_heap_config_parse);
 static int mtk_dma_heap_config_probe(struct platform_device *pdev)
 {
 	struct mtk_dma_heap_config heap_config = {0};
+	struct mtk_heap_pair *slc;
 	int ret;
 
 	ret = mtk_dma_heap_config_parse(&pdev->dev, &heap_config);
+	if (ret || heap_config.heap_type != DMA_HEAP_MTK_SLC)
+		return ret;
+
+	ret = mtk_heap_create(heap_config.heap_name, &mtk_slc_heap_ops, false, false, &slc);
 	if (ret)
 		return ret;
 
-	if (heap_config.heap_type == DMA_HEAP_MTK_SLC)
-		mtk_heap_create(heap_config.heap_name, &mtk_slc_heap_ops, false, false);
-
+	platform_set_drvdata(pdev, slc);
 	return 0;
+}
+
+static void mtk_dma_heap_config_remove(struct platform_device *pdev)
+{
+	struct mtk_heap_pair *slc = platform_get_drvdata(pdev);
+
+	/* Only unwind SLC heaps probed during a failed module init. */
+	if (slc && !smp_load_acquire(&mtk_heaps_ready))
+		mtk_heap_destroy(slc);
 }
 
 static const struct mtk_dma_heap_match_data dmaheap_data_mtk_slc = {
@@ -1656,6 +1674,7 @@ static const struct of_device_id mtk_dma_heap_match_table[] = {
 
 static struct platform_driver mtk_dma_heap_config_driver = {
 	.probe = mtk_dma_heap_config_probe,
+	.remove = mtk_dma_heap_config_remove,
 	.driver = {
 		.name = "mtk-dma-heap-slc",
 		.of_match_table = mtk_dma_heap_match_table,
@@ -1664,6 +1683,7 @@ static struct platform_driver mtk_dma_heap_config_driver = {
 
 static int mtk_system_heap_create(void)
 {
+	struct mtk_heap_pair *system, *mm;
 	int ret;
 
 	// smmu support 4K/2M/1G granule
@@ -1671,24 +1691,59 @@ static int mtk_system_heap_create(void)
 	if (smmu_v3_enable)
 		mtk_dmabuf_orders[0] = 9;
 
-	ret = mtk_dmabuf_page_pool_init_shrinker();
+	ret = mtk_heap_create("system", &system_heap_ops, true, true, &system);
 	if (ret)
 		return ret;
-	ret = mtk_deferred_freelist_init();
+	ret = mtk_heap_create("mtk_mm", &mtk_mm_heap_ops, true, true, &mm);
 	if (ret)
-		return ret;
-
-	mtk_heap_create("system", &system_heap_ops, true, true);
-	mtk_heap_create("mtk_mm", &mtk_mm_heap_ops, true, true);
+		goto err_system;
 
 	ret = platform_driver_register(&mtk_dma_heap_config_driver);
 	if (ret < 0) {
 		pr_info("%s fail to register mtk_slc heap: %d\n", __func__, ret);
-		return ret;
+		goto err_mm;
 	}
 
+	/* Start the persistent reclaim services only after heap registration. */
+	ret = mtk_dmabuf_page_pool_init_shrinker();
+	if (ret)
+		goto err_driver;
+	ret = mtk_deferred_freelist_init();
+	if (ret)
+		goto err_driver;
+
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL)
+	mtk_mm_heap = mm->cached;
+	mtk_mm_boost_pool = boost_pool_create(dma_heap_get_name(mtk_mm_heap), smmu_v3_enable);
+	if (!mtk_mm_boost_pool)
+		pr_warn("mtk_mm_boost_pool create failed\n");
+	else
+		pr_info("mtk_mm_boost_pool create success\n");
+
+	mtk_mm_uncached_heap = mm->uncached;
+	mtk_mm_uncached_boost_pool = boost_pool_create(mm->uncached_name, smmu_v3_enable);
+	if (!mtk_mm_uncached_boost_pool)
+		pr_warn("mtk_mm_uncached_boost_pool create failed\n");
+	else
+		pr_info("mtk_mm_uncached_boost_pool create success\n");
+#endif /* CONFIG_OPLUS_FEATURE_MM_BOOSTPOOL */
+
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_OSVELTE)
+	register_mtrack_debugger(MTRACK_DMABUF, &mtk_dmabuf_debugger);
+#endif /* CONFIG_OPLUS_FEATURE_MM_OSVELTE */
+
+	/* Publish DMA setup and the reclaim services to system_heap_do_allocate(). */
+	smp_store_release(&mtk_heaps_ready, true);
 	mtk_cache_pool_init();
 	return 0;
+
+err_driver:
+	platform_driver_unregister(&mtk_dma_heap_config_driver);
+err_mm:
+	mtk_heap_destroy(mm);
+err_system:
+	mtk_heap_destroy(system);
+	return ret;
 }
 
 static void mtk_system_heap_exit(void)
@@ -1791,3 +1846,4 @@ module_exit(mtk_system_heap_exit);
 MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("DMA_BUF");
+MODULE_IMPORT_NS("DMA_BUF_HEAP");

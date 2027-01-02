@@ -769,6 +769,19 @@ unsigned int mtkfb_get_spr_type(void)
 EXPORT_SYMBOL(mtkfb_get_spr_type);
 
 
+static int mtk_drm_wait_aod_resume(struct mtk_drm_private *priv)
+{
+	int ret;
+
+	/* System resume also needs the commit and CRTC locks. */
+	ret = wait_event_interruptible(priv->kernel_pm.wq,
+		atomic_read(&priv->kernel_pm.status) != KERNEL_PM_SUSPEND ||
+		READ_ONCE(priv->pm_commit_owner) == current);
+	if (ret)
+		return ret;
+	return atomic_read(&priv->kernel_pm.status) == KERNEL_SHUTDOWN ? -ESHUTDOWN : 0;
+}
+
 int mtkfb_set_aod_backlight_level(unsigned int level)
 {
 	struct drm_crtc *crtc;
@@ -786,9 +799,10 @@ int mtkfb_set_aod_backlight_level(unsigned int level)
 		DDPPR_ERR("%s failed to find crtc\n", __func__);
 		return -EINVAL;
 	}
-	ret = mtk_drm_aod_setbacklight(crtc, level);
-
-	return ret;
+	ret = mtk_drm_wait_aod_resume(crtc->dev->dev_private);
+	if (ret)
+		return ret;
+	return mtk_drm_aod_setbacklight(crtc, level);
 }
 EXPORT_SYMBOL(mtkfb_set_aod_backlight_level);
 
@@ -831,7 +845,19 @@ int mtk_drm_set_conn_aod_backlight_level(unsigned int conn_id,
 	/* it's risky utilizing macro check_and_try_commit_lock polling specific CRTC wound state */
 	/* need to check current crtc which DSI is attached to each time hold the mutex lock */
 TRY_COMMIT_LOCK:
+	ret = mtk_drm_wait_aod_resume(priv);
+	if (ret)
+		goto put_conn;
 	DDP_COMMIT_LOCK(&priv->commit.lock, __func__, __LINE__);
+	if (atomic_read(&priv->kernel_pm.status) == KERNEL_SHUTDOWN) {
+		ret = -ESHUTDOWN;
+		goto out;
+	}
+	if (atomic_read(&priv->kernel_pm.status) == KERNEL_PM_SUSPEND &&
+	    READ_ONCE(priv->pm_commit_owner) != current) {
+		ret = -EBUSY;
+		goto out;
+	}
 	mtk_crtc = mtk_dsi->ddp_comp.mtk_crtc;
 	crtc = (mtk_crtc) ? &mtk_crtc->base : NULL;
 
@@ -845,15 +871,18 @@ TRY_COMMIT_LOCK:
 	if (async_ctrl_flag && crtc_idx < MAX_CRTC &&
 			atomic_read(&priv->need_wound_crtc[crtc_idx])) {
 		DDP_COMMIT_UNLOCK(&priv->commit.lock, __func__, __LINE__);
-		wait_event_interruptible(priv->wound_wq[crtc_idx],
+		ret = wait_event_interruptible(priv->wound_wq[crtc_idx],
 			atomic_read(&priv->need_wound_crtc[crtc_idx]) == 0);
+		if (ret)
+			goto put_conn;
 		goto TRY_COMMIT_LOCK;
 	}
 
 	ret = mtk_drm_aod_setbacklight(crtc, level);
 out:
-	drm_connector_put(conn);
 	DDP_COMMIT_UNLOCK(&priv->commit.lock, __func__, __LINE__);
+put_conn:
+	drm_connector_put(conn);
 
 	return ret;
 }

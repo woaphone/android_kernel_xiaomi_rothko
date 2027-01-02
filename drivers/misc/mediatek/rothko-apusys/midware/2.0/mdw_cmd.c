@@ -17,6 +17,9 @@
 #include "rv/mdw_rv_tag.h"
 #include "mdw_ext_export.h"
 
+extern void mdw_rv_dev_queue_failed_put(struct mdw_device *mdev,
+					enum mdw_pwrplcy_type policy);
+
 #define mdw_cmd_show(c, f) \
 	f("cmd(0x%llx/0x%llx/0x%llx/0x%llx/%d/%u)param(%u/%u/%u/%u/"\
 	"%u/%u/%u/%u/%u/%llu)subcmds(%u/%pK/%u/%u)pid(%d/%d)(%d)\n", \
@@ -874,6 +877,7 @@ static int mdw_cmd_run(struct mdw_fpriv *mpriv, struct mdw_cmd *c)
 	if (ret) {
 		mdw_drv_err("s(0x%llx) run cmd(0x%llx) fail(%d)\n",
 			(uint64_t) c->mpriv, c->kid, ret);
+		c->fence = NULL;
 		dma_fence_set_error(f, ret);
 		if (dma_fence_signal(f)) {
 			mdw_drv_warn("c(0x%llx) signal fence fail\n", (uint64_t)c);
@@ -883,6 +887,8 @@ static int mdw_cmd_run(struct mdw_fpriv *mpriv, struct mdw_cmd *c)
 			}
 		}
 		dma_fence_put(f);
+		atomic_dec(&c->is_running);
+		complete(&c->cmplt);
 	} else {
 		mdw_flw_debug("s(0x%llx) cmd(0x%llx) run\n",
 			(uint64_t)c->mpriv, c->kid);
@@ -1427,10 +1433,20 @@ static int mdw_cmd_wait_cmd_done(struct mdw_cmd *c)
 	return ret;
 }
 
+static void mdw_cmd_put_failed(struct mdw_cmd *c)
+{
+	struct mdw_device *mdev = c->mpriv->mdev;
+
+	atomic_dec(&mdev->cmd_running);
+	mdw_rv_dev_queue_failed_put(mdev, c->power_plcy);
+	mdw_cmd_put(c);
+}
+
 static void mdw_cmd_trigger_func(struct work_struct *wk)
 {
 	struct mdw_cmd *c =
 		container_of(wk, struct mdw_cmd, t_wk);
+	struct mdw_fpriv *mpriv = c->mpriv;
 	int ret = 0;
 
 	if (c->wait_fence) {
@@ -1441,13 +1457,15 @@ static void mdw_cmd_trigger_func(struct work_struct *wk)
 	mdw_flw_debug("s(0x%llx) c(0x%llx) wait fence done, start run\n",
 		(uint64_t)c->mpriv, c->kid);
 	mutex_lock(&c->mtx);
-	ret = mdw_cmd_run(c->mpriv, c);
+	ret = mdw_cmd_run(mpriv, c);
 	mutex_unlock(&c->mtx);
 
-	/* put cmd execution ref */
 	if (ret) {
-		atomic_dec(&c->is_running);
-		mdw_cmd_put(c);
+		mutex_lock(&mpriv->mtx);
+		atomic_dec(&mpriv->active_cmds);
+		mdw_cmd_mpriv_release(mpriv);
+		mutex_unlock(&mpriv->mtx);
+		mdw_cmd_put_failed(c);
 	}
 }
 
@@ -1785,13 +1803,7 @@ exec:
 	}
 
 	if (ret) {
-		struct dma_fence *f = &c->fence->base_fence;
-
-		c->fence = NULL;
-		dma_fence_put(f);
-		/* put cmd execution ref */
-		atomic_dec(&c->is_running);
-		mdw_cmd_put(c);
+		mdw_cmd_put_failed(c);
 		goto put_file;
 	}
 

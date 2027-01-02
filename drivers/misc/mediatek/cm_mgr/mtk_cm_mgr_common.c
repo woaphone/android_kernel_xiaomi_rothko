@@ -20,6 +20,7 @@
 #include <linux/math64.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -101,6 +102,7 @@ static unsigned int *debounce_times_up_adb;
 static struct cm_mgr_hook hk;
 static struct delayed_work cm_mgr_work;
 static struct icc_path *cm_mgr_bw_path;
+static DEFINE_MUTEX(cm_mgr_bw_lock);
 static struct kobject *cm_mgr_kobj;
 static struct platform_device *cm_mgr_pdev;
 
@@ -130,7 +132,7 @@ static DEFINE_PER_CPU(unsigned int, cm_cpu_domain);
  *****************************************************************************/
 int cm_mgr_get_enable(void)
 {
-	return cm_mgr_enable;
+	return READ_ONCE(cm_mgr_enable);
 }
 EXPORT_SYMBOL_GPL(cm_mgr_get_enable);
 
@@ -142,19 +144,42 @@ EXPORT_SYMBOL_GPL(get_cm_step_num);
 
 struct icc_path *cm_mgr_get_bw_path(void)
 {
-	return cm_mgr_bw_path;
+	return READ_ONCE(cm_mgr_bw_path);
 }
 EXPORT_SYMBOL_GPL(cm_mgr_get_bw_path);
 
+static void cm_mgr_clear_cpu_map_bw(void)
+{
+	WRITE_ONCE(cm_mgr_cpu_to_dram_opp, cm_mgr_num_perf);
+	cm_mgr_process(NULL);
+}
+
+static void cm_mgr_resample_cpu_opp(void);
+
+static void cm_mgr_refresh_votes(void)
+{
+	if (cm_mgr_get_enable() && !cm_mgr_get_blank_status()) {
+		cm_mgr_resample_cpu_opp();
+		return;
+	}
+
+	/* Drop both votes even if there was no active performance hint. */
+	cm_mgr_perf_set_status(0);
+	cm_mgr_clear_cpu_map_bw();
+}
+
 struct icc_path *cm_mgr_set_bw_path(struct icc_path *bw_path)
 {
-	return cm_mgr_bw_path = bw_path;
+	mutex_lock(&cm_mgr_bw_lock);
+	WRITE_ONCE(cm_mgr_bw_path, bw_path);
+	mutex_unlock(&cm_mgr_bw_lock);
+	return bw_path;
 }
 EXPORT_SYMBOL_GPL(cm_mgr_set_bw_path);
 
 int cm_mgr_get_blank_status(void)
 {
-	return cm_mgr_blank_status;
+	return READ_ONCE(cm_mgr_blank_status);
 }
 EXPORT_SYMBOL_GPL(cm_mgr_get_blank_status);
 
@@ -173,7 +198,7 @@ EXPORT_SYMBOL_GPL(cm_mgr_set_disable_fb);
 
 int cm_mgr_get_perf_enable(void)
 {
-	return cm_mgr_perf_enable;
+	return READ_ONCE(cm_mgr_perf_enable);
 }
 EXPORT_SYMBOL_GPL(cm_mgr_get_perf_enable);
 
@@ -280,8 +305,10 @@ EXPORT_SYMBOL_GPL(cm_mgr_set_pdev);
 
 void cm_mgr_perf_set_status(int enable)
 {
-	if (hk.cm_mgr_perf_set_status)
-		hk.cm_mgr_perf_set_status(enable);
+	void (*set_status)(int enable) = READ_ONCE(hk.cm_mgr_perf_set_status);
+
+	if (set_status)
+		set_status(enable);
 }
 EXPORT_SYMBOL_GPL(cm_mgr_perf_set_status);
 
@@ -323,25 +350,29 @@ EXPORT_SYMBOL_GPL(cm_mgr_get_perf_mode_thd);
 
 void cm_mgr_register_hook(struct cm_mgr_hook *hook)
 {
+	mutex_lock(&cm_mgr_bw_lock);
 	hk.cm_mgr_get_perfs = hook->cm_mgr_get_perfs;
 	hk.cm_mgr_perf_set_force_status = hook->cm_mgr_perf_set_force_status;
 	hk.check_cm_mgr_status = hook->check_cm_mgr_status;
 	hk.cm_mgr_perf_platform_set_status =
 		hook->cm_mgr_perf_platform_set_status;
-	hk.cm_mgr_perf_set_status = hook->cm_mgr_perf_set_status;
+	WRITE_ONCE(hk.cm_mgr_perf_set_status, hook->cm_mgr_perf_set_status);
 	hk.cm_mgr_get_latency_awareness_model_indexes =
 		hook->cm_mgr_get_latency_awareness_model_indexes;
+	mutex_unlock(&cm_mgr_bw_lock);
 }
 EXPORT_SYMBOL_GPL(cm_mgr_register_hook);
 
 void cm_mgr_unregister_hook(struct cm_mgr_hook *hook)
 {
+	mutex_lock(&cm_mgr_bw_lock);
 	hk.cm_mgr_get_perfs = NULL;
 	hk.cm_mgr_perf_set_force_status = NULL;
 	hk.check_cm_mgr_status = NULL;
 	hk.cm_mgr_perf_platform_set_status = NULL;
-	hk.cm_mgr_perf_set_status = NULL;
+	WRITE_ONCE(hk.cm_mgr_perf_set_status, NULL);
 	hk.cm_mgr_get_latency_awareness_model_indexes = NULL;
+	mutex_unlock(&cm_mgr_bw_lock);
 }
 EXPORT_SYMBOL_GPL(cm_mgr_unregister_hook);
 
@@ -497,10 +528,13 @@ static ssize_t dbg_cm_mgr_store(struct kobject *kobj,
 		return -EINVAL;
 
 	if (!strcmp(cmd, "cm_mgr_enable")) {
-		cm_mgr_enable = val_1;
-		ret = cm_mgr_to_sspm_command(IPI_CM_MGR_ENABLE, cm_mgr_enable);
+		WRITE_ONCE(cm_mgr_enable, val_1);
+		cm_mgr_refresh_votes();
+		ret = cm_mgr_to_sspm_command(IPI_CM_MGR_ENABLE, val_1);
 	} else if (!strcmp(cmd, "cm_mgr_perf_enable")) {
-		cm_mgr_perf_enable = val_1;
+		WRITE_ONCE(cm_mgr_perf_enable, val_1);
+		if (!val_1)
+			cm_mgr_perf_set_status(0);
 	} else if (!strcmp(cmd, "cm_mgr_perf_force_enable")) {
 		cm_mgr_perf_force_enable = val_1;
 		if (hk.cm_mgr_perf_set_force_status)
@@ -615,8 +649,10 @@ static ssize_t dbg_cm_mgr_store(struct kobject *kobj,
 		if (!ret) {
 			WRITE_ONCE(cm_mgr_cpu_map_dram_enable, !!val_1);
 			cm_mgr_disable_fb = !val_1;
-			if (!val_1)
-				cm_mgr_update_dram_by_cpu_opp(-1);
+			if (val_1)
+				cm_mgr_resample_cpu_opp();
+			else
+				cm_mgr_clear_cpu_map_bw();
 		}
 	} else if (!strcmp(cmd, "cm_mgr_cpu_map_skip_cpu_opp")) {
 		cm_mgr_cpu_map_skip_cpu_opp = val_1;
@@ -662,8 +698,7 @@ static ssize_t dbg_cm_mgr_store(struct kobject *kobj,
 	} else if (!strcmp(cmd, "cm_dbg_info")) {
 		cm_dbg_info = val_1;
 	} else if (!strcmp(cmd, "cm_test_fpsgo_perf_hint")) {
-		if (hk.cm_mgr_perf_set_status)
-			hk.cm_mgr_perf_set_status(val_1);
+		cm_mgr_perf_set_status(val_1);
 	} else {
 		return -EINVAL;
 	}
@@ -805,7 +840,8 @@ void cm_mgr_update_dram_by_cpu_opp(int cpu_opp)
 	if (!cm_mgr_use_cpu_to_dram_map || !READ_ONCE(cm_work_flag))
 		return;
 
-	if (!READ_ONCE(cm_mgr_cpu_map_dram_enable)) {
+	if (!cm_mgr_get_enable() || cm_mgr_get_blank_status() ||
+	    !READ_ONCE(cm_mgr_cpu_map_dram_enable)) {
 		if (READ_ONCE(cm_mgr_cpu_to_dram_opp) != cm_mgr_num_perf) {
 			WRITE_ONCE(cm_mgr_cpu_to_dram_opp, cm_mgr_num_perf);
 			schedule_delayed_work(&cm_mgr_work, 1);
@@ -828,13 +864,13 @@ struct tracepoints_table {
 	bool registered;
 };
 
-static void cm_mgr_cpu_frequency_tracer(void *ignore, unsigned int frequency,
-					unsigned int cpu_id)
+static void cm_mgr_sample_cpu_opp(unsigned int cpu_id, unsigned int frequency)
 {
 	struct cpufreq_policy *policy;
 	int idx;
 
-	if (!READ_ONCE(cm_work_flag) || !cm_mgr_use_cpu_to_dram_map ||
+	if (!READ_ONCE(cm_work_flag) || !cm_mgr_get_enable() ||
+	    cm_mgr_get_blank_status() || !cm_mgr_use_cpu_to_dram_map ||
 	    !READ_ONCE(cm_mgr_cpu_map_dram_enable) || cpu_id >= nr_cpu_ids)
 		return;
 
@@ -843,11 +879,28 @@ static void cm_mgr_cpu_frequency_tracer(void *ignore, unsigned int frequency,
 		return;
 	/* cpufreq emits the transition once per active CPU in the policy. */
 	if (cpu_id == cpumask_first(policy->cpus)) {
+		if (!frequency)
+			frequency = READ_ONCE(policy->cur);
 		idx = cpufreq_frequency_table_get_index(policy, frequency);
 		if (idx >= 0 && hk.check_cm_mgr_status)
 			hk.check_cm_mgr_status(per_cpu(cm_cpu_domain, cpu_id), frequency, idx);
 	}
 	cpufreq_cpu_put(policy);
+}
+
+static void cm_mgr_resample_cpu_opp(void)
+{
+	unsigned int cpu;
+
+	/* Unblank need not cause a cpufreq transition. */
+	for_each_online_cpu(cpu)
+		cm_mgr_sample_cpu_opp(cpu, 0);
+}
+
+static void cm_mgr_cpu_frequency_tracer(void *ignore, unsigned int frequency,
+					unsigned int cpu_id)
+{
+	cm_mgr_sample_cpu_opp(cpu_id, frequency);
 }
 
 struct tracepoints_table cm_mgr_tracepoints[] = {
@@ -891,12 +944,19 @@ static void tracepoint_cleanup(void)
 
 void cm_mgr_process(struct work_struct *work)
 {
-	int opp = READ_ONCE(cm_mgr_cpu_to_dram_opp);
+	int opp = cm_mgr_num_perf;
+	u32 peak_bw = 0;
 
-	if (!READ_ONCE(cm_mgr_cpu_map_dram_enable))
-		opp = cm_mgr_num_perf;
-	if (hk.cm_mgr_get_perfs)
-		icc_set_bw(cm_mgr_bw_path, 0, hk.cm_mgr_get_perfs(opp));
+	/* Sample both votes under the same lock as the sleeping ICC call. */
+	mutex_lock(&cm_mgr_bw_lock);
+	if (cm_mgr_get_enable() && !cm_mgr_get_blank_status() && hk.cm_mgr_get_perfs) {
+		if (cm_mgr_use_cpu_to_dram_map && READ_ONCE(cm_mgr_cpu_map_dram_enable))
+			opp = READ_ONCE(cm_mgr_cpu_to_dram_opp);
+		peak_bw = hk.cm_mgr_get_perfs(opp);
+	}
+	if (cm_mgr_bw_path)
+		icc_set_bw(cm_mgr_bw_path, 0, peak_bw);
+	mutex_unlock(&cm_mgr_bw_lock);
 }
 EXPORT_SYMBOL_GPL(cm_mgr_process);
 
@@ -924,11 +984,10 @@ static int cm_mgr_fb_notifier_callback(struct notifier_block *nb,
 		if (*data == MTK_DISP_BLANK_UNBLANK) {
 			WRITE_ONCE(cm_mgr_blank_status, 0);
 			cm_mgr_to_sspm_command(IPI_CM_MGR_BLANK, 0);
+			cm_mgr_refresh_votes();
 		} else if (*data == MTK_DISP_BLANK_POWERDOWN) {
 			WRITE_ONCE(cm_mgr_blank_status, 1);
-			WRITE_ONCE(cm_mgr_dram_opp_base, -1);
-			if (hk.cm_mgr_perf_platform_set_status)
-				hk.cm_mgr_perf_platform_set_status(0);
+			cm_mgr_refresh_votes();
 			cm_mgr_to_sspm_command(IPI_CM_MGR_BLANK, 1);
 		}
 	}

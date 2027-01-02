@@ -1669,8 +1669,10 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		priv = dsi->encoder.dev->dev_private;
 	else if (dsi->is_slave && dsi->master_dsi->encoder.dev)
 		priv = dsi->master_dsi->encoder.dev->dev_private;
-	else
-		return -1;
+	else {
+		ret = -ENODEV;
+		goto err_refcount;
+	}
 
 //#ifdef OPLUS_FEATURE_DISPLAY
 	if (dsi->ext && dsi->ext->funcs
@@ -6210,19 +6212,31 @@ static void mtk_dsi_ddp_config(struct mtk_ddp_comp *comp,
 	mtk_dsi_set_targetline(comp, handle, (unsigned int)cfg->h);
 }
 
-static void mtk_dsi_ddp_prepare(struct mtk_ddp_comp *comp)
+static int mtk_dsi_prepare_clocks(struct mtk_dsi *dsi)
 {
-	struct mtk_dsi *dsi = container_of(comp, struct mtk_dsi, ddp_comp);
+	int ret;
 
 	if (atomic_read(&dsi->ulps_async) != 0)
 		DDPINFO("%s: ulps exit not finished yet\n", __func__);
 
-	mtk_dsi_poweron(dsi);
+	ret = mtk_dsi_poweron(dsi);
+	if (ret || !dsi->slave_dsi)
+		return ret;
 
-	if (dsi->slave_dsi) {
-		dsi->slave_dsi->ddp_comp.mtk_crtc = dsi->ddp_comp.mtk_crtc;
-		mtk_dsi_poweron(dsi->slave_dsi);
-	}
+	dsi->slave_dsi->ddp_comp.mtk_crtc = dsi->ddp_comp.mtk_crtc;
+	ret = mtk_dsi_poweron(dsi->slave_dsi);
+	if (ret)
+		mtk_dsi_poweroff(dsi);
+	return ret;
+}
+
+static void mtk_dsi_ddp_prepare(struct mtk_ddp_comp *comp)
+{
+	struct mtk_dsi *dsi = container_of(comp, struct mtk_dsi, ddp_comp);
+	int ret = mtk_dsi_prepare_clocks(dsi);
+
+	if (ret)
+		DDPPR_ERR("%s failed to prepare clocks: %d\n", __func__, ret);
 }
 
 static void mtk_dsi_ddp_unprepare(struct mtk_ddp_comp *comp)
@@ -6444,7 +6458,7 @@ static void mtk_dsi_enter_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 		mtk_dsi_poweroff(dsi);
 }
 
-static void mtk_dsi_leave_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
+static int mtk_dsi_leave_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 {
 	int ret;
 	struct mtk_panel_ext *ext = mtk_dsi_get_panel_ext(&dsi->ddp_comp);
@@ -6456,14 +6470,14 @@ static void mtk_dsi_leave_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 
 	if (dsi->encoder.crtc == NULL) {
 		DDPPR_ERR("%s:%d dsi->encoder.crtc is NULL\n", __func__, __LINE__);
-		return;
+		return -EINVAL;
 	}
 
 	ret = mtk_dsi_poweron(dsi);
 
 	if (ret < 0) {
 		DDPPR_ERR("failed to power on dsi\n");
-		return;
+		return ret;
 	}
 
 	mtk_dsi_enable(dsi);
@@ -6515,6 +6529,7 @@ static void mtk_dsi_leave_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 		if (mtk_dsi_default_rate(dsi) > 1500) // data rate > 1.5Gbsp, skew calibration
 			DSI_MIPI_deskew(dsi);
 	}
+	return 0;
 }
 
 static void mtk_dsi_clk_change(struct mtk_dsi *dsi, int en)
@@ -11149,7 +11164,78 @@ static unsigned long long mtk_dsi_get_frame_hrt_bw_base_by_mode(
 	return bw_base;
 }
 
-static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
+struct mtk_dsi_switch_state {
+	struct videomode vm;
+	u32 rate, rate_khz;
+	int refs, slave_refs;
+	int prepared;
+	bool entered_idle;
+	bool panel_changed;
+};
+
+static int mtk_dsi_restore_timing(struct mtk_dsi *dsi, struct mtk_dsi_switch_state *old,
+				  unsigned int src_mode, unsigned int dst_mode)
+{
+	struct mtk_dsi *slave = dsi->slave_dsi;
+	struct mtk_panel_ext *ext = dsi->ext;
+	int i, ret = 0, err;
+
+	/* Only undo pairs actually acquired at the new rate. A failed
+	 * mtk_dsi_prepare_clocks() already unwound its master reference.
+	 */
+	if (old->entered_idle) {
+		for (i = 0; i < old->prepared && dsi->clk_refcnt > 1; i++)
+			mtk_dsi_ddp_unprepare(&dsi->ddp_comp);
+		if (dsi->clk_refcnt == 1)
+			mtk_dsi_enter_idle(dsi, 1, false);
+	}
+
+	/* The panel extension already selected the destination before entry. */
+	if (ext && ext->funcs && ext->funcs->ext_param_set)
+		ret = ext->funcs->ext_param_set(dsi->panel, &dsi->conn, src_mode);
+	dsi->vm = old->vm;
+	if (old->entered_idle) {
+		dsi->data_rate = old->rate;
+		dsi->data_rate_khz = old->rate_khz;
+		mtk_mipi_tx_pll_rate_set_adpt(dsi->phy, old->rate);
+		mtk_mipi_tx_pll_rate_khz_set_adpt(dsi->phy, old->rate_khz);
+		if (dsi->clk_refcnt)
+			return -EIO;
+		err = mtk_dsi_leave_idle(dsi, 1, false);
+		if (err || dsi->clk_refcnt != 1)
+			return err ?: -EIO;
+	}
+
+	/* A partial drop can leave different deficits on the two controllers. */
+	for (i = dsi->clk_refcnt; i < old->refs; i++) {
+		err = mtk_dsi_poweron(dsi);
+		if (err)
+			return err;
+	}
+	if (slave) {
+		for (i = slave->clk_refcnt; i < old->slave_refs; i++) {
+			err = mtk_dsi_poweron(slave);
+			if (err)
+				return err;
+		}
+	}
+	if (dsi->clk_refcnt != old->refs || (slave && slave->clk_refcnt != old->slave_refs))
+		return -EIO;
+	if (!old->panel_changed || !dsi->clk_refcnt || !ext || !ext->funcs)
+		return ret;
+
+	if (ext->funcs->mode_switch_hs)
+		err = ext->funcs->mode_switch_hs(dsi->panel, &dsi->conn, dsi, dst_mode,
+				src_mode, AFTER_DSI_POWERON, mtk_dsi_cmdq_pack_gce);
+	else if (ext->funcs->mode_switch)
+		err = ext->funcs->mode_switch(dsi->panel, &dsi->conn, dst_mode,
+				src_mode, AFTER_DSI_POWERON);
+	else
+		err = 0;
+	return err < 0 ? err : ret;
+}
+
+static int mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 	struct mtk_drm_crtc *mtk_crtc, struct drm_crtc_state *old_state)
 {
 	struct cmdq_pkt *cmdq_handle = NULL;
@@ -11164,14 +11250,16 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 	unsigned int dst_mode =
 	    state->prop_val[CRTC_PROP_DISP_MODE_IDX];
 	bool need_mipi_change = 1;
-	unsigned int clk_cnt = 0;
+	bool stream_blocked = false;
+	struct mtk_dsi_switch_state old = {};
+	int clk_cnt, refs, restore_ret, ret = 0;
 	struct mtk_drm_private *priv = NULL;
 	struct drm_display_mode *mode;
 	struct mtk_ddp_comp *comp = NULL;
 	unsigned int i = 0;
 	struct drm_crtc *crtc __maybe_unused = &mtk_crtc->base;
 	unsigned int check_panel_cmd = 0;
-	unsigned int check_ms_work = 0;
+	int check_ms_work = 0;
 	struct drm_display_mode *old_mode __maybe_unused, *adjust_mode __maybe_unused;
 #ifdef OPLUS_FEATURE_DISPLAY
 	bool need_ajust_timing_switch_seq = false;
@@ -11179,7 +11267,7 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 
 	if (!dsi) {
 		DDPPR_ERR("%s, %d, invalid parameter\n", __func__, __LINE__);
-		return;
+		return -EINVAL;
 	}
 
 	comp = dsi->is_slave ?
@@ -11197,12 +11285,25 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 		DDPINFO("%s, mode_change_index:0x%x, cmd_null_pkt_en:%d\n", __func__,
 			mtk_crtc->mode_change_index, dsi->ext->params->cmd_null_pkt_en);
 
-	if (IS_ERR_OR_NULL(priv)
-		|| (!(mtk_crtc->mode_change_index & MODE_DSI_CLK)
-		&& !(mtk_crtc->mode_change_index & MODE_DSI_RES)))
+	if (IS_ERR_OR_NULL(priv))
+		return -ENODEV;
+	if (!(mtk_crtc->mode_change_index & (MODE_DSI_CLK | MODE_DSI_RES)))
 		need_mipi_change = 0;
 
 	DDPINFO("%s, need_mipi_change %d\n", __func__, need_mipi_change);
+
+	clk_cnt = dsi->clk_refcnt;
+	old.refs = clk_cnt;
+	old.slave_refs = dsi->slave_dsi ? dsi->slave_dsi->clk_refcnt : 0;
+	old.vm = dsi->vm;
+	old.rate = dsi->data_rate;
+	old.rate_khz = dsi->data_rate_khz;
+	if (need_mipi_change && (clk_cnt <= 0 ||
+	    (dsi->slave_dsi && dsi->slave_dsi->clk_refcnt < clk_cnt - 1))) {
+		DDPPR_ERR("%s invalid clock refs %d/%d\n", __func__, clk_cnt,
+			dsi->slave_dsi ? dsi->slave_dsi->clk_refcnt : 0);
+		return -EIO;
+	}
 
 	CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 0);
 
@@ -11230,6 +11331,10 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 	if (!(mtk_crtc->mode_change_index & MODE_DSI_RES)) {
 		mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
 			mtk_crtc->gce_obj.client[CLIENT_CFG]);
+		if (IS_ERR_OR_NULL(cmdq_handle)) {
+			ret = PTR_ERR(cmdq_handle) ?: -ENOMEM;
+			goto switch_error;
+		}
 
 		/* 1. wait frame done & wait DSI not busy */
 		cmdq_pkt_wait_no_clear(cmdq_handle,
@@ -11246,15 +11351,19 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 		mtk_dsi_poll_for_idle(dsi, cmdq_handle);
 		if (!dsi->ext->params->mode_switch_cmdq) {
 			DDPINFO("Use CPU cmd to mode switch\n");
-			cmdq_pkt_flush(cmdq_handle);
+			stream_blocked = true;
+			ret = cmdq_pkt_flush(cmdq_handle);
 			cmdq_pkt_destroy(cmdq_handle);
 			cmdq_handle = NULL;
+			if (ret < 0)
+				goto switch_error;
 		}
 	} else {
 		mode = mtk_crtc_get_display_mode_by_comp(__func__, &mtk_crtc->base, comp, false);
 		if (mode == NULL) {
 			DDPPR_ERR("%s display_mode is NULL\n", __func__);
-			return;
+			ret = -EINVAL;
+			goto switch_error;
 		}
 		drm_display_mode_to_videomode(mode, &dsi->vm);
 	}
@@ -11266,27 +11375,43 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 #endif
 	/*  send lcm cmd before DSI power down if needed */
 	if (dsi->ext && dsi->ext->funcs && dsi->ext->funcs->mode_switch_hs) {
-		dsi->ext->funcs->mode_switch_hs(dsi->panel,
-		&dsi->conn, dsi, src_mode, dst_mode, BEFORE_DSI_POWERDOWN, mtk_dsi_cmdq_pack_gce);
+		old.panel_changed = true;
+		ret = dsi->ext->funcs->mode_switch_hs(dsi->panel, &dsi->conn, dsi,
+				src_mode, dst_mode, BEFORE_DSI_POWERDOWN, mtk_dsi_cmdq_pack_gce);
+		if (ret < 0)
+			goto switch_error;
 	} else if (dsi->ext && dsi->ext->funcs &&
 		dsi->ext->funcs->mode_switch) {
+		old.panel_changed = true;
 		check_ms_work = dsi->ext->funcs->mode_switch(dsi->panel, &dsi->conn,
 			src_mode, dst_mode, BEFORE_DSI_POWERDOWN);
 
+		if (check_ms_work < 0) {
+			ret = check_ms_work;
+			goto switch_error;
+		}
 		if (!check_ms_work) {
 			check_panel_cmd = dsi->ext->params->mode_switch_cmd.num_cmd;
 			if (check_panel_cmd) {
 				if (!cmdq_handle)
 					mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
 						mtk_crtc->gce_obj.client[CLIENT_CFG]);
+				if (IS_ERR_OR_NULL(cmdq_handle)) {
+					ret = PTR_ERR(cmdq_handle) ?: -ENOMEM;
+					goto switch_error;
+				}
 				for (i = 0; i < check_panel_cmd; i++) {
 					mipi_dsi_dcs_write_gce_dyn(dsi, cmdq_handle,
 					    dsi->ext->params->mode_switch_cmd.ms_table[i].para_list,
 					    dsi->ext->params->mode_switch_cmd.ms_table[i].cmd_num);
 				}
-				cmdq_pkt_flush(cmdq_handle);
+				if (!(mtk_crtc->mode_change_index & MODE_DSI_RES))
+					stream_blocked = true;
+				ret = cmdq_pkt_flush(cmdq_handle);
 				cmdq_pkt_destroy(cmdq_handle);
 				cmdq_handle = NULL;
+				if (ret < 0)
+					goto switch_error;
 			}
 		}
 	}
@@ -11313,11 +11438,17 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 		goto skip_change_mipi;
 	}
 
-	/* Power off DSI */
-	clk_cnt  = dsi->clk_refcnt;
-	while (dsi->clk_refcnt != 1)
+	/* Drop only the extra references present at the start of the switch. */
+	for (refs = clk_cnt; refs > 1; refs--) {
 		mtk_dsi_ddp_unprepare(&dsi->ddp_comp);
+		if (dsi->clk_refcnt != refs - 1 || (dsi->slave_dsi &&
+		    dsi->slave_dsi->clk_refcnt != old.slave_refs - (clk_cnt - refs + 1)))
+			goto clock_error;
+	}
 	mtk_dsi_enter_idle(dsi, 1, false);
+	if (dsi->clk_refcnt != 0)
+		goto clock_error;
+	old.entered_idle = true;
 
 	CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 3);
 
@@ -11330,9 +11461,18 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 	CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 4);
 
 	/* Power on DSI */
-	mtk_dsi_leave_idle(dsi, 1, false);
-	while (dsi->clk_refcnt != clk_cnt)
-		mtk_dsi_ddp_prepare(&dsi->ddp_comp);
+	ret = mtk_dsi_leave_idle(dsi, 1, false);
+	if (ret || dsi->clk_refcnt != 1)
+		goto clock_error;
+	for (refs = 1; refs < clk_cnt; refs++) {
+		ret = mtk_dsi_prepare_clocks(dsi);
+		if (ret)
+			goto clock_error;
+		old.prepared++;
+		if (dsi->clk_refcnt != refs + 1 || (dsi->slave_dsi &&
+		    dsi->slave_dsi->clk_refcnt != old.slave_refs - (clk_cnt - refs - 1)))
+			goto clock_error;
+	}
 
 	mtk_dsi_set_mode(dsi);
 	mtk_dsi_clk_hs_mode(dsi, 1);
@@ -11348,13 +11488,16 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 	/*  send lcm cmd before DSI power down if needed */
 	if (need_ajust_timing_switch_seq) {
 		if (dsi->ext && dsi->ext->funcs && dsi->ext->funcs->mode_switch_hs) {
-			dsi->ext->funcs->mode_switch_hs(dsi->panel,
-			&dsi->conn, dsi, src_mode, dst_mode, BEFORE_DSI_POWERDOWN, mtk_dsi_cmdq_pack_gce);
-		} else if (dsi->ext && dsi->ext->funcs &&
-			dsi->ext->funcs->mode_switch)
-			dsi->ext->funcs->mode_switch(dsi->panel, &dsi->conn, src_mode,
-				dst_mode, BEFORE_DSI_POWERDOWN);
-
+			old.panel_changed = true;
+			ret = dsi->ext->funcs->mode_switch_hs(dsi->panel, &dsi->conn, dsi,
+				src_mode, dst_mode, BEFORE_DSI_POWERDOWN, mtk_dsi_cmdq_pack_gce);
+		} else if (dsi->ext && dsi->ext->funcs && dsi->ext->funcs->mode_switch) {
+			old.panel_changed = true;
+			ret = dsi->ext->funcs->mode_switch(dsi->panel, &dsi->conn, src_mode,
+					dst_mode, BEFORE_DSI_POWERDOWN);
+		}
+		if (ret < 0)
+			goto switch_error;
 
 		/* add for mux switch control */
 		if (oplus_adfr_is_support() && (oplus_adfr_get_vsync_mode() == OPLUS_EXTERNAL_TE_TP_VSYNC)) {
@@ -11366,32 +11509,50 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 skip_change_mipi:
 	/*  send lcm cmd after DSI power on if needed */
 	if (dsi->ext && dsi->ext->funcs && dsi->ext->funcs->mode_switch_hs) {
-		dsi->ext->funcs->mode_switch_hs(dsi->panel,
-			&dsi->conn, dsi, src_mode, dst_mode, AFTER_DSI_POWERON, mtk_dsi_cmdq_pack_gce);
+		old.panel_changed = true;
+		ret = dsi->ext->funcs->mode_switch_hs(dsi->panel, &dsi->conn, dsi,
+				src_mode, dst_mode, AFTER_DSI_POWERON, mtk_dsi_cmdq_pack_gce);
+		if (ret < 0)
+			goto switch_error;
 		if (mtk_crtc && mtk_crtc->panel_ext && mtk_crtc->panel_ext->params
 			&& mtk_crtc->panel_ext->params->oplus_mipi_switch_waite_frame) {
 			mtk_crtc_pkt_create(&cmdq_handle3, &mtk_crtc->base,
 			mtk_crtc->gce_obj.client[CLIENT_CFG]);
+			if (IS_ERR_OR_NULL(cmdq_handle3)) {
+				ret = PTR_ERR(cmdq_handle3) ?: -ENOMEM;
+				goto switch_error;
+			}
 			cmdq_pkt_clear_event(cmdq_handle3,
 							mtk_crtc->gce_obj.event[EVENT_TE]);
 			if (mtk_drm_lcm_is_connect(mtk_crtc))
 					cmdq_pkt_wfe(cmdq_handle3,
 							mtk_crtc->gce_obj.event[EVENT_TE]);
-			cmdq_pkt_flush(cmdq_handle3);
+			ret = cmdq_pkt_flush(cmdq_handle3);
 			cmdq_pkt_destroy(cmdq_handle3);
+			if (ret < 0)
+				goto switch_error;
 		}
 
 	} else if (dsi->ext && dsi->ext->funcs &&
 		dsi->ext->funcs->mode_switch) {
+		old.panel_changed = true;
 		check_ms_work = dsi->ext->funcs->mode_switch(dsi->panel, &dsi->conn,
 			src_mode, dst_mode, AFTER_DSI_POWERON);
 		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 7);
+		if (check_ms_work < 0) {
+			ret = check_ms_work;
+			goto switch_error;
+		}
 		if (!check_ms_work) {
 			check_panel_cmd = dsi->ext->params->mode_switch_cmd.num_cmd;
 			if (check_panel_cmd) {
 				if (!cmdq_handle)
 					mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
 						mtk_crtc->gce_obj.client[CLIENT_CFG]);
+				if (IS_ERR_OR_NULL(cmdq_handle)) {
+					ret = PTR_ERR(cmdq_handle) ?: -ENOMEM;
+					goto switch_error;
+				}
 				for (i = 0; i < check_panel_cmd; i++) {
 					mipi_dsi_dcs_write_gce_dyn(dsi, cmdq_handle,
 					    dsi->ext->params->mode_switch_cmd.ms_table[i].para_list,
@@ -11407,11 +11568,16 @@ skip_change_mipi:
 				cmdq_pkt_set_event(cmdq_handle,
 					mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
 
-				cmdq_pkt_flush(cmdq_handle);
+				if (!(mtk_crtc->mode_change_index & MODE_DSI_RES))
+					stream_blocked = true;
+				ret = cmdq_pkt_flush(cmdq_handle);
 				cmdq_pkt_destroy(cmdq_handle);
+				cmdq_handle = NULL;
+				if (ret < 0)
+					goto switch_error;
 
 				CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 8);
-				return;
+				return ret;
 			}
 		}
 		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 9);
@@ -11420,6 +11586,10 @@ skip_change_mipi:
 		/* set frame done */
 		mtk_crtc_pkt_create(&cmdq_handle2, &mtk_crtc->base,
 			mtk_crtc->gce_obj.client[CLIENT_CFG]);
+		if (IS_ERR_OR_NULL(cmdq_handle2)) {
+			ret = PTR_ERR(cmdq_handle2) ?: -ENOMEM;
+			goto switch_error;
+		}
 		mtk_dsi_poll_for_idle(dsi, cmdq_handle2);
 		if (mtk_crtc->panel_ext->params->oplus_mipi_switch_waite_frame) {
 			cmdq_pkt_clear_event(cmdq_handle2,
@@ -11434,14 +11604,44 @@ skip_change_mipi:
 			mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
 		cmdq_pkt_set_event(cmdq_handle2,
 			mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
-		cmdq_pkt_flush(cmdq_handle2);
+		ret = cmdq_pkt_flush(cmdq_handle2);
 		cmdq_pkt_destroy(cmdq_handle2);
+		if (ret < 0)
+			goto switch_error;
 	}
 #if defined(CONFIG_PXLW_IRIS)
 	if (iris_is_chip_supported() && (drm_crtc_index(&mtk_crtc->base) == 0))
 		iris_switch_mtk(NULL, mtk_crtc, state->prop_val[CRTC_PROP_DISP_MODE_IDX]);
 #endif
 	CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 10);
+	return 0;
+
+clock_error:
+	if (ret >= 0)
+		ret = -EIO;
+	DDPPR_ERR("%s clock switch failed: %d, refs %d/%d\n",
+		__func__, ret, dsi->clk_refcnt, clk_cnt);
+switch_error:
+	restore_ret = mtk_dsi_restore_timing(dsi, &old, src_mode, dst_mode);
+	if (restore_ret)
+		DDPPR_ERR("%s: restore mode %u failed: %d, refs %d/%d, slave %d/%d\n",
+			  __func__, src_mode, restore_ret, dsi->clk_refcnt, old.refs,
+			  dsi->slave_dsi ? dsi->slave_dsi->clk_refcnt : 0, old.slave_refs);
+	if (!restore_ret && old.entered_idle && dsi->driver_data &&
+	    dsi->driver_data->mmclk_by_datarate &&
+	    mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_MMDVFS_SUPPORT))
+		dsi->driver_data->mmclk_by_datarate(dsi, mtk_crtc, 1);
+	if (!IS_ERR_OR_NULL(cmdq_handle))
+		cmdq_pkt_destroy(cmdq_handle);
+	if (stream_blocked) {
+		/* Unblock the trigger loop without polling an unpowered DSI. */
+		void *chan = mtk_crtc->gce_obj.client[CLIENT_CFG]->chan;
+
+		cmdq_set_event(chan, mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+		cmdq_set_event(chan, mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+		cmdq_set_event(chan, mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+	}
+	return ret ?: -EIO;
 }
 
 static void mtk_dsi_dy_fps_cmdq_cb(struct cmdq_cb_data data)
@@ -11496,7 +11696,7 @@ done:
 	kfree(cb_data);
 }
 
-static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
+static int mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 	struct mtk_drm_crtc *mtk_crtc, struct drm_crtc_state *old_state)
 {
 	unsigned int vfp = 0;
@@ -11504,6 +11704,7 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 	unsigned int hbp = 0;
 	unsigned int vbp = 0;
 	unsigned int fps_chg_index = 0;
+	int ret;
 	struct cmdq_pkt *handle;
 	struct cmdq_client *client = mtk_crtc->gce_obj.client[CLIENT_DSI_CFG];
 	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
@@ -11527,7 +11728,7 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 
 	if (!dsi) {
 		DDPPR_ERR("%s, %d, invalid parameter\n", __func__, __LINE__);
-		return;
+		return -EINVAL;
 	}
 
 	if (dsi->ext && dsi->ext->funcs &&
@@ -11544,9 +11745,13 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 	if (!cb_data) {
 		DDPINFO("%s:%d, cb data creation failed\n",
 				__func__, __LINE__);
-		return;
+		return -ENOMEM;
 	}
 	mtk_crtc_pkt_create(&handle, &(mtk_crtc->base), client);
+	if (IS_ERR_OR_NULL(handle)) {
+		kfree(cb_data);
+		return PTR_ERR(handle) ?: -ENOMEM;
+	}
 
 	/* video mode do not support to only change mipi clock */
 	if (fps_chg_index & MODE_DSI_CLK) {
@@ -11732,8 +11937,9 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 		comp = mtk_ddp_comp_request_output(mtk_crtc);
 		if (!comp) {
 			DDPPR_ERR("ddp comp is NULL\n");
+			cmdq_pkt_destroy(handle);
 			kfree(cb_data);
-			return;
+			return -ENODEV;
 		}
 
 		if (dsi && dsi->ext && dsi->ext->params
@@ -11870,23 +12076,26 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 	cb_data->cmdq_handle = handle;
 	cb_data->crtc = &mtk_crtc->base;
 	cb_data->mmclk_req_idx = (mtk_crtc->qos_ctx) ? mtk_crtc->qos_ctx->last_mmclk_req_idx : 0;
-	if (cmdq_pkt_flush_threaded(handle,
-		mtk_dsi_dy_fps_cmdq_cb, cb_data) < 0)
-		DDPPR_ERR("failed to flush dsi_dy_fps\n");
+	ret = cmdq_pkt_flush_threaded(handle, mtk_dsi_dy_fps_cmdq_cb, cb_data);
+	if (ret < 0) {
+		cmdq_pkt_destroy(handle);
+		kfree(cb_data);
+		return ret;
+	}
+	return 0;
 }
 
-static void mtk_dsi_timing_change(struct mtk_dsi *dsi,
+static int mtk_dsi_timing_change(struct mtk_dsi *dsi,
 	struct mtk_drm_crtc *mtk_crtc, struct drm_crtc_state *old_state)
 {
-	if (IS_ERR_OR_NULL(dsi)) {
+	if (IS_ERR_OR_NULL(dsi) || !mtk_crtc || !old_state) {
 		DDPPR_ERR("%s, invalid mtk_dsi\n", __func__);
-		return;
+		return -EINVAL;
 	}
 
 	if (mtk_dsi_is_cmd_mode(&dsi->ddp_comp))
-		mtk_dsi_cmd_timing_change(dsi, mtk_crtc, old_state);
-	else
-		mtk_dsi_vdo_timing_change(dsi, mtk_crtc, old_state);
+		return mtk_dsi_cmd_timing_change(dsi, mtk_crtc, old_state);
+	return mtk_dsi_vdo_timing_change(dsi, mtk_crtc, old_state);
 }
 
 static void mtk_dsi_vdo_aod_off_cmdq_cb(struct cmdq_cb_data data)
@@ -13306,9 +13515,8 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		struct drm_crtc_state *old_state =
 		    (struct drm_crtc_state *)params;
 
-		mtk_dsi_timing_change(dsi, crtc, old_state);
+		return mtk_dsi_timing_change(dsi, crtc, old_state);
 	}
-		break;
 	case GET_PANEL_NAME:
 	{
 		struct mtk_dsi *dsi =

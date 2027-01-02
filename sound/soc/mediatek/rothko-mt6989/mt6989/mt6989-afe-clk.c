@@ -698,7 +698,6 @@ struct mt6989_mck_div {
 	int div_mask_sft;
 	int div_mask;
 	int div_sft;
-	int div_msb_clk_id;
 	int div_msb_reg;
 	int div_msb_mask_sft;
 	int div_msb_mask;
@@ -822,28 +821,6 @@ int mt6989_mck_enable(struct mtk_base_afe *afe, int mck_id, int rate)
 	}
 
 	/* enable div, set rate */
-	if (div_clk_id < 0) {
-		dev_info(afe->dev, "%s(), invalid div_clk_id %d\n", __func__, div_clk_id);
-		return -EINVAL;
-	}
-	ret = clk_prepare_enable(afe_priv->clk[div_clk_id]);
-	if (ret) {
-		dev_info(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
-			__func__, aud_clks[div_clk_id], ret);
-		return ret;
-	}
-	ret = clk_set_rate(afe_priv->clk[div_clk_id], rate);
-	if (ret) {
-		dev_info(afe->dev, "%s(), clk_set_rate %s, rate %d, fail %d\n",
-			__func__, aud_clks[div_clk_id],
-			rate, ret);
-		return ret;
-	}
-
-
-	/* enable div, set rate */
-	div_clk_id = mck_div[mck_id].div_msb_clk_id;
-
 	if (div_clk_id < 0) {
 		dev_info(afe->dev, "%s(), invalid div_clk_id %d\n", __func__, div_clk_id);
 		return -EINVAL;

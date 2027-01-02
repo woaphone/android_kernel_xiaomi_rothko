@@ -1083,26 +1083,32 @@ static int mtk_hwv_is_done(struct scp_domain *scpd)
 	return (val & BIT(scpd->data->hwv_shift));
 }
 
-static int mtk_hwv_is_enable_done(struct scp_domain *scpd)
+static int mtk_hwv_is_enable_done(struct scp_domain *scpd, struct regmap *map)
 {
-	struct scp *scp = scpd->scp;
-	struct regmap *hwv_regmap;
-	u32 val = 0, val2 = 0, val3 = 0;
+	const struct scp_domain_data *data = scpd->data;
+	u32 done, enabled, pending, mask;
+	int ret;
 
-	if (scpd->hwv_regmap)
-		hwv_regmap = scpd->hwv_regmap;
-	else
-		hwv_regmap = scp->hwv_regmap;
+	ret = regmap_read(map, data->hwv_done_ofs, &done);
+	if (ret)
+		return ret;
 
-	regmap_read(hwv_regmap, scpd->data->hwv_done_ofs, &val);
-	regmap_read(hwv_regmap, scpd->data->hwv_en_ofs, &val2);
-	regmap_read(hwv_regmap, scpd->data->hwv_set_sta_ofs, &val3);
+	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_MMINFRA_HWV_OPS)) {
+		mask = VCP_READY_STA | MMINFRA_DONE_STA;
+		if (mmproc_sspm_vote_sync_bits_support)
+			mask |= VCP_VOTE_READY_STA;
+		return done == mask;
+	}
 
-	if ((val & BIT(scpd->data->hwv_shift)) && (val2 & BIT(scpd->data->hwv_shift))
-			&& ((val3 & BIT(scpd->data->hwv_shift)) == 0x0))
-		return 1;
+	ret = regmap_read(map, data->hwv_en_ofs, &enabled);
+	if (ret)
+		return ret;
+	ret = regmap_read(map, data->hwv_set_sta_ofs, &pending);
+	if (ret)
+		return ret;
 
-	return 0;
+	mask = BIT(data->hwv_shift);
+	return (done & mask) && (enabled & mask) && !(pending & mask);
 }
 
 static int mtk_hwv_is_disable_done(struct scp_domain *scpd)
@@ -1130,16 +1136,72 @@ static DEFINE_SPINLOCK(scpsys_mminfra_vote_lock);
 static int scpsys_mminfra_vote_cnt;
 #define SCPSYS_MMINFRA_PWR_VOTE_BIT	28
 
-static int mtk_mminfra_hwv_is_enable_done(struct scp_domain *scpd);
 static int scpsys_wait_vcp_ready(struct scp_domain *mminfra_hwv);
+
+static int scpsys_hwv_wait_vote(struct scp_domain *scpd, struct regmap *map,
+				u32 reg, u32 mask, u32 ack)
+{
+	bool mminfra = MTK_SCPD_CAPS(scpd, MTK_SCPD_MMINFRA_HWV_OPS);
+	u32 status = mminfra ? scpd->data->hwv_ofs : reg;
+	u32 val;
+	int ret, i;
+
+	for (i = 0; ; i++) {
+		/* MMINFRA requires a second write to prevent clock idle. */
+		if (mminfra) {
+			ret = regmap_write(map, reg, mask);
+			if (ret)
+				return ret;
+		}
+		ret = regmap_read(map, status, &val);
+		if (ret || (val & mask) == ack)
+			return ret;
+		if (i > MTK_POLL_HWV_PREPARE_CNT)
+			return -ETIMEDOUT;
+		udelay(MTK_POLL_HWV_PREPARE_US);
+	}
+}
+
+static int scpsys_hwv_vote(struct scp_domain *scpd, struct regmap *map, u32 mask, bool on)
+{
+	u32 reg = on ? scpd->data->hwv_set_ofs : scpd->data->hwv_clr_ofs;
+	int ret, done, err;
+
+	ret = regmap_write(map, reg, mask);
+	if (ret)
+		return ret;
+
+	ret = scpsys_hwv_wait_vote(scpd, map, reg, mask, on ? mask : 0);
+	if (!on)
+		return ret;
+	if (ret)
+		goto withdraw;
+
+	ret = read_poll_timeout_atomic(mtk_hwv_is_enable_done, done, done != 0,
+				       MTK_POLL_DELAY_US, MTK_POLL_300MS_TIMEOUT,
+				       false, scpd, map);
+	if (done < 0)
+		ret = done;
+	if (!ret)
+		return 0;
+
+withdraw:
+	/* Retract only this SET while the clocks and any bus vote are held. */
+	reg = scpd->data->hwv_clr_ofs;
+	err = regmap_write(map, reg, mask);
+	if (!err)
+		err = scpsys_hwv_wait_vote(scpd, map, reg, mask, 0);
+	if (err)
+		dev_err(scpd->scp->dev, "Failed to withdraw %s vote %#x: %d\n",
+			scpd->data->name, mask, err);
+	return ret;
+}
 
 static int scpsys_mminfra_bus_vote(struct scp *scp, bool on)
 {
 	struct scp_domain *mminfra = scp ? scp->mminfra_hwv : NULL;
 	unsigned long flags;
-	u32 vote_msk = BIT(SCPSYS_MMINFRA_PWR_VOTE_BIT);
-	u32 vote_ofs, vote_ack, val = 0;
-	int tmp = 0, ret = 0, i = 0;
+	int ret;
 
 	if (!mminfra || !mminfra->hwv_regmap)
 		return 0;
@@ -1157,8 +1219,6 @@ static int scpsys_mminfra_bus_vote(struct scp *scp, bool on)
 			spin_unlock_irqrestore(&scpsys_mminfra_vote_lock, flags);
 			return 0;
 		}
-		vote_ofs = mminfra->data->hwv_set_ofs;
-		vote_ack = vote_msk;
 	} else {
 		if (scpsys_mminfra_vote_cnt <= 0) {
 			spin_unlock_irqrestore(&scpsys_mminfra_vote_lock, flags);
@@ -1168,31 +1228,10 @@ static int scpsys_mminfra_bus_vote(struct scp *scp, bool on)
 			spin_unlock_irqrestore(&scpsys_mminfra_vote_lock, flags);
 			return 0;
 		}
-		vote_ofs = mminfra->data->hwv_clr_ofs;
-		vote_ack = 0;
 	}
 
-	regmap_write(mminfra->hwv_regmap, vote_ofs, vote_msk);
-	do {
-		regmap_write(mminfra->hwv_regmap, vote_ofs, vote_msk);
-		regmap_read(mminfra->hwv_regmap, mminfra->data->hwv_ofs, &val);
-		if ((val & vote_msk) == vote_ack)
-			break;
-		if (i++ > MTK_POLL_HWV_PREPARE_CNT) {
-			ret = -ETIMEDOUT;
-			break;
-		}
-		udelay(MTK_POLL_HWV_PREPARE_US);
-	} while (1);
-
-	if (!ret && on) {
-		tmp = 0;
-		ret = readx_poll_timeout_atomic(mtk_mminfra_hwv_is_enable_done,
-						mminfra, tmp, tmp > 0,
-						MTK_POLL_DELAY_US,
-						MTK_POLL_300MS_TIMEOUT);
-	}
-
+	ret = scpsys_hwv_vote(mminfra, mminfra->hwv_regmap,
+			      BIT(SCPSYS_MMINFRA_PWR_VOTE_BIT), on);
 	if (ret && on)
 		scpsys_mminfra_vote_cnt--;
 
@@ -1259,7 +1298,6 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 	u32 val = 0;
 	int ret = 0;
 	int tmp;
-	int i = 0;
 	bool mminfra_voted = false;
 
 	if (scpd->hwv_regmap)
@@ -1360,27 +1398,9 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 	if (ret < 0)
 		goto err_hwv_prepare;
 
-	val = BIT(scpd->data->hwv_shift);
-	regmap_write(hwv_regmap, scpd->data->hwv_set_ofs, val);
-	do {
-		regmap_read(hwv_regmap, scpd->data->hwv_set_ofs, &val);
-		if ((val & BIT(scpd->data->hwv_shift)) != 0)
-			break;
-
-		if (i > MTK_POLL_HWV_PREPARE_CNT) {
-			ret = -ETIMEDOUT;
-			goto err_hwv_vote;
-		}
-
-		udelay(MTK_POLL_HWV_PREPARE_US);
-		i++;
-	} while (1);
-
-	/* wait until VOTER_ACK = 1 */
-	ret = readx_poll_timeout_atomic(mtk_hwv_is_enable_done, scpd, tmp, tmp > 0,
-			MTK_POLL_DELAY_US, MTK_POLL_300MS_TIMEOUT);
-	if (ret < 0)
-		goto err_hwv_done;
+	ret = scpsys_hwv_vote(scpd, hwv_regmap, BIT(scpd->data->hwv_shift), true);
+	if (ret)
+		goto err_hwv_prepare;
 
 	scpsys_clk_disable(scpd->lp_clk, MAX_CLKS);
 
@@ -1392,13 +1412,9 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 
 	return 0;
 
-err_hwv_done:
-	dev_err(scp->dev, "Failed to hwv done timeout %s(%d)\n", genpd->name, ret);
-err_hwv_vote:
-	dev_err(scp->dev, "Failed to hwv vote timeout %s(%d %x)\n", genpd->name, ret, val);
 err_hwv_prepare:
 	regmap_read(hwv_regmap, scpd->data->hwv_done_ofs, &val);
-	dev_err(scp->dev, "Failed to hwv prepare timeout %s(%d %x)\n", genpd->name, ret, val);
+	dev_err(scp->dev, "HWV power-on failed for %s: %d (done %#x)\n", genpd->name, ret, val);
 	scpsys_clk_disable(scpd->lp_clk, MAX_CLKS);
 err_lp_clk:
 	dev_err(scp->dev, "Failed to enable lp clk %s(%d)\n", genpd->name, ret);
@@ -1519,91 +1535,22 @@ err_lp_clk:
 	return ret;
 }
 
-static int mtk_mminfra_hwv_is_enable_done(struct scp_domain *scpd)
-{
-	u32 val = 0, mask = 0;
-
-	if (mmproc_sspm_vote_sync_bits_support)
-		mask = VCP_READY_STA | MMINFRA_DONE_STA | VCP_VOTE_READY_STA;
-	else
-		mask = VCP_READY_STA | MMINFRA_DONE_STA;
-
-	regmap_read(scpd->hwv_regmap, scpd->data->hwv_done_ofs, &val);
-
-	if (val == mask)
-		return 1;
-
-	return 0;
-}
-
 int mt6989_scpsys_mminfra_hwv_power_ctrl(struct scp_domain *scpd, struct regmap *regmap,
 			 struct device *dev, const char *name, bool onoff)
 {
-	u32 vote_ofs;
-	u32 vote_sta;
-	u32 vote_msk;
-	u32 vote_ack;
-	u32 val = 0, val2 = 0;
-	int ret = 0;
-	int tmp = 0;
-	int i = 0;
+	int ret;
 
-	/* wait until vcp is ready, check 0x1c00091c[1] = 1 */
 	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_WAIT_VCP)) {
 		ret = scpsys_wait_vcp_ready(scpd);
-		if (ret < 0)
-			goto err_vcp_ready;
-	}
-
-	val = BIT(scpd->data->hwv_shift);
-	vote_msk = BIT(scpd->data->hwv_shift);
-	vote_sta = scpd->data->hwv_ofs;
-	if (onoff) {
-		vote_ofs = scpd->data->hwv_set_ofs;
-		vote_ack = BIT(scpd->data->hwv_shift);
-	} else {
-		vote_ofs = scpd->data->hwv_clr_ofs;
-		vote_ack = 0x0;
-	}
-
-	/* write twice to prevent clk idle */
-	regmap_write(regmap, vote_ofs, vote_msk);
-
-	do {
-		regmap_write(regmap, vote_ofs, vote_msk);
-		regmap_read(regmap, vote_sta, &val);
-		if ((val & vote_msk) == vote_ack)
-			break;
-
-		if (i > MTK_POLL_HWV_PREPARE_CNT) {
-			ret = -ETIMEDOUT;
-			goto err_hwv_vote;
+		if (ret < 0) {
+			dev_err(dev, "VCP not ready for %s: %d\n", name, ret);
+			return ret;
 		}
-
-		udelay(MTK_POLL_HWV_PREPARE_US);
-		i++;
-	} while (1);
-
-	if (onoff) {
-		tmp = 0;
-		/* wait until VOTER_ACK = 1 */
-		ret = readx_poll_timeout_atomic(mtk_mminfra_hwv_is_enable_done, scpd, tmp, tmp > 0,
-				MTK_POLL_DELAY_US, MTK_POLL_300MS_TIMEOUT);
-		if (ret < 0)
-			goto err_hwv_done;
 	}
 
-	return 0;
-
-err_vcp_ready:
-	regmap_read(regmap, scpd->data->hwv_done_ofs, &val2);
-	dev_err(dev, "Failed to vcp ready timeout %s(%d)\n", name, val2);
-err_hwv_done:
-	regmap_read(regmap, scpd->data->hwv_done_ofs, &val2);
-	dev_err(dev, "Failed to hwv done timeout %s(%d)\n", name, val2);
-err_hwv_vote:
-	dev_err(dev, "Failed to hwv vote timeout %s(%d %x)\n", name, ret, val);
-
+	ret = scpsys_hwv_vote(scpd, regmap, BIT(scpd->data->hwv_shift), onoff);
+	if (ret)
+		dev_err(dev, "HWV vote failed for %s: %d\n", name, ret);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mt6989_scpsys_mminfra_hwv_power_ctrl);

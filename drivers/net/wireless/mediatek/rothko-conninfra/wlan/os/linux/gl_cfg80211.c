@@ -861,7 +861,7 @@ int mtk_cfg80211_get_station(struct wiphy *wiphy,
 #define TEMP_LOG_TEMPLATE \
 	"link speed=%u/%u, bw=%u/%u, rssi=%d, BSSID:[" MACSTR "], idx=%u," \
 	"TxFail=%u, TxTimeOut=%u, TxOK=%u, RxOK=%u, FcsErr=%u\n"
-			DBGLOG(REQ, INFO,
+			DBGLOG(REQ, TRACE,
 				TEMP_LOG_TEMPLATE,
 				sinfo->txrate.legacy, sinfo->rxrate.legacy,
 				sinfo->txrate.bw, sinfo->rxrate.bw,
@@ -1038,7 +1038,7 @@ int mtk_cfg80211_get_station(struct wiphy *wiphy,
 			       "link speed=%u, rssi=%d, unable to get sta statistics: status=%u\n",
 			       sinfo->txrate.legacy, sinfo->signal, rStatus);
 		} else {
-			DBGLOG(REQ, INFO,
+			DBGLOG(REQ, TRACE,
 			       "link speed=%u, rssi=%d, BSSID=[" MACSTR
 			       "], TxFailCount=%d, LifeTimeOut=%d\n",
 			       sinfo->txrate.legacy, sinfo->signal,

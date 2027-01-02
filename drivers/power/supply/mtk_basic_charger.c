@@ -138,7 +138,7 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 	struct charger_data *pdata, *pdata2, *pdata_dvchg, *pdata_dvchg2;
 	bool is_basic = false;
 	u32 ichg1_min = 0, aicr1_min = 0;
-	int ret;
+	int ret, policy_ua;
 
 	select_cv(info);
 
@@ -271,24 +271,28 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 
 	sc_select_charging_current(info, pdata);
 
-	{
-		int stock_ua = rothko_pd_cp_stock_buck_limit_ua(info);
+	if (is_basic && pdata->input_current_limit_by_aicl != -1 &&
+	    !info->charger_unlimited && !info->disable_aicl)
+		pdata->input_current_limit = min(pdata->input_current_limit,
+						 pdata->input_current_limit_by_aicl);
 
-		if (stock_ua >= 0 && stock_ua < pdata->charging_current_limit)
-			pdata->charging_current_limit = stock_ua;
-	}
-
+done:
+	/* Special modes also obey the thermal and buck policy ceilings. */
 	if (pdata->thermal_charging_current_limit != -1) {
-		if (pdata->thermal_charging_current_limit <=
-			pdata->charging_current_limit) {
-			pdata->charging_current_limit =
-					pdata->thermal_charging_current_limit;
-			info->setting.charging_current_limit1 =
-					pdata->thermal_charging_current_limit;
-		}
+		info->setting.charging_current_limit1 = pdata->thermal_charging_current_limit;
+		if (pdata->thermal_charging_current_limit < pdata->charging_current_limit)
+			pdata->charging_current_limit = pdata->thermal_charging_current_limit;
 		pdata->thermal_throttle_record = true;
-	} else
+	} else {
 		info->setting.charging_current_limit1 = info->sc.sc_ibat;
+	}
+	/* Keep the buck and the selected PD algorithm on the same FCC ceiling. */
+	policy_ua = rothko_pd_cp_stock_buck_limit_ua(info);
+	if (policy_ua >= 0 && (info->setting.charging_current_limit1 < 0 ||
+			       policy_ua < info->setting.charging_current_limit1))
+		info->setting.charging_current_limit1 = policy_ua;
+	if (policy_ua >= 0 && policy_ua < pdata->charging_current_limit)
+		pdata->charging_current_limit = policy_ua;
 
 	if (pdata->thermal_input_current_limit != -1) {
 		if (pdata->thermal_input_current_limit <= pdata->input_current_limit)
@@ -299,39 +303,25 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 		info->setting.input_current_limit1 = -1;
 
 	if (pdata2->thermal_charging_current_limit != -1) {
+		info->setting.charging_current_limit2 = pdata2->thermal_charging_current_limit;
 		if (pdata2->thermal_charging_current_limit <=
-			pdata2->charging_current_limit) {
+			pdata2->charging_current_limit)
 			pdata2->charging_current_limit =
 					pdata2->thermal_charging_current_limit;
-			info->setting.charging_current_limit2 =
-					pdata2->charging_current_limit;
-		}
 	} else
 		info->setting.charging_current_limit2 = info->sc.sc_ibat;
 
 	if (pdata2->thermal_input_current_limit != -1) {
+		info->setting.input_current_limit2 = pdata2->thermal_input_current_limit;
 		if (pdata2->thermal_input_current_limit <=
-			pdata2->input_current_limit) {
+			pdata2->input_current_limit)
 			pdata2->input_current_limit =
 					pdata2->thermal_input_current_limit;
-			info->setting.input_current_limit2 =
-					pdata2->input_current_limit;
-		}
 	} else
 		info->setting.input_current_limit2 = -1;
 
-	if (is_basic == true && pdata->input_current_limit_by_aicl != -1
-		&& !info->charger_unlimited
-		&& !info->disable_aicl) {
-		if (pdata->input_current_limit_by_aicl <
-		    pdata->input_current_limit)
-			pdata->input_current_limit =
-					pdata->input_current_limit_by_aicl;
-	}
 	info->setting.input_current_limit_dvchg1 =
 		pdata_dvchg->thermal_input_current_limit;
-
-done:
 
 	ret = charger_dev_get_min_charging_current(info->chg1_dev, &ichg1_min);
 	if (ret != -EOPNOTSUPP && pdata->charging_current_limit < ichg1_min) {
@@ -350,6 +340,9 @@ done:
 			pdata->input_current_limit, aicr1_min);
 		is_basic = true;
 	}
+	if (!pdata->charging_current_limit || !pdata->input_current_limit)
+		is_basic = true;
+
 	/* For TC_018, pleasae don't modify the format */
 	chr_err("m:%d chg1:%d,%d,%d,%d chg2:%d,%d,%d,%d dvchg1:%d sc:%d %d %d type:%d:%d usb_unlimited:%d usbif:%d usbsm:%d aicl:%d atm:%d bm:%d b:%d\n",
 		info->config,
@@ -471,13 +464,22 @@ static int do_algorithm(struct mtk_charger *info)
 				}
 				break;
 			} else if (ret == ALG_READY || ret == ALG_RUNNING) {
-				is_basic = false;
 				if (info->alg_new_arbitration && !info->alg_unchangeable &&
 					(lst_rnd_alg_idx > -1)) {
 					if (lst_rnd_alg_idx != i && lst_rnd_alg_idx < MAX_ALG_NO)
 						chg_alg_stop_algo(info->alg[lst_rnd_alg_idx]);
 				}
-				chg_alg_start_algo(alg);
+				ret = chg_alg_start_algo(alg);
+				/* PE/PE2 return zero on success, also the value of ALG_INIT_FAIL. */
+				if (ret != ALG_RUNNING &&
+				    (ret || chg_alg_is_algo_running(alg) <= 0)) {
+					chr_err("%s: %s start failed (%d), using Basic\n",
+						__func__, dev_name(&alg->dev), ret);
+					if (chg_alg_is_algo_running(alg) > 0)
+						chg_alg_stop_algo(alg);
+					break;
+				}
+				is_basic = false;
 				info->lst_rnd_alg_idx = i;
 				break;
 			} else {

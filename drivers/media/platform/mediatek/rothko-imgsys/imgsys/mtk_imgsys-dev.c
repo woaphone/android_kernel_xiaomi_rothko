@@ -78,8 +78,19 @@ int mtk_imgsys_pipe_init(struct mtk_imgsys_dev *imgsys_dev,
 		return -ENOMEM;
 
 	for (i = 0; i < nodes_num; i++) {
-		pipe->nodes[i].desc = &pipe->desc->queue_descs[i];
-		pipe->nodes[i].flags = pipe->nodes[i].desc->flags;
+		struct mtk_imgsys_video_device_desc *desc = &setting->queue_descs[i];
+
+		if (!desc->fmts || desc->num_fmts <= 0) {
+			dev_err(imgsys_dev->dev, "no formats for queue %u\n", i);
+			ret = -EINVAL;
+			goto err_destroy_pipe_lock;
+		}
+		/* V4L2 format negotiation also indexes the merged queue directly. */
+		if (desc->default_fmt_idx < 0 || desc->default_fmt_idx >= desc->num_fmts)
+			desc->default_fmt_idx = 0;
+
+		pipe->nodes[i].desc = desc;
+		pipe->nodes[i].flags = desc->flags;
 		spin_lock_init(&pipe->nodes[i].buf_list_lock);
 		INIT_LIST_HEAD(&pipe->nodes[i].buf_list);
 
@@ -510,14 +521,6 @@ void mtk_imgsys_pipe_load_default_fmt(struct mtk_imgsys_pipe *pipe,
 				   struct v4l2_format *fmt)
 {
 	int idx = node->desc->default_fmt_idx;
-
-	if (idx >= node->desc->num_fmts) {
-		dev_info(pipe->imgsys_dev->dev,
-			"%s:%s: invalid idx(%d), must < num_fmts(%d)\n",
-			__func__, node->desc->name, idx, node->desc->num_fmts);
-
-		idx = 0;
-	}
 
 	fmt->type = node->desc->buf_type;
 	if (mtk_imgsys_buf_is_meta(node->desc->buf_type)) {

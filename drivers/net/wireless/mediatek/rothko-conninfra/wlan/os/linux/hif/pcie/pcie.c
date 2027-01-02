@@ -471,6 +471,7 @@ void mtk_pci_enable_irq(struct GLUE_INFO *prGlueInfo)
 	struct BUS_INFO *prBusInfo;
 	struct pcie_msi_info *prMsiInfo;
 	struct pcie_msi_layout *prMsiLayout;
+	unsigned long pending;
 	int i;
 
 	prAdapter = prGlueInfo->prAdapter;
@@ -484,7 +485,9 @@ void mtk_pci_enable_irq(struct GLUE_INFO *prGlueInfo)
 		return;
 	}
 
-	for (i = 0; i < prMsiInfo->u4MsiNum; i++) {
+	/* An IRQ arriving during unmask belongs to the next RX pass. */
+	pending = READ_ONCE(prMsiInfo->ulEnBits);
+	for_each_set_bit(i, &pending, prMsiInfo->u4MsiNum) {
 		prMsiLayout = &prMsiInfo->prMsiLayout[i];
 		if (prMsiLayout->type != AP_INT)
 			continue;
@@ -1585,6 +1588,25 @@ int mtk_pci_resume(struct pci_dev *pdev)
 #endif
 }
 
+#if IS_ENABLED(CFG_MTK_WIFI_PCIE_SUPPORT)
+/* Caller holds SPIN_LOCK_PCIE_VOTE. Each set bit vetoes HW mode. */
+static int mtk_pci_apply_hw_vote(struct ADAPTER *prAdapter, bool suspend_late)
+{
+	bool enable = !prAdapter->prGlueInfo->rHifInfo.u4VoteState;
+	int ret;
+
+	/* Defer the enable vote until suspend_late has drained HIF users. */
+	if (enable && !suspend_late &&
+	    KAL_TEST_BIT(SUSPEND_FLAG_CLEAR_WHEN_RESUME, prAdapter->ulSuspendFlag))
+		return 0;
+
+	ret = mtk_pcie_hw_control_vote(0, enable, 1);
+	if (ret)
+		WRITE_ONCE(fgIsBusAccessFailed, TRUE);
+	return ret;
+}
+#endif
+
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && CFG_DEVICE_SUSPEND_BY_MOBILE
 static int mtk_pci_pm_prepare(struct device *dev)
 {
@@ -1605,24 +1627,29 @@ static void mtk_pci_hif_resume(struct device *dev)
 {
 	struct GLUE_INFO *prGlueInfo = g_prGlueInfo;
 	struct GL_HIF_INFO *prHifInfo;
+#if CFG_SUPPORT_RX_WORK
+	bool rx_pending;
+#endif
 
 	if (!prGlueInfo || prGlueInfo->rHifInfo.pdev != to_pci_dev(dev))
 		return;
 
 	prHifInfo = &prGlueInfo->rHifInfo;
-	/* complete may follow resume_early after workers have already restarted. */
+	/* complete may follow resume after workers have already restarted. */
 	if (!READ_ONCE(prHifInfo->fgPciSuspending))
 		return;
 	down_write(&prHifInfo->rPciSuspendLock);
 	WRITE_ONCE(prHifInfo->fgPciSuspending, false);
+#if CFG_SUPPORT_RX_WORK
+	/* A parked count already covers the ring. Only 0 -> 1 queues work. */
+	rx_pending = xchg(&prHifInfo->fgRxPendingOnResume, false);
+	if (GLUE_GET_REF_CNT(prGlueInfo->u4RxTaskScheduleCnt))
+		kalRxWorkSchedule(prGlueInfo);
+	else if (rx_pending)
+		kalRxTaskSchedule(prGlueInfo);
+#endif
 	up_write(&prHifInfo->rPciSuspendLock);
 	wake_up_interruptible(&prGlueInfo->waitq_hif);
-#if CFG_SUPPORT_RX_WORK
-	if (xchg(&prHifInfo->fgRxPendingOnResume, false))
-		kalRxTaskSchedule(prGlueInfo);
-	else if (GLUE_GET_REF_CNT(prGlueInfo->u4RxTaskScheduleCnt))
-		kalRxWorkSchedule(prGlueInfo);
-#endif
 }
 
 static int mtk_pci_pm_suspend_late(struct device *dev)
@@ -1645,8 +1672,8 @@ static int mtk_pci_pm_suspend_late(struct device *dev)
 
 	/* Readers have finished both their MMIO and FW-own release paths. */
 	KAL_HIF_OWN_LOCK(prAdapter);
-	if (GLUE_GET_REF_CNT(prAdapter->u4PwrCtrlBlockCnt) ||
-	    prHifInfo->fgPciOwnPending) {
+	if (READ_ONCE(fgIsBusAccessFailed) || prHifInfo->fgPciOwnPending ||
+	    GLUE_GET_REF_CNT(prAdapter->u4PwrCtrlBlockCnt)) {
 		ret = -EBUSY;
 	} else if (!prAdapter->fgIsFwOwn) {
 		/* Balance the existing FW-own routine's release reference. */
@@ -1658,12 +1685,22 @@ static int mtk_pci_pm_suspend_late(struct device *dev)
 	if (fgReleaseOwn)
 		halSetFWOwn(prAdapter, FALSE);
 
-	if (!prAdapter->fgIsFwOwn || fgIsBusAccessFailed)
+	KAL_HIF_OWN_LOCK(prAdapter);
+	if (!prAdapter->fgIsFwOwn || READ_ONCE(fgIsBusAccessFailed) ||
+	    prHifInfo->fgPciOwnPending || GLUE_GET_REF_CNT(prAdapter->u4PwrCtrlBlockCnt))
 		ret = -EBUSY;
+#if IS_ENABLED(CFG_MTK_WIFI_PCIE_SUPPORT)
+	if (!ret) {
+		spin_lock_bh(&prGlueInfo->rSpinLock[SPIN_LOCK_PCIE_VOTE]);
+		ret = mtk_pci_apply_hw_vote(prAdapter, true);
+		spin_unlock_bh(&prGlueInfo->rSpinLock[SPIN_LOCK_PCIE_VOTE]);
+	}
+#endif
 
 	DBGLOG(HAL, INFO, "PCIe HIF suspend: fw_own=%u pending=%u refs=%u ret=%d\n",
 		prAdapter->fgIsFwOwn, prHifInfo->fgPciOwnPending,
 		prAdapter->u4PwrCtrlBlockCnt, ret);
+	KAL_HIF_OWN_UNLOCK(prAdapter);
 	up_write(&prHifInfo->rPciSuspendLock);
 	if (ret)
 		mtk_pci_hif_resume(dev);
@@ -2557,9 +2594,7 @@ void halPcieHwControlVote(
 	uint32_t u4WifiUser)
 {
 #if IS_ENABLED(CFG_MTK_WIFI_PCIE_SUPPORT)
-	uint8_t voteResult = TRUE;
-	int32_t u4VoteState = 0;
-	int32_t err = 0;
+	int err;
 
 	if (!prAdapter) {
 		DBGLOG(HAL, ERROR, "adapter null\n");
@@ -2590,26 +2625,7 @@ void halPcieHwControlVote(
 		enable, u4WifiUser,
 		prAdapter->prGlueInfo->rHifInfo.u4VoteState);
 
-	u4VoteState = prAdapter->prGlueInfo->rHifInfo.u4VoteState;
-
-	/* if all bits are 0's, means all vote to enable hw ctrl */
-	if (!u4VoteState)
-		voteResult = TRUE;
-	else
-		voteResult = FALSE;
-
-	/* vote to enable/disable hw mode */
-	/* Do not enable RC HW mode when prepare suspend */
-	if ((voteResult == TRUE &&
-		KAL_TEST_BIT(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
-			prAdapter->ulSuspendFlag))) {
-		DBGLOG(HAL, WARN,
-			"Skip voting for HW mode during suspend.\n");
-	} else {
-		err = mtk_pcie_hw_control_vote(0, voteResult, 1);
-		if (err)
-			WRITE_ONCE(fgIsBusAccessFailed, TRUE);
-	}
+	err = mtk_pci_apply_hw_vote(prAdapter, false);
 
 	spin_unlock_bh(
 		&prAdapter->prGlueInfo->rSpinLock[SPIN_LOCK_PCIE_VOTE]);
@@ -2814,7 +2830,7 @@ exit_dump:
 
 		DBGLOG(HAL, ERROR, "PCIe link status 0x%08X\n", u4Dump);
 
-		if ((u4Dump & BITS(0, 4) == 0x3) || (u4Dump & BIT(10))) {
+		if ((u4Dump & GENMASK(4, 0)) == 0x3 || (u4Dump & BIT(10))) {
 			DBGLOG(HAL, ERROR, "PCIe SDES detected\n");
 
 			fgIsBusAccessFailed = TRUE;
@@ -2850,7 +2866,7 @@ void glBusFuncOff(void)
 
 	DBGLOG(HAL, ERROR, "PCIe link status 0x%08X\n", u4Dump);
 
-	if ((u4Dump & BITS(0, 4) == 0x3) || (u4Dump & BIT(10))) {
+	if ((u4Dump & GENMASK(4, 0)) == 0x3 || (u4Dump & BIT(10))) {
 		DBGLOG(HAL, ERROR, "PCIe SDES detected\n");
 
 		fgIsBusAccessFailed = TRUE;

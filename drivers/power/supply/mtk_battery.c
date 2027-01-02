@@ -914,6 +914,8 @@ static int battery_bms_get_property(enum power_supply_property psp,
 	return ret;
 }
 
+static int read_tbat(struct mtk_battery *gm, bool update, int *temp);
+
 static int battery_psy_get_property(struct power_supply *psy,
 	enum power_supply_property psp,
 	union power_supply_propval *val)
@@ -1066,14 +1068,17 @@ static int battery_psy_get_property(struct power_supply *psy,
 			return battery_bms_get_property(psp, val);
 #ifdef OPLUS_FEATURE_CHG_BASIC
 		if (use_more_precise_NTC_table) {
-			force_get_tbat(gm, true);
+			ret = read_tbat(gm, true, &val->intval);
+			if (ret)
+				return ret;
 			val->intval = oplus_gm->tbat_precise;
-		} else {
-			val->intval = force_get_tbat(gm, false) * 10;
+			break;
 		}
-#else
-		val->intval = force_get_tbat(gm, false) * 10;
 #endif
+		ret = read_tbat(gm, false, &val->intval);
+		if (ret)
+			return ret;
+		val->intval *= 10;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
 		if (battery_uses_bms(gm)) {
@@ -1290,7 +1295,8 @@ static void mtk_battery_external_power_changed(struct power_supply *psy)
 				if (!IS_ERR_OR_NULL(dv2_chg_psy)) {
 					ret = power_supply_get_property(dv2_chg_psy,
 						POWER_SUPPLY_PROP_ONLINE, &online);
-					if (online.intval) {
+					power_supply_put(dv2_chg_psy);
+					if (!ret && online.intval) {
 						bs_data->bat_status =
 							POWER_SUPPLY_STATUS_CHARGING;
 						status.intval =
@@ -1765,9 +1771,9 @@ static int volttotemp(struct mtk_battery *gm, int dwVolt, int volt_cali)
 	return sbattmp;
 }
 
-int force_get_tbat_internal(struct mtk_battery *gm)
+static int read_tbat_internal(struct mtk_battery *gm, int *temp)
 {
-	int bat_temperature_volt = 2;
+	int bat_temperature_volt;
 	int bat_temperature_val = 0;
 	static int pre_bat_temperature_val = -1;
 	int fg_r_value = 0;
@@ -1792,7 +1798,7 @@ int force_get_tbat_internal(struct mtk_battery *gm)
 		ret = gauge_get_property(GAUGE_PROP_BATTERY_TEMPERATURE_ADC,
 			&bat_temperature_volt);
 
-		if (ret == -EHOSTDOWN)
+		if (ret < 0)
 			return ret;
 
 		gm->baton = bat_temperature_volt;
@@ -1928,38 +1934,43 @@ int force_get_tbat_internal(struct mtk_battery *gm)
 		bat_temperature_val = pre_bat_temperature_val;
 	}
 
-	return bat_temperature_val;
+	*temp = bat_temperature_val;
+	return 0;
+}
+
+int force_get_tbat_internal(struct mtk_battery *gm)
+{
+	int temp, ret;
+
+	ret = read_tbat_internal(gm, &temp);
+	return ret ? ret : temp;
 }
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
 #define TEMP_25 250
 #endif
 
-int force_get_tbat(struct mtk_battery *gm, bool update)
+/* Keep valid sub-zero temperatures separate from gauge errors. */
+static int read_tbat(struct mtk_battery *gm, bool update, int *temp)
 {
-	struct property_control *prop_control;
+	struct property_control *prop_control = &gm->prop_control;
 	int prop_map = CONTROL_GAUGE_PROP_BATTERY_TEMPERATURE_ADC;
-	ktime_t ctime = 0, dtime = 0, diff = 0;
-	int bat_temperature_val = 0;
+	ktime_t now;
+	int ret;
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
-	int borad_temp = 0;
-	if (prj_is_subboard_temp_support()) {
-		if (oplus_chg_get_voocphy_support()) {
-			borad_temp = oplus_force_get_subboard_temp() / 10;
-			return borad_temp;
-		}
+	if (prj_is_subboard_temp_support() && oplus_chg_get_voocphy_support()) {
+		*temp = oplus_force_get_subboard_temp() / 10;
+		return 0;
 	}
 #endif
-
-	prop_control = &gm->prop_control;
 
 	if (gm->is_probe_done == false) {
 #ifdef OPLUS_FEATURE_CHG_BASIC
 		gm->tbat_precise = TEMP_25;
 #endif
-		gm->cur_bat_temp = 25;
-		return 25;
+		*temp = gm->cur_bat_temp = 25;
+		return 0;
 	}
 
 	if (gm->fixed_bat_tmp != 0xffff) {
@@ -1967,39 +1978,38 @@ int force_get_tbat(struct mtk_battery *gm, bool update)
 #ifdef OPLUS_FEATURE_CHG_BASIC
 		gm->tbat_precise = gm->fixed_bat_tmp * BAT_NTC_TEMP_COEFFICIENT;
 #endif
-		return gm->fixed_bat_tmp;
+		*temp = gm->fixed_bat_tmp;
+		return 0;
 	}
 
-	if (update == true || gm->no_prop_timeout_control) {
-		bat_temperature_val = force_get_tbat_internal(gm);
-		prop_control->val[prop_map] = bat_temperature_val;
-		prop_control->last_prop_update_time[prop_map] = ktime_get_boottime();
-	} else {
-		ctime = ktime_get_boottime();
-		dtime = ktime_sub(ctime, prop_control->last_prop_update_time[prop_map]);
-		diff = ktime_to_ms(dtime);
-		prop_control->binder_counter += 1;
-
-		if (diff > prop_control->diff_time_th[prop_map]) {
-			bat_temperature_val = force_get_tbat_internal(gm);
-			prop_control->val[prop_map] = bat_temperature_val;
-			prop_control->last_prop_update_time[prop_map] = ctime;
-		} else {
-			bat_temperature_val = prop_control->val[prop_map];
+	if (!update && !gm->no_prop_timeout_control) {
+		now = ktime_get_boottime();
+		prop_control->binder_counter++;
+		if (prop_control->last_prop_update_time[prop_map] &&
+		    ktime_ms_delta(now, prop_control->last_prop_update_time[prop_map]) <=
+		    prop_control->diff_time_th[prop_map]) {
+			*temp = gm->cur_bat_temp = prop_control->val[prop_map];
+			return 0;
 		}
 	}
 
-	if (bat_temperature_val == -EHOSTDOWN) {
-#ifdef OPLUS_FEATURE_CHG_BASIC
-		gm->tbat_precise = gm->cur_bat_temp * BAT_NTC_TEMP_COEFFICIENT;
-#endif
+	ret = read_tbat_internal(gm, temp);
+	if (ret)
+		return ret;
+	prop_control->val[prop_map] = *temp;
+	prop_control->last_prop_update_time[prop_map] = ktime_get_boottime();
+	gm->cur_bat_temp = *temp;
+	return 0;
+}
+
+int force_get_tbat(struct mtk_battery *gm, bool update)
+{
+	int temp;
+
+	/* Temperature-only callers cannot distinguish errno from degrees C. */
+	if (read_tbat(gm, update, &temp))
 		return gm->cur_bat_temp;
-	}
-
-
-	gm->cur_bat_temp = bat_temperature_val;
-
-	return bat_temperature_val;
+	return temp;
 }
 
 /* ============================================================ */
@@ -4194,7 +4204,7 @@ static void fg_drv_update_hw_status(struct mtk_battery *gm)
 	int i, regmap_type;
 
 	prop_control = &gm->prop_control;
-	gm->tbat = force_get_tbat_internal(gm);
+	read_tbat_internal(gm, &gm->tbat);
 	fg_update_porp_control(prop_control);
 
 	bm_err("car[%d,%ld,%ld,%ld,%ld] tmp:%d soc:%d uisoc:%d vbat:%d ibat:%d baton:%d algo:%d gm3:%d %d %d %d %d %d, get_prop:%d %lld %d %d %d %lld %ld %lld, boot:%d, bob:%d,%d\n",

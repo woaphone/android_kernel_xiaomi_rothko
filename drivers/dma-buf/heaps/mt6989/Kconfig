@@ -2,6 +2,7 @@
 config DEVICE_MODULES_DMABUF_HEAPS_SYSTEM
     tristate "MT6989 DMA-BUF system and multimedia heaps"
     depends on DMABUF_HEAPS
+    depends on DMABUF_HEAPS_SYSTEM = n
 
 config DEVICE_MODULES_DMABUF_HEAPS_REFILL
     tristate "MT6989 DMA-BUF heap refill"

@@ -786,8 +786,6 @@ void mtk_smmu_end_latency_monitor(struct device *dev,
 void mtk_smmu_dump_outstanding_monitor(struct device *dev);
 void mtk_smmu_dump_io_interface_signals(struct device *dev);
 void mtk_smmu_dump_dcm_en(struct device *dev);
-int mtk_smmu_register_pmu_device(struct smmuv3_pmu_device *pmu_device);
-void mtk_smmu_unregister_pmu_device(struct smmuv3_pmu_device *pmu_device);
 #else
 static inline void mtk_smmu_reg_dump(enum mtk_smmu_type type,
 				     struct device *master_dev,
@@ -841,14 +839,19 @@ static inline void mtk_smmu_dump_io_interface_signals(struct device *dev)
 static inline void mtk_smmu_dump_dcm_en(struct device *dev)
 {
 }
+#endif /* CONFIG_DEVICE_MODULES_ARM_SMMU_V3 && CONFIG_MTK_IOMMU_DEBUG */
 
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMMU_V3_PMU)
+int mtk_smmu_register_pmu_device(struct smmuv3_pmu_device *pmu_device);
+void mtk_smmu_unregister_pmu_device(struct smmuv3_pmu_device *pmu_device);
+#else
 static inline int mtk_smmu_register_pmu_device(struct smmuv3_pmu_device *pmu_device)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static inline void mtk_smmu_unregister_pmu_device(struct smmuv3_pmu_device *pmu_device)
 {
 }
-#endif /* CONFIG_DEVICE_MODULES_ARM_SMMU_V3 */
+#endif /* CONFIG_DEVICE_MODULES_MTK_SMMU_V3_PMU */
 #endif /* _MTK_SMMU_V3_H_ */
