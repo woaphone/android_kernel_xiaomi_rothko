@@ -2966,6 +2966,7 @@ static void charger_status_check(struct mtk_charger *info)
 			if (status.intval == POWER_SUPPLY_STATUS_NOT_CHARGING)
 				charging = false;
 		}
+		power_supply_put(chg_psy);
 	}
 	if (charging != info->is_charging)
 		power_supply_changed(info->psy1);

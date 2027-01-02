@@ -2191,10 +2191,6 @@ static int goodix_berlin_suspend(struct device *dev)
 
 	mutex_lock(&cd->cmd_lock);
 	cd->system_suspended = true;
-	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE && cd->panel_blank &&
-	    cd->panel_sleeping && !goodix_berlin_wants_gesture_mask(cd))
-		goto out_unlock;
-
 	if (!cd->tui_active && !cd->gesture_armed && !cd->powered_off) {
 		/* The threaded handler takes cmd_lock and checks powered_off. */
 		if (!cd->panel_sleeping)
@@ -2205,7 +2201,6 @@ static int goodix_berlin_suspend(struct device *dev)
 		cd->panel_sleeping = false;
 		cd->powered_off = true;
 	}
-out_unlock:
 	mutex_unlock(&cd->cmd_lock);
 
 	return 0;

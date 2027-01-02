@@ -689,7 +689,9 @@ static int mhsp_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 
 	/* 6. Arm shallow-promotion hrtimer if prediction capped us below deepest */
 	if (predict_ns && (unsigned int)idx < st->deepest_state &&
-	    idx + 1 < drv->state_count) {
+	    idx + 1 < drv->state_count &&
+	    !dev->states_usage[idx + 1].disable &&
+	    drv->states[idx + 1].exit_latency_ns <= latency_req) {
 		u64 next_resi = (u64)drv->states[idx + 1].target_residency_ns;
 		u64 next_lim = (next_resi > MHSP_HTMR_MARGIN_NS) ?
 			       (next_resi - MHSP_HTMR_MARGIN_NS) : 0;

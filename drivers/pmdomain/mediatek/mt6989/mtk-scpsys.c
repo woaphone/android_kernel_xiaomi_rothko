@@ -1891,6 +1891,20 @@ struct scp *mt6989_init_scp(struct platform_device *pdev,
 		if (MTK_SCPD_CAPS(scpd, MTK_SCPD_IRQ_SAVE))
 			genpd->flags |= GENPD_FLAG_IRQ_SAFE;
 
+		/*
+		 * mtk-pm-domain-disable-unused is not built and state_synced
+		 * stays 0, so boot-on idle domains remain pinned by stay_on.
+		 * Release stay_on only for domains verified safe to power off
+		 * when idle; keep audio/adsp unchanged due to syscore usage.
+		 */
+		if (data->name &&
+		    (!strcmp(data->name, "pextp-mac1") ||
+		     !strcmp(data->name, "pextp-phy1") ||
+		     !strcmp(data->name, "ssrsys") ||
+		     !strcmp(data->name, "pextp-mac0") ||
+		     !strcmp(data->name, "pextp-phy0")))
+			genpd->flags |= GENPD_FLAG_NO_STAY_ON;
+
 		/* 6.18 OPP core passes the DT opp-level directly to genpd. */
 		if (of_count_phandle_with_args(pdev->dev.of_node,
 		    "operating-points-v2", NULL) > 0) {

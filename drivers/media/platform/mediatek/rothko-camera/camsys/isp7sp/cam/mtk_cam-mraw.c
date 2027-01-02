@@ -1464,7 +1464,7 @@ static int mtk_mraw_pm_resume(struct device *dev)
 	return 0;
 }
 
-static int mtk_mraw_suspend_pm_event(struct notifier_block *notifier,
+static int __maybe_unused mtk_mraw_suspend_pm_event(struct notifier_block *notifier,
 			unsigned long pm_event, void *unused)
 {
 	struct mtk_mraw_device *mraw_dev =
@@ -1635,15 +1635,10 @@ static int mtk_mraw_of_probe(struct platform_device *pdev,
 				(void *)mraw_dev, false);
 		}
 	}
-#ifdef CONFIG_PM_SLEEP
-	mraw_dev->notifier_blk.notifier_call = mtk_mraw_suspend_pm_event;
-	mraw_dev->notifier_blk.priority = 0;
-	ret = register_pm_notifier(&mraw_dev->notifier_blk);
-	if (ret) {
-		dev_info(dev, "Failed to register PM notifier");
-		return -ENODEV;
-	}
-#endif
+	/*
+	 * System sleep PM ops invoke mtk_mraw_pm_suspend/resume before
+	 * genpd_complete() queues domain power-off.
+	 */
 	return 0;
 }
 
@@ -1710,7 +1705,6 @@ static int mtk_mraw_probe(struct platform_device *pdev)
 	return ret;
 
 UNREGISTER_PM_NOTIFIER:
-	unregister_pm_notifier(&mraw_dev->notifier_blk);
 	return ret;
 }
 
@@ -1719,9 +1713,6 @@ static void mtk_mraw_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct mtk_mraw_device *mraw_dev = dev_get_drvdata(dev);
 
-#ifdef CONFIG_PM_SLEEP
-	unregister_pm_notifier(&mraw_dev->notifier_blk);
-#endif
 	pm_runtime_disable(dev);
 
 	mtk_cam_qos_remove(&mraw_dev->qos);
@@ -1777,6 +1768,7 @@ static int mtk_mraw_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops mtk_mraw_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(mtk_mraw_pm_suspend, mtk_mraw_pm_resume)
 	SET_RUNTIME_PM_OPS(mtk_mraw_runtime_suspend, mtk_mraw_runtime_resume,
 			   NULL)
 };

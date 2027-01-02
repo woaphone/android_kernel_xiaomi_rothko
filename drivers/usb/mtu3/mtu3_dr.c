@@ -381,9 +381,13 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 		mtu3_device_disable(mtu);
 		otg_sx->current_role = USB_ROLE_NONE;
 		ret = switch_port_to_off(ssusb);
-		pm_relax(ssusb->dev);
-		if (ret)
+		if (ret) {
+			dev_warn(ssusb->dev,
+				 "device port off incomplete (%d), keeping wakelock\n",
+				 ret);
 			goto out_put;
+		}
+		pm_relax(ssusb->dev);
 		break;
 	case USB_ROLE_NONE:
 		/* Retry an incomplete device power-off before another IP reset. */
@@ -391,6 +395,7 @@ static int ssusb_set_mode_v2(struct otg_switch_mtk *otg_sx, enum usb_role desire
 			ret = switch_port_to_off(ssusb);
 			if (ret)
 				goto out_put;
+			pm_relax(ssusb->dev);
 		}
 		break;
 	default:

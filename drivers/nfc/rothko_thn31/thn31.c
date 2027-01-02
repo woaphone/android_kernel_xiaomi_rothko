@@ -81,7 +81,7 @@ static irqreturn_t thn31_irq(int irq, void *data)
 	struct thn31 *nfc = data;
 
 	if (device_may_wakeup(&nfc->client->dev))
-		pm_wakeup_event(&nfc->client->dev, 2000);
+		pm_wakeup_event(&nfc->client->dev, 500);
 	/* The level stays high until we consume the pending frame. */
 	if (atomic_xchg(&nfc->armed, 0))
 		disable_irq_nosync(irq);

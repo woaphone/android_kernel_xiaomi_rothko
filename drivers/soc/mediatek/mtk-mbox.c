@@ -815,10 +815,12 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 		/*
 		 * MT6989 SCP mbox0..3 carry VOW/ACCDET, sensor notifications,
 		 * CONNSYS/errors and CCCI/CHRE respectively. All need wake
-		 * arming. The noirq PM notifications are send-only.
-		 * SAP has a separate command completion IRQ without wake setup.
+		 * arming. Keep IRQF_NO_SUSPEND only for VCP and SAP so their
+		 * disabled/internal IPC IRQs are not re-enabled as s2idle
+		 * wakeup aborts without conflicting with GPUEB enable_irq_wake().
 		 */
-		if (of_device_is_compatible(dev->of_node, "mediatek,sap"))
+		if (of_device_is_compatible(dev->of_node, "mediatek,vcp") ||
+		    of_device_is_compatible(dev->of_node, "mediatek,sap"))
 			irqflags |= IRQF_NO_SUSPEND;
 
 		ret = request_irq(minfo->irq_num, mtk_mbox_isr, irqflags,
