@@ -20,6 +20,9 @@
 #define MTK_WAIT_HWV_PREPARE_US		1
 #define MTK_WAIT_HWV_DONE_CNT		5000000
 #define MTK_WAIT_HWV_DONE_US		1
+/* Gate and mux handshakes run with the CCF enable lock held. */
+#define MTK_HWV_ATOMIC_PREPARE_CNT	500
+#define MTK_HWV_ATOMIC_DONE_CNT		1000
 #define MTK_WAIT_HWV_STA_CNT		100
 #define MTK_HWV_ID_OFS			(0x8)
 #define MTK_HWV_PREPARE_TMROUT		(200000)
@@ -370,6 +373,7 @@ extern int mt6989_hwv_pll_on(struct clk_hw *hw);
 extern void mt6989_hwv_pll_off(struct clk_hw *hw);
 extern bool mt6989_hwv_pll_is_on(struct clk_hw *hw);
 /* enable/disable mminfra pwr for mm hw voter */
+int mt6989_clk_hwv_prepare(struct clk_hw *hw);
 extern int mt6989_clk_mminfra_hwv_power_ctrl(bool onoff);
 extern int mt6989_clk_mminfra_hwv_power_ctrl_optional(bool onoff, u8 bit);
 int mt6989_clk_register_mminfra_hwv_data(const struct mtk_hwv_data *data,

@@ -8,12 +8,12 @@ static u64 rank_sizes[2] __ro_after_init;
 
 unsigned int mtk_emicen_get_rk_cnt(void)
 {
-	return rank_count;
+	return smp_load_acquire(&rank_count);
 }
 
 unsigned long long mtk_emicen_get_rk_size(unsigned int rk_id)
 {
-	return rk_id < rank_count ? rank_sizes[rk_id] : 0;
+	return rk_id < smp_load_acquire(&rank_count) ? rank_sizes[rk_id] : 0;
 }
 
 static int __init mt6989_emicen_init(void)
@@ -22,7 +22,10 @@ static int __init mt6989_emicen_init(void)
 	u32 count, rank;
 	int ret;
 
-	node = of_find_compatible_node(NULL, NULL, "mediatek,mt6877-emicen");
+	for_each_compatible_node(node, NULL, "mediatek,mt6877-emicen") {
+		if (of_device_is_available(node))
+			break;
+	}
 	if (!node)
 		return -ENODEV;
 
@@ -44,7 +47,7 @@ static int __init mt6989_emicen_init(void)
 			goto out;
 		}
 	}
-	rank_count = count;
+	smp_store_release(&rank_count, count);
 out:
 	of_node_put(node);
 	return ret;

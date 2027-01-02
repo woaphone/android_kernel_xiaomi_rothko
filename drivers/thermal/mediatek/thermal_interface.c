@@ -38,12 +38,12 @@
 #if IS_ENABLED(CONFIG_MTK_FPSGO_V3)
 #include "../../misc/mediatek/performance/fpsgo_v3/fstb/rothko_frs.h"
 #endif
-#if IS_ENABLED(CONFIG_LEDS_MTK_MODULE)
+#if IS_ENABLED(CONFIG_LEDS_MTK)
 #define CONFIG_LEDS_BRIGHTNESS_CHANGED
 #include <net/genetlink.h>
 #include <linux/netlink.h>
 #include <linux/socket.h>
-#include <leds-mtk.h>
+#include "../../gpu/drm/mediatek/mt6989/leds/leds-mtk.h"
 #endif
 #include <linux/rothko_hwid.h>
 
@@ -101,7 +101,9 @@ static struct genl_family scrn_gnl_family = {
 #endif
 
 #define CPU_SENSOR_NUM 10
-static int eas_previous_temp[CPU_SENSOR_NUM] = {25000};
+static int eas_previous_temp[CPU_SENSOR_NUM] = {
+	[0 ... CPU_SENSOR_NUM - 1] = 25000,
+};
 
 struct therm_intf_info {
 	int sw_ready;
@@ -161,7 +163,7 @@ static inline int genl_msg_prepare_usr_msg(u8 cmd, size_t size, pid_t pid, struc
 	return 0;
 }
 
-int scrn_genl_send_to_user(void *data, int len)
+static int scrn_genl_send_to_user(void *data, int len)
 {
 	struct sk_buff *skb;
 	size_t size;
@@ -213,7 +215,7 @@ int scrn_genl_send_to_user(void *data, int len)
 	return 0;
 }
 
-int scrn_genl_data_handler(struct sk_buff *skb, struct genl_info *info)
+static int scrn_genl_data_handler(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlmsghdr *nlhdr;
 	struct genlmsghdr *genlhdr;
@@ -265,7 +267,7 @@ static struct genl_ops scrn_gnl_ops_echo[] = {
 	},
 };
 
-int scrn_generic_netlink_init(void)
+static int scrn_generic_netlink_init(void)
 {
 	int state = 0;
 
@@ -283,14 +285,14 @@ int scrn_generic_netlink_init(void)
 	return 0;
 }
 
-void genetlink_exit(void)
+static __maybe_unused void genetlink_exit(void)
 {
 	genl_unregister_family(&scrn_gnl_family);
 	pr_info("generic netlink unregister.....\n");
 }
 
-int _backlight_changed_event(struct notifier_block *nb, unsigned long event,
-	void *v)
+static int _backlight_changed_event(struct notifier_block *nb, unsigned long event,
+				    void *v)
 {
 	struct led_conf_info *led_conf;
 	int ret = 0;

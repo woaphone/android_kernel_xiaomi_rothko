@@ -1357,13 +1357,19 @@ int get_nohz_timer_target(void)
 	struct sched_domain *sd;
 	const struct cpumask *hk_mask;
 	bool done = false;
+	bool paused = rothko_pause_active();
 
 	trace_android_rvh_get_nohz_timer_target(&cpu, &done);
-	if (done)
-		return cpu;
+	if (done) {
+		if (!paused || ((unsigned int)cpu < nr_cpu_ids && cpu_online(cpu) &&
+				housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE) &&
+				!rothko_cpu_paused(cpu)))
+			return cpu;
+		cpu = smp_processor_id();
+	}
 
 	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE) &&
-	    !rothko_cpu_paused(cpu)) {
+	    (!paused || !rothko_cpu_paused(cpu))) {
 		if (!idle_cpu(cpu))
 			return cpu;
 		default_cpu = cpu;
@@ -1377,7 +1383,7 @@ int get_nohz_timer_target(void)
 		for_each_cpu_and(i, sched_domain_span(sd), hk_mask) {
 			if (cpu == i)
 				continue;
-			if (rothko_cpu_paused(i))
+			if (paused && (rothko_cpu_paused(i) || !cpu_online(i)))
 				continue;
 
 			if (!idle_cpu(i))
@@ -1387,12 +1393,11 @@ int get_nohz_timer_target(void)
 
 	if (default_cpu == -1)
 		default_cpu = housekeeping_any_cpu(HK_TYPE_KERNEL_NOISE);
-	if (rothko_cpu_paused(default_cpu)) {
-		for_each_cpu(i, cpu_online_mask) {
-			if (!rothko_cpu_paused(i)) {
-				default_cpu = i;
-				break;
-			}
+	/* A paused housekeeper is still preferable to an isolated CPU. */
+	if (paused && rothko_cpu_paused(default_cpu)) {
+		for_each_cpu_and(i, cpu_online_mask, hk_mask) {
+			if (!rothko_cpu_paused(i))
+				return i;
 		}
 	}
 
@@ -2715,7 +2720,8 @@ static inline bool rq_has_pinned_tasks(struct rq *rq)
 
 /*
  * Per-CPU kthreads are allowed to run on !active && online CPUs, see
- * __set_cpus_allowed_ptr() and select_fallback_rq().
+ * __set_cpus_allowed_ptr() and select_fallback_rq(). Keep pause out of this
+ * hard eligibility check: it must never force affinity widening on hotplug.
  */
 static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 {
@@ -2731,9 +2737,6 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 
 	/* check for all cases */
 	trace_android_rvh_is_cpu_allowed(p, cpu, &allowed);
-
-	if (rothko_cpu_paused(cpu) && !is_per_cpu_kthread(p))
-		allowed = false;
 
 	/* Non kernel threads are not allowed during either online or offline. */
 	if (!(p->flags & PF_KTHREAD))
@@ -2752,6 +2755,18 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 
 	/* But are allowed during online. */
 	return cpu_online(cpu);
+}
+
+/* Keep the original legal target if no unpaused alternative is usable. */
+static inline int prefer_unpaused_cpu(struct task_struct *p, int cpu)
+{
+	if (rothko_cpu_paused(cpu)) {
+		int alt = rothko_sched_avoid_paused_cpu(p, cpu);
+
+		if (alt != cpu && is_cpu_allowed(p, alt))
+			return alt;
+	}
+	return cpu;
 }
 
 /*
@@ -2864,6 +2879,10 @@ struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
 {
 	/* Affinity changed (again). */
 	if (!is_cpu_allowed(p, dest_cpu))
+		return rq;
+
+	dest_cpu = prefer_unpaused_cpu(p, dest_cpu);
+	if (dest_cpu == cpu_of(rq))
 		return rq;
 
 	rq = move_queued_task(rq, rf, p, dest_cpu);
@@ -3418,7 +3437,7 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 	const struct cpumask *cpu_valid_mask = cpu_active_mask;
 	bool kthread = p->flags & PF_KTHREAD;
 	cpumask_t valid_nopaused;
-	unsigned int dest_cpu;
+	unsigned int dest_cpu, orig_cpu;
 	int ret = 0;
 
 	update_rq_clock(rq);
@@ -3435,17 +3454,6 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 		 * set_cpus_allowed_common() and actually reset p->cpus_ptr.
 		 */
 		cpu_valid_mask = cpu_online_mask;
-	}
-
-	if (!cpumask_empty(&__cpu_pause_mask)) {
-		cpumask_t valid_intersect;
-
-		cpumask_andnot(&valid_nopaused, cpu_valid_mask,
-			       &__cpu_pause_mask);
-		cpumask_and(&valid_intersect, &valid_nopaused,
-			    ctx->new_mask);
-		if (!cpumask_empty(&valid_intersect))
-			cpu_valid_mask = &valid_nopaused;
 	}
 
 	if (!kthread && !cpumask_subset(ctx->new_mask, cpu_allowed_mask)) {
@@ -3483,8 +3491,17 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 	 * for groups of tasks (ie. cpuset), so that load balancing is not
 	 * immediately required to distribute the tasks within their new mask.
 	 */
-	dest_cpu = cpumask_any_and_distribute(cpu_valid_mask, ctx->new_mask);
+	if (rothko_pause_active()) {
+		cpumask_andnot(&valid_nopaused, cpu_valid_mask, &__cpu_pause_mask);
+		if (cpumask_intersects(&valid_nopaused, ctx->new_mask))
+			cpu_valid_mask = &valid_nopaused;
+	}
+	orig_cpu = dest_cpu = cpumask_any_and_distribute(cpu_valid_mask, ctx->new_mask);
 	trace_android_rvh_set_cpus_allowed_by_task(cpu_valid_mask, ctx->new_mask, p, &dest_cpu);
+	if (dest_cpu != orig_cpu &&
+	    (dest_cpu >= nr_cpu_ids || !cpumask_test_cpu(dest_cpu, ctx->new_mask) ||
+	     !cpumask_test_cpu(dest_cpu, cpu_valid_mask)))
+		dest_cpu = orig_cpu;
 	if (dest_cpu >= nr_cpu_ids) {
 		ret = -EINVAL;
 		goto out;
@@ -3876,8 +3893,8 @@ int select_fallback_rq(int cpu, struct task_struct *p)
 	int dest_cpu = -1;
 
 	trace_android_rvh_select_fallback_rq(cpu, p, &dest_cpu);
-	if (dest_cpu >= 0)
-		return dest_cpu;
+	if ((unsigned int)dest_cpu < nr_cpu_ids && is_cpu_allowed(p, dest_cpu))
+		goto out;
 
 	/*
 	 * If the node that the CPU is on has been offlined, cpu_to_node()
@@ -3890,7 +3907,7 @@ int select_fallback_rq(int cpu, struct task_struct *p)
 		/* Look for allowed, online CPU in same node. */
 		for_each_cpu(dest_cpu, nodemask) {
 			if (is_cpu_allowed(p, dest_cpu))
-				return dest_cpu;
+				goto out;
 		}
 	}
 
@@ -3940,7 +3957,7 @@ out:
 		}
 	}
 
-	return dest_cpu;
+	return prefer_unpaused_cpu(p, dest_cpu);
 }
 EXPORT_SYMBOL_GPL(select_fallback_rq);
 
@@ -3970,9 +3987,9 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 	 *   not worry about this generic constraint ]
 	 */
 	if (unlikely(!is_cpu_allowed(p, cpu)))
-		cpu = select_fallback_rq(task_cpu(p), p);
+		return select_fallback_rq(task_cpu(p), p);
 
-	return cpu;
+	return prefer_unpaused_cpu(p, cpu);
 }
 
 void sched_set_stop_task(int cpu, struct task_struct *stop)
@@ -4624,6 +4641,8 @@ void sched_ttwu_pending(void *arg)
 	 */
 	WRITE_ONCE(rq->ttwu_pending, 0);
 	rq_unlock_irqrestore(rq, &rf);
+	if (rothko_cpu_paused(cpu_of(rq)))
+		rothko_sched_drain_pending(cpu_of(rq));
 }
 
 /*
@@ -4756,6 +4775,10 @@ static inline bool ttwu_queue_cond(struct task_struct *p, int cpu)
 static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 {
 	bool cond = false;
+
+	/* The on_cpu shortcut bypasses select_task_rq() entirely. */
+	if (rothko_cpu_paused(cpu))
+		return false;
 
 	trace_android_rvh_ttwu_cond(cpu, &cond);
 
@@ -6349,6 +6372,7 @@ void sched_exec(void)
 
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
+		dest_cpu = prefer_unpaused_cpu(p, dest_cpu);
 		if (dest_cpu == smp_processor_id())
 			return;
 
@@ -7234,7 +7258,7 @@ static bool try_steal_cookie(int this, int that)
 		if (p == src->core_pick || p == src->curr || p == src->donor)
 			goto next;
 
-		if (!is_cpu_allowed(p, this))
+		if (rothko_cpu_paused(this) || !is_cpu_allowed(p, this))
 			goto next;
 
 		if (p->core_occupation > dst->idle->core_occupation)
@@ -9019,9 +9043,11 @@ const char *preempt_model_str(void)
 				       brace ? "," : "");
 
 		if (IS_ENABLED(CONFIG_PREEMPT_DYNAMIC)) {
+			int mode = preempt_dynamic_mode;
+
 			seq_buf_printf(&s, "(%s)%s",
-				       preempt_dynamic_mode >= 0 ?
-				       preempt_modes[preempt_dynamic_mode] : "undef",
+				       (mode >= 0 && mode < (int)ARRAY_SIZE(preempt_modes)) ?
+				       preempt_modes[mode] : "undef",
 				       brace ? "}" : "");
 			return seq_buf_str(&s);
 		}
@@ -9641,6 +9667,7 @@ int sched_cpu_deactivate(unsigned int cpu)
 	nohz_balance_exit_idle(rq);
 
 	set_cpu_active(cpu, false);
+	rothko_sched_cpu_deactivate(cpu);
 
 	/*
 	 * From this point forward, this CPU will refuse to run any task that

@@ -37,6 +37,8 @@
 struct mtk_apu *g_apu_struct;
 uint32_t g_apu_log;
 
+extern void apu_put_init_power(struct mtk_apu *apu);
+
 static void *apu_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem)
 {
 	void *ptr = NULL;
@@ -107,11 +109,9 @@ static int __apu_run(struct rproc *rproc)
 	return 0;
 
 stop:
-	if (!hw_ops->stop) {
-		WARN_ON(1);
-		return -EINVAL;
-	}
-	hw_ops->stop(apu);
+	if (!WARN_ON(!hw_ops->stop))
+		hw_ops->stop(apu);
+	apu_put_init_power(apu);
 
 	return ret;
 }
@@ -549,6 +549,9 @@ static int apu_probe(struct platform_device *pdev)
 	ret = rproc_add(rproc);
 	if (ret < 0) {
 		dev_info(dev, "boot fail ret:%d\n", ret);
+		apu_put_init_power(apu);
+		if (hw_ops->exit)
+			hw_ops->exit(apu);
 		goto remove_apu_excep;
 	}
 

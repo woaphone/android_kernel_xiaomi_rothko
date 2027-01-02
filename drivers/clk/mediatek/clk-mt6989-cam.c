@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
 
 #include "clk-mt6989-mtk.h"
 #include "clk-mt6989-gate.h"
@@ -701,15 +702,90 @@ static const struct of_device_id of_match_clk_mt6989_cam[] = {
 };
 
 
+static bool cam_larb_owned_by_vcp(struct device_node *node, unsigned int pdck_id)
+{
+	struct device_node *scpsys __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "mediatek,mt6989-scpsys-hwv");
+	struct of_phandle_iterator it;
+	int ret;
+
+	if (!scpsys || !of_device_is_available(scpsys))
+		return false;
+
+	/* Match the provider as well as the PDCK ID shared by all six blocks. */
+	of_for_each_phandle(&it, ret, scpsys, "clocks", "#clock-cells", -1) {
+		if (it.node == node && it.cur_count == 1 && be32_to_cpup(it.cur) == pdck_id) {
+			of_node_put(it.node);
+			return true;
+		}
+	}
+	return false;
+}
+
+static int cam_register_larb_clks(struct platform_device *pdev, const struct mtk_clk_desc *desc)
+{
+	/* RAW and YUV tables start with LARBX (ID 0) and LARBX_PDCK (ID 3). */
+	const struct mtk_gate *larb = &desc->clks[0];
+	const struct mtk_gate *pdck_gate = &desc->clks[1];
+	struct device_node *node = pdev->dev.of_node;
+	struct clk_onecell_data *data;
+	struct clk *pdck;
+	int i, ret;
+
+	if (!cam_larb_owned_by_vcp(node, pdck_gate->id))
+		return mt6989_clk_simple_probe(pdev);
+
+	data = mt6989_alloc_clk_data(desc->num_clks);
+	if (!data)
+		return -ENOMEM;
+
+	/*
+	 * VCP owns shutdown of CG_STA bit 0. Prepopulate PDCK so gate
+	 * registration skips its independent disable and disable_unused ops.
+	 */
+	pdck = clk_register_fixed_factor(NULL, pdck_gate->name, larb->name,
+					 CLK_SET_RATE_PARENT, 1, 1);
+	if (IS_ERR(pdck)) {
+		ret = PTR_ERR(pdck);
+		goto free_data;
+	}
+	data->clks[pdck_gate->id] = pdck;
+
+	ret = mt6989_clk_register_gates(node, desc->clks, desc->num_clks, data);
+	if (!ret)
+		ret = of_clk_add_provider(node, of_clk_src_onecell_get, data);
+	if (!ret)
+		return 0;
+
+	clk_unregister_fixed_factor(pdck);
+	for (i = data->clk_num - 1; i >= 0; i--) {
+		struct mtk_clk_gate *cg;
+
+		if (i == pdck_gate->id || IS_ERR_OR_NULL(data->clks[i]))
+			continue;
+		cg = to_mtk_clk_gate(__clk_get_hw(data->clks[i]));
+		clk_unregister(data->clks[i]);
+		kfree(cg);
+	}
+free_data:
+	mt6989_free_clk_data(data);
+	return ret;
+}
+
 static int clk_mt6989_cam_grp_probe(struct platform_device *pdev)
 {
+	const struct mtk_clk_desc *desc = device_get_match_data(&pdev->dev);
 	int r;
 
 #if MT_CCF_BRINGUP
 	pr_notice("%s: %s init begin\n", __func__, pdev->name);
 #endif
 
-	r = mt6989_clk_simple_probe(pdev);
+	if (desc == &cam_ra_mcd || desc == &cam_rb_mcd || desc == &cam_rc_mcd ||
+	    desc == &cam_ya_mcd || desc == &cam_yb_mcd || desc == &cam_yc_mcd)
+		r = cam_register_larb_clks(pdev, desc);
+	else
+		r = mt6989_clk_simple_probe(pdev);
 	if (r)
 		dev_err(&pdev->dev,
 			"could not register clock provider: %s: %d\n",

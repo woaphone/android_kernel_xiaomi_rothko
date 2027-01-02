@@ -192,13 +192,13 @@ GED_ERROR ged_gpufreq_init(void)
 	g_mask_table = kcalloc(g_avail_mask_num,
 					sizeof(struct gpufreq_core_mask_info), GFP_KERNEL);
 
-	for (i = 0; i < g_avail_mask_num; i++)
-		*(g_mask_table + i) = *(core_mask_table + i);
-
 	if (!core_mask_table || !g_mask_table) {
 		GED_LOGE("%s: Failed to init core mask table", __func__);
-		return GED_OK;
+		return GED_ERROR_FAIL;
 	}
+
+	for (i = 0; i < g_avail_mask_num; i++)
+		*(g_mask_table + i) = *(core_mask_table + i);
 
 	for (i = 0; i < g_avail_mask_num; i++) {
 		GED_LOGD("[%02d*] MC0%d : 0x%llX",

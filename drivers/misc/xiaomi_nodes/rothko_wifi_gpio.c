@@ -4,11 +4,11 @@
  * Matches DT node "wlan,xiaomi_wifi_gpio" (GPIO 109 + 30ms debounce +
  * generic netlink family "wifi_sar" / multicast group "sar_event").
  */
-#include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/gpio.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
@@ -40,7 +40,10 @@ struct rothko_wifi_gpio {
 	int gpio;
 	int irq;
 	u32 debounce_ms;
-	atomic_t wake_cnt;
+	struct mutex debounce_lock;
+	u32 generation;
+	bool pending;
+	bool wake_held;
 	struct delayed_work debounce_work;
 };
 
@@ -122,26 +125,45 @@ static void wifi_gpio_debounce_work(struct work_struct *work)
 	struct rothko_wifi_gpio *wg = container_of(to_delayed_work(work),
 						   struct rothko_wifi_gpio,
 						   debounce_work);
+	u32 generation;
 	int val;
+
+	mutex_lock(&wg->debounce_lock);
+	/* A new IRQ may have requeued us before this invocation took the lock. */
+	if (!wg->pending || delayed_work_pending(&wg->debounce_work)) {
+		mutex_unlock(&wg->debounce_lock);
+		return;
+	}
+	generation = wg->generation;
+	wg->pending = false;
+	mutex_unlock(&wg->debounce_lock);
 
 	val = gpio_get_value_cansleep(wg->gpio);
 	(void)wifi_sar_send_status((u32)val);
 
-	if (atomic_dec_and_test(&wg->wake_cnt))
+	mutex_lock(&wg->debounce_lock);
+	if (generation == wg->generation && !wg->pending && wg->wake_held) {
 		pm_relax(wg->dev);
+		wg->wake_held = false;
+	}
+	mutex_unlock(&wg->debounce_lock);
 }
 
 static irqreturn_t wifi_gpio_irq_thread(int irq, void *data)
 {
 	struct rothko_wifi_gpio *wg = data;
 
-	if (atomic_inc_return(&wg->wake_cnt) == 1)
+	mutex_lock(&wg->debounce_lock);
+	wg->generation++;
+	wg->pending = true;
+	if (!wg->wake_held) {
 		pm_stay_awake(wg->dev);
-	else
-		atomic_set(&wg->wake_cnt, 1);
+		wg->wake_held = true;
+	}
 
 	mod_delayed_work(system_wq, &wg->debounce_work,
 			 msecs_to_jiffies(wg->debounce_ms));
+	mutex_unlock(&wg->debounce_lock);
 	return IRQ_HANDLED;
 }
 
@@ -178,11 +200,11 @@ static int rothko_wifi_gpio_probe(struct platform_device *pdev)
 	}
 
 	INIT_DELAYED_WORK(&wg->debounce_work, wifi_gpio_debounce_work);
-	atomic_set(&wg->wake_cnt, 0);
+	mutex_init(&wg->debounce_lock);
 
 	ret = devm_request_threaded_irq(dev, wg->irq, NULL, wifi_gpio_irq_thread,
 					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
-					IRQF_ONESHOT, "xiaomi_wifi_gpio", wg);
+					IRQF_ONESHOT | IRQF_NO_AUTOEN, "xiaomi_wifi_gpio", wg);
 	if (ret) {
 		dev_err(dev, "failed to request irq %d: %d\n", wg->irq, ret);
 		return ret;
@@ -198,6 +220,7 @@ static int rothko_wifi_gpio_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, wg);
 	WRITE_ONCE(g_wifi_gpio, wg);
+	enable_irq(wg->irq);
 	dev_info(dev, "xiaomi_wifi_gpio probed (gpio=%d irq=%d debounce=%ums)\n",
 		 wg->gpio, wg->irq, wg->debounce_ms);
 	return 0;
@@ -208,9 +231,15 @@ static void rothko_wifi_gpio_remove(struct platform_device *pdev)
 	struct rothko_wifi_gpio *wg = platform_get_drvdata(pdev);
 
 	WRITE_ONCE(g_wifi_gpio, NULL);
+	disable_irq(wg->irq);
 	cancel_delayed_work_sync(&wg->debounce_work);
-	if (atomic_xchg(&wg->wake_cnt, 0) > 0)
+	mutex_lock(&wg->debounce_lock);
+	wg->pending = false;
+	if (wg->wake_held) {
 		pm_relax(&pdev->dev);
+		wg->wake_held = false;
+	}
+	mutex_unlock(&wg->debounce_lock);
 	dev_pm_clear_wake_irq(&pdev->dev);
 	device_wakeup_disable(&pdev->dev);
 	device_set_wakeup_capable(&pdev->dev, false);

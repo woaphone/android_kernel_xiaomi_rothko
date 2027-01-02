@@ -511,6 +511,19 @@ struct pcie_msi_layout mt6639_pcie_msi_layout[] = {
 };
 #endif
 
+#if defined(_HIF_PCIE) && IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE)
+static void mt6639LowPowerOwnSet(struct ADAPTER *prAdapter, u_int8_t *pfgResult)
+{
+	struct BUS_INFO *prBusInfo = prAdapter->chip_info->bus_info;
+
+	/* The generic interrupt-mode callback discards the LPCTL write result. */
+	*pfgResult = kalDevRegWrite(prAdapter->prGlueInfo,
+		CONNAC3X_BN0_LPCTL_ADDR, PCIE_LPCR_HOST_SET_OWN);
+	if (*pfgResult && prBusInfo->hwControlVote)
+		prBusInfo->hwControlVote(prAdapter, TRUE, PCIE_VOTE_USER_DRVOWN);
+}
+#endif
+
 struct BUS_INFO mt6639_bus_info = {
 #if defined(_HIF_PCIE) || defined(_HIF_AXI)
 	.top_cfg_base = MT6639_TOP_CFG_BASE,
@@ -673,7 +686,11 @@ struct BUS_INFO mt6639_bus_info = {
 	/* null wfdmaManualPrefetch if want to disable manual mode */
 	.wfdmaManualPrefetch = mt6639WfdmaManualPrefetch,
 	.lowPowerOwnRead = asicConnac3xLowPowerOwnRead,
+#if defined(_HIF_PCIE) && IS_ENABLED(CFG_MTK_WIFI_DRV_OWN_INT_MODE)
+	.lowPowerOwnSet = mt6639LowPowerOwnSet,
+#else
 	.lowPowerOwnSet = asicConnac3xLowPowerOwnSet,
+#endif
 	.lowPowerOwnClear = asicConnac3xLowPowerOwnClear,
 	.wakeUpWiFi = asicWakeUpWiFi,
 	.processSoftwareInterrupt = asicConnac3xProcessSoftwareInterrupt,
@@ -2795,7 +2812,8 @@ static void mt6639_ccif_notify_utc_time_to_fw(struct ADAPTER *ad,
 	uint32_t sec,
 	uint32_t usec)
 {
-	ACQUIRE_POWER_CONTROL_FROM_PM(ad);
+	if (wlanAcquirePowerControl(ad) != WLAN_STATUS_SUCCESS)
+		return;
 	if (ad->fgIsFwOwn == TRUE)
 		goto exit;
 

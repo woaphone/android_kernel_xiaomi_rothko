@@ -1635,13 +1635,15 @@ static const char * const pwm_parents[] = {
 	"univpll_d4_d8"
 };
 
+/* Keep CLK_CFG_14[9:8] until bit 10 is confirmed for index 4 (mainpll_d5_d2). */
+#define MCUPM_MUX_WIDTH	2
 static const char * const mcupm_parents[] = {
 	"tck_26m_mx9_ck",
 	"mainpll_d7_d2",
 	"mainpll_d6_d2",
-	"univpll_d6_d2",
-	"mainpll_d5_d2"
+	"univpll_d6_d2"
 };
+static_assert(ARRAY_SIZE(mcupm_parents) <= BIT(MCUPM_MUX_WIDTH));
 
 static const char * const sflash_parents[] = {
 	"tck_26m_mx9_ck",
@@ -2540,7 +2542,7 @@ static const struct mtk_mux top_muxes[] = {
 		CKSTA_REG1/* cksta ofs */, 6/* cksta shift */),
 	MUX_CLR_SET_UPD_CHK(CLK_TOP_MCUPM_SEL/* dts */, "mcupm_sel",
 		mcupm_parents/* parent */, CLK_CFG_14, CLK_CFG_14_SET,
-		CLK_CFG_14_CLR/* set parent */, 8/* lsb */, 2/* width */,
+		CLK_CFG_14_CLR/* set parent */, 8/* lsb */, MCUPM_MUX_WIDTH,
 		CLK_CFG_UPDATE1/* upd ofs */, TOP_MUX_MCUPM_SHIFT/* upd shift */,
 		CKSTA_REG1/* cksta ofs */, 5/* cksta shift */),
 	MUX_CLR_SET_UPD_CHK(CLK_TOP_SFLASH_SEL/* dts */, "sflash_sel",
@@ -2872,13 +2874,12 @@ static const struct mtk_mux top_muxes[] = {
 		CLK_CFG_UPDATE/* upd ofs */, TOP_MUX_MCU_INFRA_SHIFT/* upd shift */,
 		CKSTA_REG/* cksta ofs */, 13/* cksta shift */),
 	/* CLK_CFG_5 */
-	MUX_GATE_CLR_SET_UPD_CHK(CLK_TOP_DSP_SEL/* dts */, "dsp_sel",
+	MUX_GATE_CLR_SET_UPD_CHK_FLAGS(CLK_TOP_DSP_SEL/* dts */, "dsp_sel",
 		dsp_parents/* parent */, CLK_CFG_5, CLK_CFG_5_SET,
 		CLK_CFG_5_CLR/* set parent */, 0/* lsb */, 3/* width */,
 		7/* pdn */, CLK_CFG_UPDATE/* upd ofs */,
 		TOP_MUX_DSP_SHIFT/* upd shift */, CKSTA_REG/* cksta ofs */,
-		11/* cksta shift */),
-	/* GPUEB owns both clocks and can receive IPIs before GPU power-on. */
+		11/* cksta shift */, CLK_IGNORE_UNUSED),
 	MUX_GATE_CLR_SET_UPD_CHK_FLAGS(CLK_TOP_MFG_REF_SEL/* dts */, "mfg_ref_sel",
 		mfg_ref_parents/* parent */, CLK_CFG_5, CLK_CFG_5_SET,
 		CLK_CFG_5_CLR/* set parent */, 8/* lsb */, 1/* width */,
@@ -3122,7 +3123,7 @@ static const struct mtk_mux top_muxes[] = {
 		6/* cksta shift */),
 	MUX_CLR_SET_UPD_CHK(CLK_TOP_MCUPM_SEL/* dts */, "mcupm_sel",
 		mcupm_parents/* parent */, CLK_CFG_14, CLK_CFG_14_SET,
-		CLK_CFG_14_CLR/* set parent */, 8/* lsb */, 2/* width */,
+		CLK_CFG_14_CLR/* set parent */, 8/* lsb */, MCUPM_MUX_WIDTH,
 		CLK_CFG_UPDATE1/* upd ofs */, TOP_MUX_MCUPM_SHIFT/* upd shift */,
 		CKSTA_REG1/* cksta ofs */, 5/* cksta shift */),
 	MUX_GATE_CLR_SET_UPD_CHK(CLK_TOP_SFLASH_SEL/* dts */, "sflash_sel",
@@ -3150,12 +3151,12 @@ static const struct mtk_mux top_muxes[] = {
 		15/* pdn */, CLK_CFG_UPDATE1/* upd ofs */,
 		TOP_MUX_TL_SHIFT/* upd shift */, CKSTA_REG1/* cksta ofs */,
 		1/* cksta shift */),
-	MUX_GATE_CLR_SET_UPD_CHK(CLK_TOP_EMI_INTERFACE_546_SEL/* dts */, "md_emi_sel",
+	MUX_GATE_CLR_SET_UPD_CHK_FLAGS(CLK_TOP_EMI_INTERFACE_546_SEL/* dts */, "md_emi_sel",
 		md_emi_parents/* parent */, CLK_CFG_15, CLK_CFG_15_SET,
 		CLK_CFG_15_CLR/* set parent */, 16/* lsb */, 1/* width */,
 		23/* pdn */, CLK_CFG_UPDATE2/* upd ofs */,
 		TOP_MUX_EMI_INTERFACE_546_SHIFT/* upd shift */, CKSTA_REG2/* cksta ofs */,
-		31/* cksta shift */),
+		31/* cksta shift */, CLK_IGNORE_UNUSED),
 	MUX_GATE_CLR_SET_UPD_CHK(CLK_TOP_SDF_SEL/* dts */, "sdf_sel",
 		sdf_parents/* parent */, CLK_CFG_15, CLK_CFG_15_SET,
 		CLK_CFG_15_CLR/* set parent */, 24/* lsb */, 3/* width */,
@@ -3193,12 +3194,12 @@ static const struct mtk_mux top_muxes[] = {
 		CLK_CFG_17_CLR/* set parent */, 0/* lsb */, 2/* width */,
 		CLK_CFG_UPDATE2/* upd ofs */, TOP_MUX_SSR_RNG_SHIFT/* upd shift */,
 		CKSTA_REG2/* cksta ofs */, 25/* cksta shift */),
-	MUX_GATE_CLR_SET_UPD_CHK(CLK_TOP_SSR_SEJ_SEL/* dts */, "ssr_sej_sel",
+	MUX_GATE_CLR_SET_UPD_CHK_FLAGS(CLK_TOP_SSR_SEJ_SEL/* dts */, "ssr_sej_sel",
 		ssr_sej_parents/* parent */, CLK_CFG_17, CLK_CFG_17_SET,
 		CLK_CFG_17_CLR/* set parent */, 8/* lsb */, 2/* width */,
 		15/* pdn */, CLK_CFG_UPDATE2/* upd ofs */,
 		TOP_MUX_SSR_SEJ_SHIFT/* upd shift */, CKSTA_REG2/* cksta ofs */,
-		24/* cksta shift */),
+		24/* cksta shift */, CLK_IGNORE_UNUSED),
 	/* CLK_CFG_18 */
 	MUX_CLR_SET_UPD_CHK(CLK_TOP_DXCC_SEL/* dts */, "dxcc_sel",
 		dxcc_parents/* parent */, CLK_CFG_18, CLK_CFG_18_SET,
@@ -3604,6 +3605,7 @@ enum subsys_id {
 
 static const struct mtk_pll_data *plls_data[PLL_SYS_NUM];
 static void __iomem *plls_base[PLL_SYS_NUM];
+static unsigned int plls_count[PLL_SYS_NUM];
 
 #define MT6989_PLL_FMAX		(3800UL * MHZ)
 #define MT6989_PLL_FMIN		(1500UL * MHZ)
@@ -3984,12 +3986,16 @@ static int clk_mt6989_pll_registration(enum subsys_id id,
 
 	r = of_clk_add_provider(node, of_clk_src_onecell_get, clk_data);
 
-	if (r)
+	if (r) {
 		pr_err("%s(): could not register clock provider: %d\n",
 			__func__, r);
+		return r;
+	}
 
 	plls_data[id] = plls;
 	plls_base[id] = base;
+	/* Publish both pointers before force-off can observe a nonzero count. */
+	smp_store_release(&plls_count[id], num_plls);
 
 #if MT_CCF_BRINGUP
 	pr_notice("%s init end\n", __func__);
@@ -4202,11 +4208,12 @@ static int clk_mt6989_mminfra_hwv_probe(struct platform_device *pdev)
 
 /* for suspend LDVT only */
 static void pll_force_off_internal(const struct mtk_pll_data *plls,
-		void __iomem *base)
+		void __iomem *base, unsigned int count)
 {
 	void __iomem *rst_reg, *en_reg, *pwr_reg;
+	unsigned int i;
 
-	for (; plls->name; plls++) {
+	for (i = 0; i < count; i++, plls++) {
 		/* do not pwrdn the AO PLLs */
 		if ((plls->flags & PLL_AO) == PLL_AO)
 			continue;
@@ -4234,8 +4241,14 @@ void mt6989_pll_force_off(void)
 {
 	int i;
 
-	for (i = 0; i < PLL_SYS_NUM; i++)
-		pll_force_off_internal(plls_data[i], plls_base[i]);
+	for (i = 0; i < PLL_SYS_NUM; i++) {
+		/* Pair with the release in clk_mt6989_pll_registration(). */
+		unsigned int count = smp_load_acquire(&plls_count[i]);
+
+		if (!count)
+			continue;
+		pll_force_off_internal(plls_data[i], plls_base[i], count);
+	}
 }
 EXPORT_SYMBOL_GPL(mt6989_pll_force_off);
 

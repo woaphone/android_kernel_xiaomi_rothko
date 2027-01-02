@@ -57,11 +57,6 @@ void mtk_vcodec_check_alive(struct timer_list *t)
 		dev->check_alive_work.dev = dev;
 		dev->check_alive_work.ctx = NULL;
 		queue_work(dev->check_alive_workqueue, &dev->check_alive_work.work);
-
-		/*retrigger timer for next check*/
-		params->vdec_active_checker.expires =
-			jiffies + msecs_to_jiffies(MTK_VDEC_CHECK_ACTIVE_INTERVAL);
-		add_timer(&params->vdec_active_checker);
 	}
 }
 EXPORT_SYMBOL_GPL(mtk_vcodec_check_alive);
@@ -71,19 +66,17 @@ void mtk_vcodec_alive_checker_init(struct mtk_vcodec_ctx *ctx, bool is_first)
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
 #ifdef VDEC_CHECK_ALIVE
 	struct mtk_vcodec_dev *dev = ctx->dev;
+	struct dvfs_params *params = &dev->vdec_dvfs_params;
 
-	/* Only support vdec check alive now */
-	if (mtk_vcodec_is_vcp(MTK_INST_DECODER) && is_first && ctx->type == MTK_INST_DECODER) {
-		if (!dev->vdec_dvfs_params.has_timer) {
-			mtk_v4l2_debug(0, "[%d][VDVFS][VDEC] init vdec alive checker...", ctx->id);
-			timer_setup(&dev->vdec_dvfs_params.vdec_active_checker,
-				mtk_vcodec_check_alive, 0);
-			dev->vdec_dvfs_params.vdec_active_checker.expires =
-			jiffies + msecs_to_jiffies(MTK_VDEC_CHECK_ACTIVE_INTERVAL);
-			add_timer(&dev->vdec_dvfs_params.vdec_active_checker);
-			dev->vdec_dvfs_params.has_timer = 1;
-		}
-	}
+	lockdep_assert_held(&dev->dec_dvfs_mutex);
+	if (!is_first || !mtk_vcodec_is_vcp(MTK_INST_DECODER) ||
+	    dev->is_codec_suspending || params->has_timer)
+		return;
+
+	timer_setup(&params->vdec_active_checker, mtk_vcodec_check_alive, 0);
+	params->has_timer = 1;
+	mod_timer(&params->vdec_active_checker,
+		  jiffies + msecs_to_jiffies(MTK_VDEC_CHECK_ACTIVE_INTERVAL));
 #endif
 #endif
 }
@@ -93,17 +86,16 @@ void mtk_vcodec_alive_checker_deinit(struct mtk_vcodec_ctx *ctx, bool is_last)
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
 #ifdef VDEC_CHECK_ALIVE
 	struct mtk_vcodec_dev *dev = ctx->dev;
+	struct dvfs_params *params = &dev->vdec_dvfs_params;
 
-	/* Only support vdec check alive now */
-	if (mtk_vcodec_is_vcp(MTK_INST_DECODER) && is_last && ctx->type == MTK_INST_DECODER) {
-		if (dev->vdec_dvfs_params.has_timer) {
-			timer_delete_sync(&dev->vdec_dvfs_params.vdec_active_checker);
-			flush_workqueue(dev->check_alive_workqueue);
-			dev->vdec_dvfs_params.has_timer = 0;
-			mtk_v4l2_debug(0, "[%d][VDVFS][VDEC] deinit vdec alive checker...",
-				ctx->id);
-		}
-	}
+	lockdep_assert_held(&dev->dec_dvfs_mutex);
+	if (!is_last || !params->has_timer)
+		return;
+
+	params->has_timer = 0;
+	timer_delete_sync(&params->vdec_active_checker);
+	/* The worker takes dec_dvfs_mutex and rechecks the instance list. */
+	cancel_work(&dev->check_alive_work.work);
 #endif
 #endif
 }
@@ -428,16 +420,12 @@ EXPORT_SYMBOL_GPL(mtk_vcodec_get_curr_ctx);
 
 void mtk_vcodec_add_ctx_list(struct mtk_vcodec_ctx *ctx)
 {
-	bool is_first_ctx = false;
-
 	if (ctx != NULL) {
 		mutex_lock(&ctx->dev->ctx_mutex);
-		is_first_ctx = list_empty(&ctx->dev->ctx_list);
 		if (!ctx->add_list_cnt)
 			list_add(&ctx->list, &ctx->dev->ctx_list);
 		ctx->add_list_cnt++;
 		mtk_vcodec_dump_ctx_list(ctx->dev, 4);
-		mtk_vcodec_alive_checker_init(ctx, is_first_ctx);
 		mutex_unlock(&ctx->dev->ctx_mutex);
 	}
 }
@@ -446,15 +434,19 @@ EXPORT_SYMBOL_GPL(mtk_vcodec_add_ctx_list);
 void mtk_vcodec_del_ctx_list(struct mtk_vcodec_ctx *ctx)
 {
 	if (ctx != NULL) {
+		bool last_ctx;
+
 		mutex_lock(&ctx->dev->ctx_mutex);
 		mutex_lock(&ctx->ipi_use_lock);
 		mtk_vcodec_dump_ctx_list(ctx->dev, 4);
 		ctx->add_list_cnt--;
 		if (!ctx->add_list_cnt)
 			list_del_init(&ctx->list);
-		mtk_vcodec_alive_checker_deinit(ctx, list_empty(&ctx->dev->ctx_list));
+		last_ctx = list_empty(&ctx->dev->ctx_list);
 		mutex_unlock(&ctx->ipi_use_lock);
 		mutex_unlock(&ctx->dev->ctx_mutex);
+		if (last_ctx && ctx->type == MTK_INST_DECODER && ctx->dev->check_alive_workqueue)
+			flush_workqueue(ctx->dev->check_alive_workqueue);
 	}
 }
 EXPORT_SYMBOL_GPL(mtk_vcodec_del_ctx_list);

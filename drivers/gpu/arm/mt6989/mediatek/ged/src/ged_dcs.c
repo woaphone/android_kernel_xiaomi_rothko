@@ -139,7 +139,7 @@ struct gpufreq_core_mask_info *dcs_get_avail_mask_table(void)
 	int i, j = 0;
 	u32 iter = 0;
 
-	if (!g_dcs_opp_setting)
+	if (!g_core_mask_table || !g_dcs_opp_setting)
 		return g_core_mask_table;
 
 	if (g_avail_mask_table)
@@ -148,6 +148,8 @@ struct gpufreq_core_mask_info *dcs_get_avail_mask_table(void)
 	/* mapping selected core mask */
 	g_avail_mask_table = kcalloc(g_avail_mask_num,
 		sizeof(struct gpufreq_core_mask_info), GFP_KERNEL);
+	if (!g_avail_mask_table)
+		return NULL;
 
 	iter = 1 << (g_max_core_num - 1);
 

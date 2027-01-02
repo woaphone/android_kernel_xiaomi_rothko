@@ -74,6 +74,7 @@
 
 #define TIPC_RETRY_MAX_COUNT (100)
 #define TIPC_RETRY_WAIT_MS (10)
+#define KREE_SERVICE_TIMEOUT (30 * HZ)
 #define IS_RESTARTSYS_ERROR(err) (err == -ERESTARTSYS)
 #define RETRY_REQUIRED(cnt) (cnt <= TIPC_RETRY_MAX_COUNT)
 
@@ -114,15 +115,17 @@ static uint32_t _kree_session_handle_idx;
 
 #define debugFg 0
 
-static bool _tipc_retry_check_and_wait(int err, int retry_cnt, int tag)
+ssize_t tipc_k_xfer_until(struct tipc_k_handle *h, void *buf, size_t len,
+			 bool write, unsigned long *deadline);
+
+static bool _tipc_retry_check_and_wait(int err, int retry_cnt, int tag, long remaining)
 {
-	if (likely(!IS_RESTARTSYS_ERROR(err)))
+	if (likely(!IS_RESTARTSYS_ERROR(err)) || remaining <= 0)
 		return false;
 
-	if (IS_RESTARTSYS_ERROR(err) && RETRY_REQUIRED(retry_cnt)) {
-		KREE_DEBUG("%s: wait %d ms (retry:%d times)(%d)\n", __func__,
-			   TIPC_RETRY_WAIT_MS, retry_cnt, tag);
-		msleep(TIPC_RETRY_WAIT_MS);
+	if (RETRY_REQUIRED(retry_cnt)) {
+		schedule_timeout_uninterruptible(min_t(long, remaining,
+						     msecs_to_jiffies(TIPC_RETRY_WAIT_MS)));
 		return true;
 	}
 
@@ -131,31 +134,19 @@ static bool _tipc_retry_check_and_wait(int err, int retry_cnt, int tag)
 	return false;
 }
 
-static ssize_t _tipc_k_read_retry(struct tipc_k_handle *h, void *buf,
-	size_t buf_len, unsigned int flags)
+static ssize_t _tipc_k_xfer_retry(struct tipc_k_handle *h, void *buf,
+				  size_t len, bool write, unsigned long deadline)
 {
 	ssize_t rc;
 	int retry = 0;
 
+	/* Each transfer gets a local copy of the overall service deadline. */
 	do {
-		rc = tipc_k_read(h, (void *)buf, buf_len, flags);
-		retry++;
-	} while (_tipc_retry_check_and_wait(rc, retry, 0));
+		rc = tipc_k_xfer_until(h, buf, len, write, &deadline);
+	} while (_tipc_retry_check_and_wait(rc, ++retry, write, deadline - jiffies));
 
-	return rc;
-}
-
-static ssize_t _tipc_k_write_retry(struct tipc_k_handle *h, void *buf,
-	size_t buf_len, unsigned int flags)
-{
-	ssize_t rc;
-	int retry = 0;
-
-	do {
-		rc = tipc_k_write(h, (void *)buf, buf_len, flags);
-		retry++;
-	} while (_tipc_retry_check_and_wait(rc, retry, 1));
-
+	if (IS_RESTARTSYS_ERROR(rc) && time_after_eq(jiffies, deadline))
+		return -ETIMEDOUT;
 	return rc;
 }
 
@@ -195,13 +186,16 @@ static int _tipc_k_connect_retry(struct tipc_k_handle *h, const char *port_name)
 			}
 			KREE_DEBUG("%s: disconnect and retry!\n", __func__);
 			tipc_k_disconnect(h);
+			h->dn = NULL;
 		}
 		rc = tipc_k_connect(h, port_name);
 		retry++;
-	} while (_tipc_retry_check_and_wait(rc, retry, 2));
+	} while (_tipc_retry_check_and_wait(rc, retry, 2, MAX_SCHEDULE_TIMEOUT));
 
-	if (rc != 0 && h)
+	if (rc != 0 && h && h->dn) {
 		tipc_k_disconnect(h);
+		h->dn = NULL;
+	}
 
 	return rc;
 }
@@ -323,10 +317,18 @@ static void KREE_SESSION_UNLOCK(int32_t handle)
 
 static TZ_RESULT KREE_OpenSysFd(uint32_t tee_id)
 {
+	struct tipc_k_handle *h = &_sys_service_h[tee_id];
 	TZ_RESULT ret = TZ_RESULT_SUCCESS;
 
-	ret = _tipc_k_connect_retry(&_sys_service_h[tee_id],
-				    gz_sys_service_name[tee_id]);
+	/* Session creation and close serialize this shared channel. */
+	if (h->dn) {
+		if (_is_tipc_channel_connected(h->dn))
+			return TZ_RESULT_SUCCESS;
+		tipc_k_disconnect(h);
+		h->dn = NULL;
+		_sys_service_Fd[tee_id] = -1;
+	}
+	ret = _tipc_k_connect_retry(h, gz_sys_service_name[tee_id]);
 	if (ret < 0) {
 		KREE_DEBUG("%s: Failed to connect to service, ret = %d\n",
 			   __func__, ret);
@@ -406,7 +408,7 @@ static TZ_RESULT KREE_CloseFd(int32_t Fd)
 
 /* GZ client issue command */
 static int _gz_client_cmd(int32_t Fd, int session, unsigned int cmd, void *param,
-		   int param_size)
+			  int param_size, unsigned long deadline)
 {
 	ssize_t rc;
 	struct tipc_k_handle *handle;
@@ -419,14 +421,15 @@ static int _gz_client_cmd(int32_t Fd, int session, unsigned int cmd, void *param
 
 	KREE_DEBUG(" ===> %s: command = %d.\n", __func__, cmd);
 	KREE_DEBUG(" ===> %s: param_size = %d.\n", __func__, param_size);
-	rc = _tipc_k_write_retry(handle, param, param_size, O_RDWR);
+	rc = _tipc_k_xfer_retry(handle, param, param_size, true, deadline);
 	KREE_DEBUG(" ===> %s: tipc_k_write rc = %d.\n", __func__, (int)rc);
 
 	return rc;
 }
 
 /* GZ client wait command ack and return value */
-static int _gz_client_wait_ret(int32_t Fd, struct gz_syscall_cmd_param *data)
+static int _gz_client_wait_ret(int32_t Fd, struct gz_syscall_cmd_param *data,
+			       unsigned long deadline)
 {
 	ssize_t rc;
 	struct tipc_k_handle *handle;
@@ -438,8 +441,7 @@ static int _gz_client_wait_ret(int32_t Fd, struct gz_syscall_cmd_param *data)
 	}
 
 	KREE_DEBUG(" ===> %s: tipc_k_read\n", __func__);
-	rc = _tipc_k_read_retry(handle, (void *)data,
-				sizeof(struct gz_syscall_cmd_param), O_RDWR);
+	rc = _tipc_k_xfer_retry(handle, data, sizeof(*data), false, deadline);
 	KREE_DEBUG(" ===> %s: tipc_k_read(1) rc = %d.\n", __func__, (int)rc);
 	if (rc < 0)
 		return rc;
@@ -846,6 +848,7 @@ static noinline_for_stack TZ_RESULT _GzServiceCall_body(int32_t Fd, unsigned int
 {
 	int ret = TZ_RESULT_SUCCESS;
 	int rc, copied = 0;
+	unsigned long deadline = jiffies + KREE_SERVICE_TIMEOUT;
 	KREE_SESSION_HANDLE session;
 	struct tipc_dn_chan *chan_p;
 	struct gz_syscall_cmd_param ree_param = { 0 };
@@ -856,6 +859,8 @@ static noinline_for_stack TZ_RESULT _GzServiceCall_body(int32_t Fd, unsigned int
 		KREE_ERR("%s: NULL chan_p, invalid Fd\n", __func__);
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	}
+	if (!_is_tipc_channel_connected(chan_p))
+		return TZ_RESULT_ERROR_COMMUNICATION;
 	session = chan_p->session;
 	KREE_DEBUG("%s: session = %d.\n", __func__, (int)session);
 
@@ -873,22 +878,21 @@ static noinline_for_stack TZ_RESULT _GzServiceCall_body(int32_t Fd, unsigned int
 /* send command to establish system session in geniezone */
 #ifdef DYNAMIC_TIPC_LEN
 	rc = _gz_client_cmd(Fd, session, cmd, param,
-			    GZ_MSG_HEADER_LEN + param->payload_size);
+			    GZ_MSG_HEADER_LEN + param->payload_size, deadline);
 #else
-	rc = _gz_client_cmd(Fd, session, cmd, param, sizeof(*param));
+	rc = _gz_client_cmd(Fd, session, cmd, param, sizeof(*param), deadline);
 #endif
 	if (rc < 0) {
 		KREE_ERR("%s: gz client cmd failed\n", __func__);
 		return TZ_RESULT_ERROR_COMMUNICATION;
 	}
 
-	/* keeps serving REE call until ends */
+	/* Bound a sequence of REE callbacks as well as each blocking read. */
 	while (1) {
-		rc = _gz_client_wait_ret(Fd, &ree_param);
+		rc = _gz_client_wait_ret(Fd, &ree_param, deadline);
 		if (rc < 0) {
 			KREE_ERR("%s: wait ret failed(%d)\n", __func__, rc);
-			ret = TZ_RESULT_ERROR_COMMUNICATION;
-			break;
+			goto stale;
 		}
 		KREE_DEBUG("=====> %s, ree service %d\n", __func__,
 			   ree_param.ree_service);
@@ -930,22 +934,27 @@ static noinline_for_stack TZ_RESULT _GzServiceCall_body(int32_t Fd, unsigned int
 		make_64_params_local(ree_param.param, ree_param.paramTypes);
 #ifdef DYNAMIC_TIPC_LEN
 		rc = _gz_client_cmd(Fd, session, 0, &ree_param,
-				    GZ_MSG_HEADER_LEN
-					    + ree_param.payload_size);
+				    GZ_MSG_HEADER_LEN + ree_param.payload_size, deadline);
 #else
 		rc = _gz_client_cmd(Fd, session, 0, &ree_param,
-				    sizeof(ree_param));
+				    sizeof(ree_param), deadline);
 #endif
 		if (rc < 0) {
 			KREE_ERR("%s: gz client cmd failed\n", __func__);
-			ret = TZ_RESULT_ERROR_COMMUNICATION;
-			break;
+			goto stale;
 		}
 
 		KREE_DEBUG("=========> %s _GzRounter done\n", __func__);
 	}
 
 	return ret;
+
+stale:
+	/* A late reply cannot be matched to a subsequent call. */
+	mutex_lock(&chan_p->lock);
+	chan_p->state = TIPC_STALE;
+	mutex_unlock(&chan_p->lock);
+	return TZ_RESULT_ERROR_COMMUNICATION;
 }
 
 static void kree_perf_boost(int enable)
@@ -1017,14 +1026,10 @@ TZ_RESULT KREE_CreateSession(const char *ta_uuid, KREE_SESSION_HANDLE *pHandle)
 	KREE_DEBUG("%s: get tee_id %d\n", __func__, tee_id);
 
 	/* connect to sys service */
-	if (_sys_service_Fd[tee_id] < 0) {
-		KREE_DEBUG("%s: Open sys service fd first.\n", __func__);
-		ret = KREE_OpenSysFd(tee_id);
-		if (ret) {
-			KREE_ERR("%s: open sys service fd failed, ret = 0x%x\n",
-				 __func__, ret);
-			goto create_session_out;
-		}
+	ret = KREE_OpenSysFd(tee_id);
+	if (ret) {
+		KREE_ERR("%s: open sys service fd failed, ret = 0x%x\n", __func__, ret);
+		goto create_session_out;
 	}
 
 	p[0].mem.buffer = (void *)ta_uuid;
@@ -1079,11 +1084,14 @@ TZ_RESULT KREE_CloseSession(KREE_SESSION_HANDLE handle)
 	}
 
 	tee_id = chan_p->tee_id;
-	if (!is_tee_id(tee_id) || _sys_service_Fd[tee_id] < 0) {
+	if (!is_tee_id(tee_id)) {
 		KREE_ERR("%s: sys service fd is not open.\n", __func__);
 		ret = TZ_RESULT_ERROR_GENERIC;
 		goto close_session_out;
 	}
+	ret = KREE_OpenSysFd(tee_id);
+	if (ret)
+		goto close_session_out;
 
 	session = chan_p->session;
 	KREE_DEBUG(" ===> %s: session = %d.\n", __func__, (int)session);
@@ -1131,9 +1139,6 @@ TZ_RESULT KREE_TeeServiceCallPlus(KREE_SESSION_HANDLE handle, uint32_t command,
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	}
 
-	/* pass cpumask to channel */
-	chan_p->cpumask = cpumask;
-
 	memset(&cparam, 0, sizeof(cparam));
 
 	cparam.command = command;
@@ -1147,6 +1152,7 @@ TZ_RESULT KREE_TeeServiceCallPlus(KREE_SESSION_HANDLE handle, uint32_t command,
 		mutex_lock(&servicecall_lock);
 
 	KREE_SESSION_LOCK(Fd);
+	chan_p->cpumask = cpumask;
 	kree_perf_boost(1);
 
 	iret = _GzServiceCall_body(Fd, command, &cparam, param);
@@ -1157,7 +1163,8 @@ TZ_RESULT KREE_TeeServiceCallPlus(KREE_SESSION_HANDLE handle, uint32_t command,
 	if (cpumask == -1)
 		mutex_unlock(&servicecall_lock);
 
-	memcpy(param, cparam.param, sizeof(union MTEEC_PARAM) * 4);
+	if (iret == TZ_RESULT_SUCCESS)
+		memcpy(param, cparam.param, sizeof(union MTEEC_PARAM) * 4);
 
 	return iret;
 }

@@ -166,6 +166,8 @@ static int c2ps_set_clamp(struct c2ps_thread *thread, unsigned int value,
 	}
 	raw_spin_unlock_irqrestore(&task->pi_lock, flags);
 
+	if (value)
+		value = max_t(unsigned int, value, thread->saved[UCLAMP_MIN].value);
 	attr.sched_util_min = value ?: c2ps_original_clamp(thread, UCLAMP_MIN);
 	ret = sched_setattr_nocheck(task, &attr);
 	if (!ret && !closing) {

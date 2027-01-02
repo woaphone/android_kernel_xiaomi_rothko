@@ -257,7 +257,7 @@ int mtk_connv3_probe(struct platform_device *pdev)
 
 	if (support == 0) {
 		pr_info("[%s] not support any radio", __func__);
-		return 0;
+		return -ENODEV;
 	}
 
 	g_connv3_drv_gen.drv_radio_support =
@@ -433,25 +433,18 @@ exit:
 
 int connv3_drv_init(void)
 {
-	int iret = 0, retry = 0;
-	static DEFINE_RATELIMIT_STATE(_rs, HZ, 1);
+	int iret;
 	static const struct proc_ops connv3_log_node_fops = {
 		.proc_read = connv3_log_node_read,
 		.proc_write = connv3_log_node_write,
 	};
 
+	/* platform_driver_probe() binds synchronously or returns an error. */
 	iret = platform_driver_probe(&g_mtk_connv3_dev_drv, mtk_connv3_probe);
 	pr_info("[%s] driver register [%d]", __func__, iret);
 	if (iret) {
 		pr_err("Connv3 platform driver registered failed(%d)\n", iret);
-		return -1;
-	} else {
-		while (atomic_read(&g_connv3_hw_init_done) == 0) {
-			osal_sleep_ms(50);
-			retry++;
-			if (__ratelimit(&_rs))
-				pr_info("g_connv3_hw_init_done = 0, retry = %d", retry);
-		}
+		return iret;
 	}
 
 	INIT_WORK(&g_connv3_pmic_work.pmic_work, connv3_dev_pmic_event_handler);
@@ -467,6 +460,9 @@ int connv3_drv_init(void)
 int connv3_drv_deinit(void)
 {
 	int ret;
+
+	if (!atomic_read(&g_connv3_hw_init_done))
+		return 0;
 
 	osal_sleepable_lock_deinit(&g_log_node_lock);
 

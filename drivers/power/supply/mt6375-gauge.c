@@ -1783,15 +1783,33 @@ static int bat_tmp_ht_threshold_set(struct mtk_gauge *gauge,
 	return 0;
 }
 
+/* The two comparators share the BAT_TEMP engine. Setters hold ops_lock. */
+static int disable_bat_tmp_detector(struct mtk_gauge *gauge, unsigned int reg,
+				    unsigned int mask, unsigned int other_reg,
+				    unsigned int other_mask)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_update_bits(gauge->regmap, reg, mask, 0);
+	if (ret)
+		return ret;
+	ret = regmap_read(gauge->regmap, other_reg, &val);
+	if (ret || (val & other_mask))
+		return ret;
+	return regmap_update_bits(gauge->regmap, RG_AUXADC_BAT_TEMP_0,
+				  AUXADC_BAT_TEMP_EN_MASK, 0);
+}
+
 static int en_bat_tmp_lt_set(struct mtk_gauge *gauge, struct mtk_gauge_sysfs_field_info *attr,
 			     int en)
 {
 	if (en == 0) {
 		disable_gauge_irq(gauge, BAT_TMP_L_IRQ);
-		regmap_update_bits(gauge->regmap, RG_AUXADC_BAT_TEMP_3,
-				   AUXADC_BAT_TEMP_DET_MAX_MASK | AUXADC_BAT_TEMP_IRQ_EN_MAX_MASK,
-				   0);
-		regmap_update_bits(gauge->regmap, RG_AUXADC_BAT_TEMP_0, AUXADC_BAT_TEMP_EN_MASK, 0);
+		return disable_bat_tmp_detector(gauge, RG_AUXADC_BAT_TEMP_3,
+			AUXADC_BAT_TEMP_DET_MAX_MASK | AUXADC_BAT_TEMP_IRQ_EN_MAX_MASK,
+			RG_AUXADC_BAT_TEMP_6,
+			AUXADC_BAT_TEMP_DET_MIN_MASK | AUXADC_BAT_TEMP_IRQ_EN_MIN_MASK);
 	} else {
 		/* unit: 0x10 = 2, means 5 second */
 		regmap_update_bits(gauge->regmap, RG_AUXADC_BAT_TEMP_2,
@@ -1823,10 +1841,10 @@ static int en_bat_tmp_ht_set(struct mtk_gauge *gauge, struct mtk_gauge_sysfs_fie
 {
 	if (en == 0) {
 		disable_gauge_irq(gauge, BAT_TMP_H_IRQ);
-		regmap_update_bits(gauge->regmap, RG_AUXADC_BAT_TEMP_6,
-				   AUXADC_BAT_TEMP_DET_MIN_MASK | AUXADC_BAT_TEMP_IRQ_EN_MIN_MASK,
-				   0);
-		regmap_update_bits(gauge->regmap, RG_AUXADC_BAT_TEMP_0, AUXADC_BAT_TEMP_EN_MASK, 0);
+		return disable_bat_tmp_detector(gauge, RG_AUXADC_BAT_TEMP_6,
+			AUXADC_BAT_TEMP_DET_MIN_MASK | AUXADC_BAT_TEMP_IRQ_EN_MIN_MASK,
+			RG_AUXADC_BAT_TEMP_3,
+			AUXADC_BAT_TEMP_DET_MAX_MASK | AUXADC_BAT_TEMP_IRQ_EN_MAX_MASK);
 	} else {
 		/* unit: 0x10 = 2, means 5 second */
 		regmap_update_bits(gauge->regmap, RG_AUXADC_BAT_TEMP_2,

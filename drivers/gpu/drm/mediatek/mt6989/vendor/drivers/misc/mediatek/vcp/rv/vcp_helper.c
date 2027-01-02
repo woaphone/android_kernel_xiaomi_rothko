@@ -327,6 +327,9 @@ static void vcp_disable_dapc(void)
 		onoff, 0, 0, 0, 0, 0, 0, &res);
 }
 
+static bool vcp_wdt_wake_enabled;
+static bool vcp_mbox_wake_enabled[16];
+
 static void vcp_enable_irqs(void)
 {
 	int i = 0;
@@ -334,10 +337,18 @@ static void vcp_enable_irqs(void)
 	tasklet_enable(&vcp_A_irq0_tasklet);
 	tasklet_enable(&vcp_A_irq1_tasklet);
 
-	for (i = 0; i < vcp_mboxdev.count; i++)
+	for (i = 0; i < vcp_mboxdev.count; i++) {
 		enable_irq(vcp_mboxdev.info_table[i].irq_num);
+		if (i < ARRAY_SIZE(vcp_mbox_wake_enabled) &&
+		    !vcp_mbox_wake_enabled[i] &&
+		    enable_irq_wake(vcp_mboxdev.info_table[i].irq_num) == 0)
+			vcp_mbox_wake_enabled[i] = true;
+	}
 
 	enable_irq(vcpreg.irq0);
+	if (vcpreg.irq0 >= 0 && !vcp_wdt_wake_enabled &&
+	    enable_irq_wake(vcpreg.irq0) == 0)
+		vcp_wdt_wake_enabled = true;
 	pr_debug("[VCP] VCP IRQ enabled\n");
 }
 
@@ -345,10 +356,20 @@ static void vcp_disable_irqs(void)
 {
 	int i = 0;
 
+	if (vcp_wdt_wake_enabled) {
+		disable_irq_wake(vcpreg.irq0);
+		vcp_wdt_wake_enabled = false;
+	}
 	disable_irq(vcpreg.irq0);
 
-	for (i = 0; i < vcp_mboxdev.count; i++)
+	for (i = 0; i < vcp_mboxdev.count; i++) {
+		if (i < ARRAY_SIZE(vcp_mbox_wake_enabled) &&
+		    vcp_mbox_wake_enabled[i]) {
+			disable_irq_wake(vcp_mboxdev.info_table[i].irq_num);
+			vcp_mbox_wake_enabled[i] = false;
+		}
 		disable_irq(vcp_mboxdev.info_table[i].irq_num);
+	}
 
 	tasklet_disable(&vcp_A_irq0_tasklet);
 	tasklet_disable(&vcp_A_irq1_tasklet);
@@ -3337,6 +3358,8 @@ static int vcp_device_probe(struct platform_device *pdev)
 			if (ret < 0)
 				pr_notice("[VCP] wdt wake fail:%d,%d\n",
 					vcpreg.irq0, ret);
+			else
+				vcp_wdt_wake_enabled = true;
 		}
 	}
 
@@ -3377,6 +3400,8 @@ static int vcp_device_probe(struct platform_device *pdev)
 			pr_notice("[VCP]mbox%d enable irq fail %d\n", i, ret);
 			continue;
 		}
+		if (i < ARRAY_SIZE(vcp_mbox_wake_enabled))
+			vcp_mbox_wake_enabled[i] = true;
 		mbox_setup_pin_table(i);
 	}
 
@@ -3506,11 +3531,11 @@ static void vcp_device_remove(struct platform_device *pdev)
 {
 	pm_runtime_disable(&pdev->dev);
 
-	kfree(vcp_mbox_info);
+	vfree(vcp_mbox_info);
 	vcp_mbox_info = NULL;
-	kfree(vcp_mbox_pin_recv);
+	vfree(vcp_mbox_pin_recv);
 	vcp_mbox_pin_recv = NULL;
-	kfree(vcp_mbox_pin_send);
+	vfree(vcp_mbox_pin_send);
 	vcp_mbox_pin_send = NULL;
 
 }

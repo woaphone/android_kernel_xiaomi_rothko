@@ -1385,6 +1385,21 @@ static bool mml_check_dumpsrv(enum dump_srv_option buf_opt, struct mml_file_buf 
 }
 #endif	/* CONFIG_MTK_MML_DEBUG */
 
+static void core_signal_fence(struct mml_task *task, int err)
+{
+	struct dma_fence *fence = task->fence;
+
+	if (!fence)
+		return;
+	if (err < 0)
+		dma_fence_set_error(fence, err);
+	dma_fence_signal(fence);
+	mml_mmp(fence_sig, MMPROFILE_FLAG_PULSE, task->job.jobid,
+		mmp_data2_fence(fence->context, fence->seqno));
+	dma_fence_put(fence);
+	task->fence = NULL;
+}
+
 static void core_taskdone_kt_work(struct kthread_work *work)
 {
 	struct mml_task *task = container_of(work, struct mml_task, kt_work_done);
@@ -1401,12 +1416,7 @@ static void core_taskdone_kt_work(struct kthread_work *work)
 	}
 
 	/* before clean up, signal buffer fence */
-	if (task->fence) {
-		dma_fence_signal(task->fence);
-		dma_fence_put(task->fence);
-		mml_mmp(fence_sig, MMPROFILE_FLAG_PULSE, task->job.jobid,
-			mmp_data2_fence(task->fence->context, task->fence->seqno));
-	}
+	core_signal_fence(task, 0);
 
 #if IS_ENABLED(CONFIG_MTK_MML_DEBUG)
 	if (mml_check_dumpsrv(DUMPOPT_DEST, &task->buf.dest[0])) {
@@ -1908,9 +1918,6 @@ static void core_config_pipe(struct mml_task *task, u32 pipe)
 	mml_trace_ex_begin("%s_%u_%u", __func__, pipe, task->job.jobid);
 	task->config_pipe_time[pipe] = sched_clock();
 
-	if (cfg->info.mode != MML_MODE_DDP_ADDON && cfg->dpc)
-		mml_dpc_task_cnt_inc(task, false);
-
 	if (cfg->dpc) {
 		cmdq_check_thread_complete(tp_clt->chan);
 
@@ -1966,9 +1973,6 @@ static void core_config_pipe(struct mml_task *task, u32 pipe)
 	mml_msg("%s task %p job %u pipe %u pkt %p done",
 		__func__, task, task->job.jobid, pipe, task->pkts[pipe]);
 exit:
-	if (cfg->info.mode != MML_MODE_DDP_ADDON && cfg->dpc && err < 0)
-		mml_dpc_task_cnt_dec(task, false);
-
 	mml_trace_ex_end();
 }
 
@@ -1994,6 +1998,34 @@ static void core_buffer_map(struct mml_task *task)
 	mml_trace_end();
 }
 
+static void core_release_unsubmitted_task(struct kref *ref)
+{
+	struct mml_task *task = container_of(ref, struct mml_task, ref);
+
+	task->config->cfg_ops->put(task->config);
+	mml_core_destroy_task(task);
+}
+
+/* No path, buffer mapping or DPC vote exists for the completion worker. */
+static void core_path_failed(struct mml_task *task, int err)
+{
+	struct mml_frame_config *cfg = task->config;
+
+	cfg->err = true;
+	task->err = true;
+	core_signal_fence(task, err);
+	if (cfg->task_ops->frame_err) {
+		/* DLE unlinks the task without publishing it to the display. */
+		cfg->task_ops->frame_err(task);
+		kref_put(&task->ref, core_release_unsubmitted_task);
+	} else {
+		/* DRM consumes one reference per callback, even with no packets. */
+		kref_get(&task->ref);
+		cfg->task_ops->submit_done(task);
+		cfg->task_ops->frame_done(task);
+	}
+}
+
 static void core_config_task(struct mml_task *task)
 {
 	struct mml_frame_config *cfg = task->config;
@@ -2017,6 +2049,9 @@ static void core_config_task(struct mml_task *task)
 	/* always set priority */
 	task->config->task_ops->kt_setsched(task->ctx);
 
+	/* Both normal and failed completion can drop the task's config ref. */
+	cfg->cfg_ops->get(cfg);
+
 	/* topology */
 	if (task->state == MML_TASK_INITIAL) {
 		dump_inout(task);
@@ -2025,8 +2060,13 @@ static void core_config_task(struct mml_task *task)
 		err = topology_select_path(cfg);
 		if (err < 0) {
 			mml_err("%s select path fail %d", __func__, err);
+			core_path_failed(task, err);
 			goto done;
 		}
+	} else if (unlikely(!cfg->path[0] || (cfg->dual && !cfg->path[1]))) {
+		/* A duplicate can already be queued when the initial task fails. */
+		core_path_failed(task, -ENXIO);
+		goto done;
 	}
 
 	mml_update_pq_status(&cfg->info.dest[0].pq_config);
@@ -2039,6 +2079,10 @@ static void core_config_task(struct mml_task *task)
 	task->dump_queued[MMLDUMPT_DEST] = false;
 #endif
 
+	/* core_taskdone drops one vote after all pipes complete. */
+	if (cfg->info.mode != MML_MODE_DDP_ADDON && cfg->dpc)
+		mml_dpc_task_cnt_inc(task, false);
+
 	/* create dual work_thread[1] */
 	if (cfg->dual) {
 		if (cfg->info.mode == MML_MODE_RACING) {
@@ -2050,9 +2094,6 @@ static void core_config_task(struct mml_task *task)
 		if (!addon_dual)
 			cfg->task_ops->queue(task, 1);
 	}
-
-	/* hold config in this task to avoid config release before call submit_done */
-	cfg->cfg_ops->get(cfg);
 
 	/* ref count to 2 thus destroy can be one of
 	 * submit done and frame done

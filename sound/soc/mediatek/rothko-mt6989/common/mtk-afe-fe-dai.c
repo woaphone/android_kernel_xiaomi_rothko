@@ -249,20 +249,80 @@ void mtk_afe_fe_shutdown(struct snd_pcm_substream *substream,
 }
 EXPORT_SYMBOL_GPL(mtk_afe_fe_shutdown);
 
+/* Each memif has its own CPU DAI stream, serialized by the PCM lock. */
+struct mtk_afe_fe_buffer {
+	struct snd_dma_buffer dma;
+	int (*free_buffer)(struct snd_pcm_substream *substream);
+	bool dram_held;
+};
+
+static int mtk_afe_fe_release_buffer(struct mtk_base_afe *afe,
+				     struct snd_soc_dai *cpu_dai,
+				     struct snd_pcm_substream *substream)
+{
+	struct mtk_afe_fe_buffer *buf = snd_soc_dai_get_dma_data(cpu_dai, substream);
+	struct mtk_base_afe_memif *memif = &afe->memif[cpu_dai->id];
+	int ret;
+
+	if (!buf)
+		return 0;
+
+	if (buf->dram_held) {
+		ret = afe->release_dram_resource(afe->dev);
+		if (ret)
+			return ret;
+		buf->dram_held = false;
+	}
+
+#if IS_ENABLED(CONFIG_SND_SOC_MTK_SRAM)
+	if (memif->using_sram) {
+		ret = mtk_audio_sram_free(afe->sram, substream);
+		if (ret)
+			return ret;
+		memif->using_sram = 0;
+	}
+#endif
+	/* Mixer controls can change the allocation mode between hw_params calls. */
+	if (buf->free_buffer) {
+		ret = buf->free_buffer(substream);
+		if (ret)
+			return ret;
+	}
+	memif->vow_barge_in_using_dram = false;
+	if (substream->runtime->dma_buffer_p == &buf->dma)
+		snd_pcm_set_runtime_buffer(substream, NULL);
+	snd_soc_dai_set_dma_data(cpu_dai, substream, NULL);
+	kfree(buf);
+	return 0;
+}
+
 int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
 			 struct snd_pcm_hw_params *params,
 			 struct snd_soc_dai *dai)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	int id = cpu_dai->id;
 	struct mtk_base_afe_memif *memif = &afe->memif[id];
 	int ret = 0;
 	unsigned int channels = params_channels(params);
 	unsigned int rate = params_rate(params);
 	snd_pcm_format_t format = params_format(params);
-	struct snd_dma_buffer *dmab = NULL;
-	bool using_dram = false;
+	struct mtk_afe_fe_buffer *buf;
+	struct snd_dma_buffer prealloc;
+	bool has_dma_buffer = false;
+
+	ret = mtk_afe_fe_release_buffer(afe, cpu_dai, substream);
+	if (ret)
+		return ret;
+
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	snd_soc_dai_set_dma_data(cpu_dai, substream, buf);
+	/* SCP, VOW and ultrasound use the ALSA preallocation as scratch space. */
+	prealloc = substream->dma_buffer;
 
 	// mmap don't alloc buffer
 	if (memif->use_mmap_share_mem != 0) {
@@ -295,12 +355,6 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
 	}
 
 #if IS_ENABLED(CONFIG_SND_SOC_MTK_SRAM)
-	/*
-	 * hw_params may be called several time,
-	 * free sram of this substream first
-	 */
-	mtk_audio_sram_free(afe->sram, substream);
-
 	substream->runtime->dma_bytes = params_buffer_bytes(params);
 
 	if (memif->use_dram_only == 0 &&
@@ -327,7 +381,8 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
 				dev_err(afe->dev,
 					"%s(), vow_barge_in allocate mem err: %d\n",
 					__func__, ret);
-				return -EINVAL;
+				ret = -EINVAL;
+				goto err_release;
 			}
 			memif->vow_barge_in_using_dram = true;
 			goto MEM_ALLOCATE_DONE;
@@ -338,13 +393,13 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
 		if (memif->use_adsp_share_mem) {
 			ret = mtk_adsp_allocate_mem(substream,
 						    params_buffer_bytes(params));
-			using_dram = true;
 			if (ret < 0) {
 				dev_err(afe->dev, "%s(), adsp_share_mem: %d, err: %d\n",
 					__func__, memif->use_adsp_share_mem, ret);
-				return ret;
+				goto err_release;
 			}
-
+			buf->free_buffer = mtk_adsp_free_mem;
+			has_dma_buffer = true;
 			goto MEM_ALLOCATE_DONE;
 		}
 #endif
@@ -356,9 +411,9 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
 			if (ret < 0) {
 				dev_info(afe->dev, "%s(), scp_share_mem: %d, err: %d\n",
 					__func__, memif->use_scp_share_mem, ret);
-				return ret;
+				goto err_release;
 			}
-
+			buf->free_buffer = mtk_scp_free_mem;
 			goto MEM_ALLOCATE_DONE;
 		}
 #endif
@@ -369,7 +424,8 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
 		if (ret != NOTIFY_STOP) {
 			dev_err(afe->dev, "%s(), scp_ultra_enable: %d, err: %d\n",
 				__func__, memif->scp_ultra_enable, ret);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto err_release;
 		}
 
 		goto MEM_ALLOCATE_DONE;
@@ -377,15 +433,25 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
 #endif
 		ret = snd_pcm_lib_malloc_pages(substream,
 					       params_buffer_bytes(params));
-		using_dram = true;
 		if (ret < 0) {
 			dev_err(afe->dev,
 				"%s(), snd_pcm_lib_malloc_pages err: %d\n",
 				__func__, ret);
-			return ret;
+			goto err_release;
 		}
+		buf->free_buffer = snd_pcm_lib_free_pages;
+		has_dma_buffer = true;
 	}
 MEM_ALLOCATE_DONE:
+	if (!has_dma_buffer) {
+		buf->dma.area = substream->runtime->dma_area;
+		buf->dma.addr = substream->runtime->dma_addr;
+		buf->dma.bytes = substream->runtime->dma_bytes;
+		buf->dma.dev = substream->dma_buffer.dev;
+		snd_pcm_set_runtime_buffer(substream, &buf->dma);
+		substream->dma_buffer = prealloc;
+	}
+
 	dev_info(afe->dev,
 		 "%s(), %s, use_adsp_share_mem %d, using_sram %d, use_dram_only %d, ch %d, rate %d, fmt %d, dma_addr %pad, dma_area %p, dma_bytes 0x%zx\n",
 		 __func__, memif->data->name,
@@ -399,8 +465,12 @@ MEM_ALLOCATE_DONE:
 	memset_io(substream->runtime->dma_area, 0,
 		  substream->runtime->dma_bytes);
 
-	if (memif->using_sram == 0 && afe->request_dram_resource)
-		afe->request_dram_resource(afe->dev);
+	if (!memif->using_sram && afe->request_dram_resource && afe->release_dram_resource) {
+		ret = afe->request_dram_resource(afe->dev);
+		if (ret)
+			goto err_release;
+		buf->dram_held = true;
+	}
 
 	/* set addr */
 	ret = mtk_memif_set_addr(afe, id,
@@ -410,7 +480,7 @@ MEM_ALLOCATE_DONE:
 	if (ret) {
 		dev_err(afe->dev, "%s(), error, id %d, set addr, ret %d\n",
 			__func__, id, ret);
-		return ret;
+		goto err_release;
 	}
 
 	/* set channel */
@@ -418,7 +488,7 @@ MEM_ALLOCATE_DONE:
 	if (ret) {
 		dev_err(afe->dev, "%s(), error, id %d, set channel %d, ret %d\n",
 			__func__, id, channels, ret);
-		return ret;
+		goto err_release;
 	}
 
 	/* set rate */
@@ -426,7 +496,7 @@ MEM_ALLOCATE_DONE:
 	if (ret) {
 		dev_err(afe->dev, "%s(), error, id %d, set rate %d, ret %d\n",
 			__func__, id, rate, ret);
-		return ret;
+		goto err_release;
 	}
 
 	/* set format */
@@ -434,29 +504,23 @@ MEM_ALLOCATE_DONE:
 	if (ret) {
 		dev_err(afe->dev, "%s(), error, id %d, set format %d, ret %d\n",
 			__func__, id, format, ret);
-		return ret;
+		goto err_release;
 	}
 #if IS_ENABLED(CONFIG_SND_SOC_MTK_AUDIO_DSP)
 	afe_pcm_ipi_to_dsp(AUDIO_DSP_TASK_PCM_HWPARAM,
 			   substream, params, dai, afe);
 #endif
-	if (!using_dram) {
-		dmab = kzalloc(sizeof(*dmab), GFP_KERNEL);
-		if (!dmab)
-			return -ENOMEM;
-		dmab->area = substream->runtime->dma_area;
-		dmab->addr = substream->runtime->dma_addr;
-		dmab->bytes = substream->runtime->dma_bytes;
-		dmab->dev = substream->dma_buffer.dev;
-		snd_pcm_set_runtime_buffer(substream, dmab);
-	}
-
 #if IS_ENABLED(CONFIG_MTK_SCP_AUDIO)
 	afe_pcm_ipi_to_scp(AUDIO_DSP_TASK_PCM_HWPARAM,
 			   substream, params, dai, afe);
 #endif
 
 	return 0;
+
+err_release:
+	substream->dma_buffer = prealloc;
+	mtk_afe_fe_release_buffer(afe, cpu_dai, substream);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_afe_fe_hw_params);
 
@@ -527,51 +591,7 @@ int mtk_afe_fe_hw_free(struct snd_pcm_substream *substream,
 		ultra_stop_memif(afe);
 #endif
 
-	if (memif->using_sram == 0 && afe->release_dram_resource)
-		afe->release_dram_resource(afe->dev);
-
-	// mmap do not free buffer
-	if (memif->use_mmap_share_mem) {
-		kfree(substream->runtime->dma_buffer_p);
-		snd_pcm_set_runtime_buffer(substream, NULL);
-		return 0;
-	}
-
-#if IS_ENABLED(CONFIG_SND_SOC_MTK_SRAM)
-	if (memif->using_sram) {
-		memif->using_sram = 0;
-		kfree(substream->runtime->dma_buffer_p);
-		snd_pcm_set_runtime_buffer(substream, NULL);
-		return mtk_audio_sram_free(afe->sram, substream);
-	} else
-#endif
-	{
-#if IS_ENABLED(CONFIG_SND_SOC_MTK_AUDIO_DSP)
-		if (is_adsp_genpool_addr_valid(substream))
-			return mtk_adsp_free_mem(substream);
-#endif
-#if IS_ENABLED(CONFIG_MTK_SCP_AUDIO)
-		if (is_scp_genpool_addr_valid(substream))
-			return mtk_scp_free_mem(substream);
-#endif
-#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
-		// ultrasound uses reserve dram, ignore free
-		if (is_ultra_reserved_dram_addr_valid(substream)) {
-			kfree(substream->runtime->dma_buffer_p);
-			snd_pcm_set_runtime_buffer(substream, NULL);
-			return 0;
-		}
-#endif
-#if IS_ENABLED(CONFIG_MTK_VOW_SUPPORT)
-		// vow uses reserve dram, ignore free
-		if (memif->vow_barge_in_using_dram) {
-			memif->vow_barge_in_using_dram = false;
-			return 0;
-		}
-#endif
-
-		return snd_pcm_lib_free_pages(substream);
-	}
+	return mtk_afe_fe_release_buffer(afe, cpu_dai, substream);
 }
 EXPORT_SYMBOL_GPL(mtk_afe_fe_hw_free);
 

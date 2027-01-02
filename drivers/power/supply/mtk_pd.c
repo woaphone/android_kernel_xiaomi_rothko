@@ -780,7 +780,7 @@ static int pd_dcs_set_charger(struct chg_alg_device *alg)
 	bool chg2_chip_enabled = false;
 	int ret;
 	int ichg1_min = -1, ichg2_min = -1;
-	int aicr1_min = -1;
+	int aicr1_min = -1, aicr2_min = -1;
 
 	pd = dev_get_drvdata(&alg->dev);
 
@@ -826,9 +826,16 @@ static int pd_dcs_set_charger(struct chg_alg_device *alg)
 			pd->charging_current_limit2 < ichg2_min)
 			pd->charging_current2 = 0;
 	}
+	pd->input_current2 = pd->charging_current2;
+	if (pd->input_current_limit2 >= 0) {
+		pd->input_current2 = min(pd->input_current2, pd->input_current_limit2);
+		ret = pd_hal_get_min_input_current(alg, CHG2, &aicr2_min);
+		if (!ret && pd->input_current2 < aicr2_min)
+			pd->input_current2 = 0;
+	}
 	mutex_unlock(&pd->data_lock);
 
-	if (pd->input_current1 == 0 ||
+	if (pd->input_current1 == 0 || pd->input_current2 == 0 ||
 		pd->charging_current1 == 0 ||
 		pd->charging_current2 == 0) {
 		pd_err("current is zero %d %d %d\n",
@@ -843,23 +850,15 @@ static int pd_dcs_set_charger(struct chg_alg_device *alg)
 	chg2_chip_enabled = pd_hal_is_chip_enable(alg, CHG2);
 	pd_dbg("chg2_en:%d %d %d\n",
 		chg2_enable, chg2_chip_enabled, pd->state);
-	if (pd->state == PD_RUN) {
+	if (pd->state == PD_RUN || pd->state == PD_TUNING) {
 		if (!chg2_chip_enabled)
 			pd_hal_charger_enable_chip(alg, CHG2, true);
 		pd_hal_enable_charger(alg, CHG2, true);
 		pd_hal_set_input_current(alg,
-			CHG2, pd->charging_current2);
+			CHG2, pd->input_current2);
 		pd_hal_set_charging_current(alg,
 			CHG2, pd->charging_current2);
 
-		pd_hal_set_eoc_current(alg, CHG1,
-			pd->dual_polling_ieoc);
-		pd_hal_enable_termination(alg, CHG1, false);
-		pd_hal_safety_check(alg, pd->dual_polling_ieoc);
-	} else if (pd->state == PD_TUNING) {
-		if (!chg2_chip_enabled)
-			pd_hal_charger_enable_chip(alg, CHG2, true);
-		pd_hal_enable_charger(alg, CHG2, true);
 		pd_hal_set_eoc_current(alg, CHG1, pd->dual_polling_ieoc);
 		pd_hal_enable_termination(alg, CHG1, false);
 		pd_hal_safety_check(alg, pd->dual_polling_ieoc);
@@ -945,6 +944,14 @@ static int _pd_start_algo(struct chg_alg_device *alg)
 		goto skip;
 	}
 
+	/* Positive limits are applied by __pd_run() on every iteration. */
+	if (!pd->input_current_limit1 || !pd->charging_current_limit1 ||
+	    (alg->config == DUAL_CHARGERS_IN_SERIES &&
+	     (!pd->input_current_limit2 || !pd->charging_current_limit2))) {
+		ret_value = ALG_NOT_READY;
+		goto skip;
+	}
+
 	do {
 		pd_info("%s state:%d %s %d\n", __func__,
 			pd->state,
@@ -963,12 +970,7 @@ static int _pd_start_algo(struct chg_alg_device *alg)
 				pd->state = PD_TA_NOT_SUPPORT;
 			else if (ret_value == ALG_READY) {
 				uisoc = pd_hal_get_uisoc(alg);
-				if (pd->input_current_limit1 != -1 ||
-					pd->charging_current_limit1 != -1 ||
-					pd->input_current_limit2 != -1 ||
-					pd->charging_current_limit2 != -1)
-					ret_value = ALG_NOT_READY;
-				else if (uisoc >= pd->pd_stop_battery_soc ||
+				if (uisoc >= pd->pd_stop_battery_soc ||
 					(uisoc == -1 && pd->ref_vbat > pd->vbat_threshold))
 					ret_value = ALG_WAIVER;
 				else {

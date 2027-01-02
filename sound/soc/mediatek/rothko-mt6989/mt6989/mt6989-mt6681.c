@@ -616,8 +616,9 @@ static int mt6989_mt6681_init(struct snd_soc_pcm_runtime *rtd)
 	snd_soc_dapm_disable_pin(dapm, EXT_SPK_AMP_W_NAME);
 #if IS_ENABLED(CONFIG_SND_SOC_MT6681_ACCDET)
 	return mt6681_accdet_init(codec_component, rtd->card);
-#endif
+#else
 	return 0;
+#endif
 }
 
 static int mt6989_i2s_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -2273,18 +2274,13 @@ static const struct of_device_id mt6989_mt6681_dt_match[] = {
 };
 #endif
 
-static const struct dev_pm_ops mt6989_mt6681_pm_ops = {
-	.poweroff = snd_soc_poweroff,
-	.restore = snd_soc_resume,
-};
-
 static struct platform_driver mt6989_mt6681_driver = {
 	.driver = {
 		.name = "mt6989-mt6681",
 #if IS_ENABLED(CONFIG_OF)
 		.of_match_table = mt6989_mt6681_dt_match,
 #endif
-		.pm = &mt6989_mt6681_pm_ops,
+		.pm = &snd_soc_pm_ops,
 	},
 	.probe = mt6989_mt6681_dev_probe,
 };

@@ -229,6 +229,7 @@ void gpueb_timesync_suspend(void)
 		return;
 
 	hrtimer_cancel(&timesync_refresh_timer);
+	cancel_work_sync(&timesync_ctx.work);
 
 	/* snchronize new sched_clock base to co-processors */
 	timesync_sync_base(TIMESYNC_FLAG_SYNC |

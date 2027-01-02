@@ -128,9 +128,12 @@ struct ft3683 {
 	bool double_tap_enabled;
 	s32 nonui_mode;
 	bool gesture_armed;
+	bool irq_wake_enabled;
 	bool gesture_irq_pending;
+	struct work_struct gesture_work;
 	/* Xiaomi mode surface (0..31) and hardware-backed switches. */
 	bool fod_enabled;
+	bool pending_fod_apply;
 	bool fod_icon_enabled;
 	bool fod_pressed;
 	bool fod_gesture_slot_active;
@@ -138,6 +141,7 @@ struct ft3683 {
 	u32 fod_overlap;
 	bool aod_enabled;
 	bool charger_mode;
+	bool pending_charger_apply;
 	struct work_struct charger_work;
 	struct notifier_block psy_nb;
 	bool psy_nb_registered;
@@ -379,7 +383,10 @@ static int __maybe_unused ft3683_set_ex_mode(struct ft3683 *ts, u8 mode, bool en
 
 static int ft3683_set_charger(struct ft3683 *ts, bool enable)
 {
-	return ft3683_write_reg(ts, FT_REG_CHARGING, enable ? 1 : 0);
+	int ret = ft3683_write_reg(ts, FT_REG_CHARGING, enable ? 1 : 0);
+
+	ts->pending_charger_apply = !!ret;
+	return ret;
 }
 
 /* Current USB/charger online state, or -ENODEV if no psy readable yet. */
@@ -416,7 +423,10 @@ static void ft3683_charger_work(struct work_struct *work)
 		return;
 
 	mutex_lock(&ts->pm_lock);
+	if (ts->charger_mode == online && !ts->pending_charger_apply)
+		goto out_unlock;
 	ts->charger_mode = online;
+	ts->pending_charger_apply = true;
 	/*
 	 * Stock ft3683 refuses SPI in deep suspend; the cached value
 	 * is restored by ft3683_restore_modes_locked() on wake/reset.
@@ -432,6 +442,7 @@ static void ft3683_charger_work(struct work_struct *work)
 			dev_warn(&ts->spi->dev, "set charger mode %d failed: %d",
 				 online, ret);
 	}
+out_unlock:
 	mutex_unlock(&ts->pm_lock);
 }
 
@@ -439,8 +450,10 @@ static int ft3683_psy_notifier(struct notifier_block *nb, unsigned long event,
 			       void *data)
 {
 	struct ft3683 *ts = container_of(nb, struct ft3683, psy_nb);
+	const struct power_supply *psy = data;
 
-	if (event != PSY_EVENT_PROP_CHANGED)
+	if (event != PSY_EVENT_PROP_CHANGED || !psy ||
+	    (strcmp(psy->desc->name, "usb") && strcmp(psy->desc->name, "primary_chg")))
 		return NOTIFY_DONE;
 	/* Never do SPI (or sleeping psy reads) in notifier context. */
 	schedule_work(&ts->charger_work);
@@ -523,7 +536,7 @@ static bool ft3683_slot_empty(const u8 *p, u8 type)
 		return true;
 	if (event == 3)
 		return true;
-	if (type == 0 && !p[0] && !p[1] && !p[2] && !p[3])
+	if (type == 0 && !p[0] && !p[1] && !p[2] && !p[3] && !p[4] && !p[5])
 		return true;
 	return false;
 }
@@ -783,6 +796,15 @@ static int ft3683_report(struct ft3683 *ts, const u8 *data, bool fod_down)
 	return 0;
 }
 
+static bool ft3683_wants_gesture(struct ft3683 *ts)
+{
+	if (ts->nonui_mode == 2)
+		return false;
+	if (ts->nonui_mode)
+		return ts->fod_enabled;
+	return ts->fod_enabled || ts->double_tap_enabled || ts->aod_enabled;
+}
+
 /* Caller holds ts->lock. */
 static void ft3683_handle_gesture_locked(struct ft3683 *ts)
 {
@@ -809,6 +831,9 @@ static void ft3683_handle_gesture_locked(struct ft3683 *ts)
 				if (!ts->fod_enabled)
 					(void)ft3683_rmw_reg(ts, FT_REG_FOD,
 							     FT_FOD_ENABLE_BIT, false);
+				/* Defer sleep since disable_irq() waits for this thread. */
+				if (!ft3683_wants_gesture(ts))
+					schedule_work(&ts->gesture_work);
 				return;
 			}
 			if (!ts->fod_enabled || ts->nonui_mode == 2)
@@ -1010,22 +1035,13 @@ static int ft3683_write_palm(void *data, bool enable)
 	return ret;
 }
 
-static bool ft3683_wants_gesture(struct ft3683 *ts)
-{
-	return ts->fod_enabled ||
-	       ((ts->double_tap_enabled || ts->aod_enabled) &&
-		ts->nonui_mode == 0);
-}
-
-/* Caller holds pm_lock (never ts->lock, so disable_irq cannot deadlock irq). */
-static int ft3683_enter_sleep_locked(struct ft3683 *ts)
+/* Caller holds pm_lock with the normal IRQ masked. */
+static void ft3683_enter_sleep_locked(struct ft3683 *ts)
 {
 	static const u8 gesture_regs[] = { 0xd1, 0xd2, 0xd5, 0xd6, 0xd7, 0xd8 };
 	unsigned int i;
 	int ret;
 
-	if (ts->suspended || ts->tui_active)
-		return 0;
 	if (ft3683_wants_gesture(ts)) {
 		mutex_lock(&ts->lock);
 		ft3683_release_all(ts);
@@ -1044,14 +1060,15 @@ static int ft3683_enter_sleep_locked(struct ft3683 *ts)
 		if (!ret) {
 			ts->gesture_armed = true;
 			mutex_unlock(&ts->lock);
-			enable_irq_wake(ts->spi->irq);
-			ts->suspended = true;
-			return 0;
+			ret = enable_irq_wake(ts->spi->irq);
+			ts->irq_wake_enabled = !ret;
+			if (ret)
+				dev_warn(&ts->spi->dev, "enable IRQ wake failed: %d\n", ret);
+			return;
 		}
 		mutex_unlock(&ts->lock);
 		dev_warn(&ts->spi->dev, "enter gesture mode failed: %d, falling back to sleep\n", ret);
 	}
-	disable_irq(ts->spi->irq);
 	mutex_lock(&ts->lock);
 	ret = ft3683_write_reg(ts, 0xa5, 3);
 	ft3683_release_all(ts);
@@ -1061,8 +1078,6 @@ static int ft3683_enter_sleep_locked(struct ft3683 *ts)
 	ret = ft3683_select_suspend_pinctrl(ts);
 	if (ret)
 		dev_warn(&ts->spi->dev, "select suspend pinctrl failed: %d\n", ret);
-	ts->suspended = true;
-	return 0;
 }
 
 /* Caller holds pm_lock and ts->lock after controller wake/reset. */
@@ -1106,19 +1121,21 @@ static void ft3683_restore_modes_locked(struct ft3683 *ts)
 	}
 }
 
+static void ft3683_disable_irq_wake(struct ft3683 *ts)
+{
+	if (ts->irq_wake_enabled) {
+		disable_irq_wake(ts->spi->irq);
+		ts->irq_wake_enabled = false;
+	}
+}
+
 static int ft3683_exit_sleep_locked(struct ft3683 *ts)
 {
 	int attempt, ret = 0;
-	bool was_gesture;
+	bool was_gesture = ts->gesture_armed;
 	bool keep_fod = false;
 
-	if (!ts->suspended || ts->tui_active)
-		return 0;
-	was_gesture = ts->gesture_armed;
-	if (was_gesture) {
-		disable_irq_wake(ts->spi->irq);
-		disable_irq(ts->spi->irq);
-	}
+	ft3683_disable_irq_wake(ts);
 	ft3683_select_active_pinctrl(ts);
 	mutex_lock(&ts->lock);
 	ts->gesture_armed = false;
@@ -1153,26 +1170,79 @@ static int ft3683_exit_sleep_locked(struct ft3683 *ts)
 			if (!ret)
 				break;
 		}
-		if (!ret) {
-			ft3683_ensure_point_mode(ts);
-			ft3683_restore_modes_locked(ts);
-		} else {
-			dev_warn(&ts->spi->dev,
-				 "resume identify failed: %d, re-enabling irq anyway\n",
-				 ret);
+		if (ret) {
+			dev_warn(&ts->spi->dev, "resume identify failed: %d\n", ret);
+			mutex_unlock(&ts->lock);
+			return ret;
 		}
-	} else {
-		ft3683_restore_modes_locked(ts);
+		ft3683_ensure_point_mode(ts);
 	}
-	mutex_unlock(&ts->lock);
-	ts->suspended = false;
-	enable_irq(ts->spi->irq);
+	ft3683_restore_modes_locked(ts);
 #if IS_ENABLED(CONFIG_ROTHKO_TOUCH_BOOST)
-	/* Re-apply game IRQ boost state after resume. */
-	rothko_touch_boost_game_mode(
-		ts->game_modes[XIAOMI_TOUCH_MODE_GAME_MODE] != 0);
+	{
+		bool game_mode = ts->game_modes[XIAOMI_TOUCH_MODE_GAME_MODE] != 0;
+
+		mutex_unlock(&ts->lock);
+		/* Re-apply game IRQ boost state after resume. */
+		rothko_touch_boost_game_mode(game_mode);
+	}
+#else
+	mutex_unlock(&ts->lock);
 #endif
-	return ret;
+	return 0;
+}
+
+/* Caller holds pm_lock, never ts->lock across disable_irq(). */
+static int ft3683_reconcile_sleep_locked(struct ft3683 *ts)
+{
+	bool sleep = ts->panel_blanked || ts->pm_suspended;
+	bool keep_fod;
+	int ret;
+
+	if (ts->tui_active || (!sleep && !ts->suspended))
+		return 0;
+	if (sleep && ts->suspended) {
+		if (ts->gesture_armed == ft3683_wants_gesture(ts))
+			return 0;
+		mutex_lock(&ts->lock);
+		keep_fod = ts->fod_gesture_slot_active;
+		mutex_unlock(&ts->lock);
+		if (keep_fod)
+			return 0;
+	}
+
+	/* Deep sleep and failed identification already own one IRQ mask. */
+	if (!ts->suspended || ts->gesture_armed)
+		disable_irq(ts->spi->irq);
+	if (ts->suspended) {
+		ret = ft3683_exit_sleep_locked(ts);
+		if (ret)
+			return ret;
+	}
+	if (sleep)
+		ft3683_enter_sleep_locked(ts);
+	ts->suspended = sleep;
+	if (!sleep || ts->gesture_armed)
+		enable_irq(ts->spi->irq);
+	return 0;
+}
+
+static void ft3683_gesture_work(struct work_struct *work)
+{
+	struct ft3683 *ts = container_of(work, struct ft3683, gesture_work);
+
+	mutex_lock(&ts->pm_lock);
+	if (!ts->pm_suspended && ts->panel_blanked)
+		ft3683_reconcile_sleep_locked(ts);
+	mutex_unlock(&ts->pm_lock);
+}
+
+static void ft3683_release_gesture(void *data)
+{
+	struct ft3683 *ts = data;
+
+	disable_work_sync(&ts->gesture_work);
+	ft3683_disable_irq_wake(ts);
 }
 
 static int ft3683_panel_blank(void *data, bool blank)
@@ -1182,10 +1252,8 @@ static int ft3683_panel_blank(void *data, bool blank)
 
 	mutex_lock(&ts->pm_lock);
 	ts->panel_blanked = blank;
-	if (blank)
-		ret = ft3683_enter_sleep_locked(ts);
-	else if (!ts->pm_suspended)
-		ret = ft3683_exit_sleep_locked(ts);
+	if (!ts->pm_suspended)
+		ret = ft3683_reconcile_sleep_locked(ts);
 	mutex_unlock(&ts->pm_lock);
 	return ret;
 }
@@ -1300,12 +1368,14 @@ static int ft3683_set_mode(struct ft3683 *ts, struct xiaomi_touch_request *req)
 		if (value < 0 || value > 3)
 			return -EINVAL;
 		mutex_lock(&ts->lock);
-		if (ts->tui_active || (ts->suspended && !ts->gesture_armed)) {
+		if (ts->tui_active || ts->pm_suspended ||
+		    (ts->suspended && !ts->gesture_armed)) {
 			ts->fod_enabled = enable;
+			ts->pending_fod_apply = ts->pm_suspended && ts->gesture_armed;
 			if (!enable && !ts->fod_gesture_slot_active)
 				ft3683_set_fod_pressed_locked(ts, false);
 			mutex_unlock(&ts->lock);
-			return 0;
+			break;
 		}
 		if (!enable && ts->fod_gesture_slot_active) {
 			/* Keep hardware FOD armed until the active screen-off press lifts. */
@@ -1324,25 +1394,24 @@ static int ft3683_set_mode(struct ft3683 *ts, struct xiaomi_touch_request *req)
 				ft3683_set_fod_pressed_locked(ts, false);
 		}
 		mutex_unlock(&ts->lock);
-		return ret;
+		if (ret)
+			return ret;
+		break;
 	}
 	case FT_MODE_AOD_ENABLE:
 		if (value < 0)
 			return -EINVAL;
-		/* fts_update_gesture_state@0x6fd0: applied on suspend via 0xD0. */
 		mutex_lock(&ts->lock);
 		ts->aod_enabled = value != 0;
 		mutex_unlock(&ts->lock);
-		return 0;
+		break;
 	case FT_MODE_DOUBLETAP:
 		if (value < 0)
 			return -EINVAL;
 		mutex_lock(&ts->lock);
 		ts->double_tap_enabled = value != 0;
 		mutex_unlock(&ts->lock);
-		/* Gesture wiring is re-applied at suspend via
-		 * ft3683_enter_sleep_locked(); no immediate register write. */
-		return 0;
+		break;
 	case XIAOMI_TOUCH_MODE_GRIP_MODE:
 		if (req->length == 0 || req->length > ARRAY_SIZE(ts->edge_values))
 			return -EINVAL;
@@ -1357,14 +1426,14 @@ static int ft3683_set_mode(struct ft3683 *ts, struct xiaomi_touch_request *req)
 		mutex_lock(&ts->lock);
 		ts->fod_icon_enabled = value != 0;
 		mutex_unlock(&ts->lock);
-		return 0;
+		break;
 	case FT_MODE_NONUI:
 		if (value < 0)
 			return -EINVAL;
 		mutex_lock(&ts->lock);
 		ts->nonui_mode = value;
 		mutex_unlock(&ts->lock);
-		return 0;
+		break;
 	case XIAOMI_TOUCH_MODE_DEBUG_LEVEL:
 		ts->debug_level = value;
 		return 0;
@@ -1454,6 +1523,10 @@ static int ft3683_set_mode(struct ft3683 *ts, struct xiaomi_touch_request *req)
 	default:
 		return -EOPNOTSUPP;
 	}
+
+	if (ts->pm_suspended)
+		return 0;
+	return ft3683_reconcile_sleep_locked(ts);
 }
 
 static int ft3683_xiaomi_request(void *data, struct xiaomi_touch_request *request)
@@ -1704,7 +1777,7 @@ static int ft3683_tui_exit(void)
 	wake_up_all(&ts->tui_wait);
 	dev_info(&ts->spi->dev, "TUI exit: spi clk off, irq on, raw on, rate 135\n");
 	if (ts->pm_suspended || ts->panel_blanked)
-		(void)ft3683_enter_sleep_locked(ts);
+		(void)ft3683_reconcile_sleep_locked(ts);
 	mutex_unlock(&ts->pm_lock);
 	return 0;
 }
@@ -1760,6 +1833,7 @@ static int ft3683_probe(struct spi_device *spi)
 	mutex_init(&ts->lock);
 	mutex_init(&ts->pm_lock);
 	INIT_WORK(&ts->charger_work, ft3683_charger_work);
+	INIT_WORK(&ts->gesture_work, ft3683_gesture_work);
 	init_waitqueue_head(&ts->tui_wait);
 	spi_set_drvdata(spi, ts);
 	ts->max_points = FT3683_POINTS;
@@ -1836,6 +1910,7 @@ static int ft3683_probe(struct spi_device *spi)
 	{
 		bool online;
 
+		ts->pending_charger_apply = true;
 		if (!ft3683_charger_online(&online)) {
 			int cret;
 
@@ -1883,6 +1958,9 @@ static int ft3683_probe(struct spi_device *spi)
 		 spi->irq, fw_ver, !!ts->cs_spi_mode, ts->coords[0], ts->coords[2],
 		 ts->coords[1], ts->coords[3], ts->factor);
 	device_init_wakeup(dev, true);
+	ret = devm_add_action_or_reset(dev, ft3683_release_gesture, ts);
+	if (ret)
+		return ret;
 	ret = devm_xiaomi_touch_register(dev, &ft3683_xiaomi_ops, ts, ts->factor);
 	if (ret)
 		return ret;
@@ -1911,7 +1989,9 @@ static int ft3683_suspend(struct device *dev)
 
 	mutex_lock(&ts->pm_lock);
 	WRITE_ONCE(ts->pm_suspended, true);
-	ret = ft3683_enter_sleep_locked(ts);
+	ret = ft3683_reconcile_sleep_locked(ts);
+	if (ret)
+		WRITE_ONCE(ts->pm_suspended, false);
 	mutex_unlock(&ts->pm_lock);
 	return ret;
 }
@@ -1922,24 +2002,21 @@ static int ft3683_resume(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&ts->pm_lock);
+	mutex_lock(&ts->lock);
 	WRITE_ONCE(ts->pm_suspended, false);
-	if (!ts->panel_blanked) {
-		mutex_lock(&ts->lock);
-		ts->gesture_irq_pending = false;
-		mutex_unlock(&ts->lock);
-		ret = ft3683_exit_sleep_locked(ts);
-	} else {
-		mutex_lock(&ts->lock);
-		if (ts->gesture_irq_pending) {
-			ts->gesture_irq_pending = false;
-			if (ts->gesture_armed) {
-				pm_stay_awake(&ts->spi->dev);
-				ft3683_handle_gesture_locked(ts);
-				pm_relax(&ts->spi->dev);
-			}
-		}
-		mutex_unlock(&ts->lock);
+	if (ts->panel_blanked && ts->gesture_armed && ts->gesture_irq_pending) {
+		pm_stay_awake(&ts->spi->dev);
+		ft3683_handle_gesture_locked(ts);
+		pm_relax(&ts->spi->dev);
 	}
+	ts->gesture_irq_pending = false;
+	if (ts->pending_fod_apply && ts->panel_blanked && ft3683_wants_gesture(ts) &&
+	    (ts->fod_enabled || !ts->fod_gesture_slot_active))
+		ret = ft3683_rmw_reg(ts, FT_REG_FOD, FT_FOD_ENABLE_BIT, ts->fod_enabled);
+	ts->pending_fod_apply = false;
+	mutex_unlock(&ts->lock);
+	if (!ret)
+		ret = ft3683_reconcile_sleep_locked(ts);
 	mutex_unlock(&ts->pm_lock);
 	return ret;
 }

@@ -16,6 +16,7 @@
 #include <linux/uaccess.h>
 #include <linux/sched.h>
 #include <linux/nstree.h>
+#include <linux/export.h>
 
 #include "util.h"
 
@@ -35,6 +36,7 @@ struct ipc_namespace init_ipc_ns = {
 #endif
 	.ns.ns_type = ns_common_type(&init_ipc_ns),
 };
+EXPORT_SYMBOL_GPL(init_ipc_ns);
 
 struct msg_msgseg {
 	struct msg_msgseg *next;

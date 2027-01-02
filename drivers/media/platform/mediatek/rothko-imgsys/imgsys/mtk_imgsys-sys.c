@@ -47,8 +47,16 @@ struct imgsys_daemon_info
 	atomic_t is_thread_run;
 };
 
-static struct imgsys_daemon_info s_daemon_info = {.daemon_task = NULL};
-static struct mtk_imgsys_dev *g_imgsys_dev = NULL;
+enum imgsys_power_state {
+	IMGSYS_POWER_IDLE,
+	IMGSYS_POWER_QUEUED,
+	IMGSYS_POWER_RUNNING,
+	IMGSYS_POWER_CANCELLED,
+};
+
+static DEFINE_MUTEX(imgsys_power_lock);
+static struct imgsys_daemon_info s_daemon_info;
+static struct mtk_imgsys_dev *g_imgsys_dev;
 extern int imgsys_daemon_create(struct imgsys_daemon_info *info, int (*threadfn)(void *data), const char name[], bool is_fifo);
 #endif
 
@@ -1668,6 +1676,7 @@ static void gce_put_work(struct gce_work *gwork)
 	list_del(&gwork->entry);
 	list_add_tail(&gwork->entry, &gwork_pool->free_list);
 	spin_unlock(&gwork_pool->lock);
+	wake_up_interruptible(&gwork_pool->waitq);
 	kref_put(&gwork_pool->kref, pool_release);
 
 }
@@ -1726,6 +1735,7 @@ static void reqfd_cbinfo_put_work(struct reqfd_cbinfo_t *work)
 	list_del(&gwork->entry);
 	list_add_tail(&gwork->entry, &work_pool->free_list);
 	spin_unlock(&work_pool->lock);
+	wake_up_interruptible(&work_pool->waitq);
 	kref_put(&work_pool->kref, pool_release);
 
 }
@@ -2758,6 +2768,8 @@ static int mtk_imgsys_hw_flush_pipe_jobs(struct mtk_imgsys_pipe *pipe)
 	return 0;
 }
 
+static bool imgsys_ccu_rproc_booted;
+
 static int mtk_imgsys_power_ctrl_ccu(struct mtk_imgsys_dev *imgsys_dev, int on_off)
 {
 	int ret = 0;
@@ -2774,17 +2786,25 @@ static int mtk_imgsys_power_ctrl_ccu(struct mtk_imgsys_dev *imgsys_dev, int on_o
 #else
 		ret = rproc_boot(imgsys_dev->rproc_ccu_handle);
 #endif
-		if (ret)
-			dev_info(imgsys_dev->dev, "boot ccu rproc fail\n");
+		if (ret) {
+			imgsys_ccu_rproc_booted = false;
+			dev_err(imgsys_dev->dev, "boot ccu rproc failed: %d\n", ret);
+		} else {
+			imgsys_ccu_rproc_booted = true;
+		}
 	} else {
-		if (imgsys_dev->rproc_ccu_handle)
+		if (!imgsys_ccu_rproc_booted)
+			goto out;
+		if (imgsys_dev->rproc_ccu_handle) {
 #if IS_ENABLED(CONFIG_MTK_CCU_DEBUG)
 			rproc_shutdownx(imgsys_dev->rproc_ccu_handle, RPROC_UID_IMG);
 #else
 			rproc_shutdown(imgsys_dev->rproc_ccu_handle);
 #endif
-		else
+			imgsys_ccu_rproc_booted = false;
+		} else {
 			ret = -EINVAL;
+		}
 	}
 
 out:
@@ -2837,28 +2857,12 @@ static void mtk_imgsys_sys_mod_put(struct mtk_imgsys_dev *imgsys_dev)
 	kref_put(kref, module_uninit);
 }
 
-static int mtk_imgsys_worker_power_on(void *data)
+static void mtk_imgsys_power_on_once(struct mtk_imgsys_dev *imgsys_dev)
 {
-	int ret, i;
-#ifdef OPLUS_FEATURE_CAMERA_COMMON
-	struct mtk_imgsys_dev *imgsys_dev = NULL;
-	struct mtk_imgsys_dvfs *dvfs_info = NULL;
-	printk("%s: worker_func launch", __func__);
-	while (1)
-	{
-		printk("%s: wait", __func__);
-		wait_event_interruptible(s_daemon_info.wq, atomic_read(&s_daemon_info.is_thread_run));
-		printk("%s: task enqueu", __func__);
-		imgsys_dev = g_imgsys_dev;
-		dvfs_info = &imgsys_dev->dvfs_info;
-#else
-	struct mtk_imgsys_dev *imgsys_dev = data;
 	struct mtk_imgsys_dvfs *dvfs_info = &imgsys_dev->dvfs_info;
-#endif
-    ret = 0;
-	i= 0;
+	int ret, i;
+
 	dev_info(imgsys_dev->dev, "%s+", __func__);
-		mtk_imgsys_power_ctrl_ccu(imgsys_dev, 1);
 	if (IS_ERR_OR_NULL(dvfs_info->mmdvfs_clk)) {
         if (imgsys_dbg_enable())
 		dev_dbg(dvfs_info->dev,
@@ -2896,12 +2900,57 @@ static int mtk_imgsys_worker_power_on(void *data)
 			"%s: imgsys_quick_onoff_enable(%d)\n",
 			__func__, imgsys_quick_onoff_enable());
 
-	complete(&imgsys_dev->comp);
 	dev_info(imgsys_dev->dev, "%s-", __func__);
-#ifdef OPLUS_FEATURE_CAMERA_COMMON
-	atomic_set(&s_daemon_info.is_thread_run, 0);
-	}
+}
+
+static void mtk_imgsys_power_off(struct mtk_imgsys_dev *imgsys_dev)
+{
+	if (!imgsys_quick_onoff_enable()) {
+#if DVFS_QOS_READY
+		mtk_imgsys_power_ctrl(imgsys_dev, false);
+#else
+		pm_runtime_put_sync(imgsys_dev->dev);
 #endif
+	}
+	mtk_imgsys_sys_mod_put(imgsys_dev);
+}
+
+static int mtk_imgsys_worker_power_on(void *data)
+{
+	struct mtk_imgsys_dev *imgsys_dev;
+	atomic_t *state = &s_daemon_info.is_thread_run;
+
+	for (;;) {
+		wait_event(s_daemon_info.wq, kthread_should_stop() ||
+			   atomic_read(state) == IMGSYS_POWER_QUEUED);
+		if (kthread_should_stop())
+			break;
+
+		mutex_lock(&imgsys_power_lock);
+		if (atomic_read(state) != IMGSYS_POWER_QUEUED) {
+			mutex_unlock(&imgsys_power_lock);
+			continue;
+		}
+		imgsys_dev = g_imgsys_dev;
+		atomic_set(state, IMGSYS_POWER_RUNNING);
+		mutex_unlock(&imgsys_power_lock);
+
+		mtk_imgsys_power_on_once(imgsys_dev);
+
+		mutex_lock(&imgsys_power_lock);
+		if (atomic_read(state) == IMGSYS_POWER_CANCELLED) {
+			/* Keep retries out until the late power-on has been undone. */
+			mutex_unlock(&imgsys_power_lock);
+			mtk_imgsys_power_off(imgsys_dev);
+			mutex_lock(&imgsys_power_lock);
+			atomic_set(state, IMGSYS_POWER_IDLE);
+		} else {
+			atomic_set(state, IMGSYS_POWER_IDLE);
+			complete(&imgsys_dev->comp);
+		}
+		g_imgsys_dev = NULL;
+		mutex_unlock(&imgsys_power_lock);
+	}
 	return 0;
 }
 
@@ -3046,6 +3095,7 @@ static int mtk_imgsys_worker_hcp_init(struct mtk_imgsys_dev *imgsys_dev)
 	if (ret) {
 		dev_info(imgsys_dev->dev, "%s: gce work pool allocate failed %d\n",
 			__func__, ret);
+		mutex_destroy(&imgsys_dev->req_fd_cache.lock);
 		return ret;
 		//goto err_power_off;
 	}
@@ -3054,6 +3104,8 @@ static int mtk_imgsys_worker_hcp_init(struct mtk_imgsys_dev *imgsys_dev)
 	if (ret) {
 		dev_info(imgsys_dev->dev, "%s: reqafd cbinfo work pool allocate failed %d\n",
 			__func__, ret);
+		work_pool_uninit(&imgsys_dev->gwork_pool);
+		mutex_destroy(&imgsys_dev->req_fd_cache.lock);
 		return ret;
 		//goto err_power_off;
 	}
@@ -3078,13 +3130,20 @@ static int mtk_imgsys_worker_hcp_init(struct mtk_imgsys_dev *imgsys_dev)
 	return 0;
 }
 
+static void mtk_imgsys_hcp_disconnect(struct mtk_imgsys_dev *imgsys_dev);
+
 static int mtk_imgsys_hw_connect(struct mtk_imgsys_dev *imgsys_dev)
 {
 	int ret = 0;
 	u32 user_cnt = 0;
-	struct task_struct *power_task;
+	bool timed_out;
 
-IMGSYS_SYSTRACE_BEGIN("imgsys_fw-init:\n");
+	mutex_lock(&imgsys_power_lock);
+	if (g_imgsys_dev) {
+		mutex_unlock(&imgsys_power_lock);
+		return -EBUSY;
+	}
+	IMGSYS_SYSTRACE_BEGIN("imgsys_fw-init:\n");
 	user_cnt = atomic_read(&imgsys_dev->imgsys_user_cnt);
 	if (user_cnt != 0)
 		dev_info(imgsys_dev->dev,
@@ -3092,47 +3151,43 @@ IMGSYS_SYSTRACE_BEGIN("imgsys_fw-init:\n");
 			__func__, user_cnt);
 
 	atomic_set(&imgsys_dev->imgsys_user_cnt, 0);
-#if 1
+	/*
+	 * Best-effort CCU boot: do not abort camera IMGSYS streamon if BL31
+	 * rejects CCU dummy firmware (fail(15) / -EIO) under NoGZ.
+	 */
+	ret = mtk_imgsys_power_ctrl_ccu(imgsys_dev, 1);
+	if (ret) {
+		dev_warn(imgsys_dev->dev,
+			 "%s: CCU rproc boot failed (%d), continuing without aborting\n",
+			 __func__, ret);
+		ret = 0;
+	}
+
 	init_completion(&imgsys_dev->comp);
-#ifdef OPLUS_FEATURE_CAMERA_COMMON
 	if (!IS_ERR_OR_NULL(s_daemon_info.daemon_task)) {
-		power_task = s_daemon_info.daemon_task;
 		g_imgsys_dev = imgsys_dev;
-		atomic_set(&s_daemon_info.is_thread_run, 1);
+		atomic_set(&s_daemon_info.is_thread_run, IMGSYS_POWER_QUEUED);
+		mutex_unlock(&imgsys_power_lock);
 		wake_up(&s_daemon_info.wq);
-#else
-	power_task =
-		kthread_create(mtk_imgsys_worker_power_on, (void *)imgsys_dev, "imgsys_power_on");
-	if (!IS_ERR_OR_NULL(power_task)) {
-		sched_set_normal(power_task, -20);
-		wake_up_process(power_task);
-#endif
-	} else
-		mtk_imgsys_worker_power_on((void *)imgsys_dev);
+	} else {
+		mutex_unlock(&imgsys_power_lock);
+		mtk_imgsys_power_on_once(imgsys_dev);
+		complete(&imgsys_dev->comp);
+	}
 	ret = mtk_imgsys_worker_hcp_init(imgsys_dev);
-	wait_for_completion(&imgsys_dev->comp);
+	timed_out = !wait_for_completion_timeout(&imgsys_dev->comp, msecs_to_jiffies(3000));
 
 	IMGSYS_SYSTRACE_END();
-	if (ret != 0) {
-		dev_info(imgsys_dev->dev, "hcp init fail");
+	if (timed_out)
+		dev_err(imgsys_dev->dev, "imgsys power-on timed out\n");
+	if (!ret) {
+		if (!timed_out)
+			return 0;
+		mtk_imgsys_hcp_disconnect(imgsys_dev);
 		goto err_power_off;
 	}
 
-	dev_info(imgsys_dev->dev, "%s-", __func__);
-	return 0;
-#endif
-
-err_power_off:
-	if (!imgsys_quick_onoff_enable()) {
-	#if DVFS_QOS_READY
-		mtk_imgsys_power_ctrl(imgsys_dev, false);
-	#else
-		pm_runtime_put_sync(imgsys_dev->dev);
-	#endif
-	} else
-		dev_info(imgsys_dev->dev,
-			"%s: imgsys_quick_onoff_enable(%d)\n",
-			__func__, imgsys_quick_onoff_enable());
+	dev_info(imgsys_dev->dev, "hcp init fail: %d\n", ret);
 
     #if SMVR_DECOUPLE
     imgsys_dev->imgsys_pipe[0].imgsys_user_count = 0;
@@ -3158,24 +3213,27 @@ err_power_off:
 			"%s: mtk_hcp_release_working_buffer failed(%d)\n",
 			__func__, ret);
 	}
-    mtk_hcp_purge_msg(imgsys_dev->scp_pdev);
+	mtk_hcp_purge_msg(imgsys_dev->scp_pdev);
 
-	mutex_destroy(&imgsys_dev->req_fd_cache.lock);
-	//work_pool_uninit(&imgsys_dev->gwork_pool);
-	//work_pool_uninit(&imgsys_dev->reqfd_cbinfo_pool);
-	mtk_imgsys_sys_mod_put(imgsys_dev);
-
-	user_cnt = atomic_read(&imgsys_dev->imgsys_user_cnt);
-	if (user_cnt != 0)
-		dev_info(imgsys_dev->dev,
-			"%s: [ERROR] imgsys user count is not yet return to zero(%d)\n",
-			__func__, user_cnt);
-
-	return -EBUSY;
-
+err_power_off:
+	/* Serialize cancellation with the daemon claiming or finishing this request. */
+	mutex_lock(&imgsys_power_lock);
+	if (g_imgsys_dev != imgsys_dev) {
+		mutex_unlock(&imgsys_power_lock);
+		mtk_imgsys_power_off(imgsys_dev);
+	} else if (atomic_read(&s_daemon_info.is_thread_run) == IMGSYS_POWER_QUEUED) {
+		atomic_set(&s_daemon_info.is_thread_run, IMGSYS_POWER_IDLE);
+		g_imgsys_dev = NULL;
+		mutex_unlock(&imgsys_power_lock);
+		mtk_imgsys_power_ctrl_ccu(imgsys_dev, 0);
+	} else {
+		atomic_set(&s_daemon_info.is_thread_run, IMGSYS_POWER_CANCELLED);
+		mutex_unlock(&imgsys_power_lock);
+	}
+	return timed_out ? -ETIMEDOUT : -EBUSY;
 }
 
-static void mtk_imgsys_hw_disconnect(struct mtk_imgsys_dev *imgsys_dev)
+static void mtk_imgsys_hcp_disconnect(struct mtk_imgsys_dev *imgsys_dev)
 {
 	int ret;
 #if MTK_CM4_SUPPORT
@@ -3192,7 +3250,6 @@ static void mtk_imgsys_hw_disconnect(struct mtk_imgsys_dev *imgsys_dev)
 	scp_ipi_unregister(imgsys_dev->scp_pdev, SCP_IPI_DIP);
 #else
 	struct img_init_info info = {0};
-	u32 user_cnt = 0;
 	#if SMVR_DECOUPLE
     info.is_capture = 0;
     info.smvr_mode = 0;
@@ -3247,19 +3304,14 @@ static void mtk_imgsys_hw_disconnect(struct mtk_imgsys_dev *imgsys_dev)
 	mutex_destroy(&imgsys_dev->req_fd_cache.lock);
 	work_pool_uninit(&imgsys_dev->gwork_pool);
 	work_pool_uninit(&imgsys_dev->reqfd_cbinfo_pool);
+}
 
-	if (!imgsys_quick_onoff_enable()) {
-		#if DVFS_QOS_READY
-		mtk_imgsys_power_ctrl(imgsys_dev, false);
-		#else
-		pm_runtime_put_sync(imgsys_dev->dev);
-		#endif
-	} else
-		dev_info(imgsys_dev->dev,
-			"%s: imgsys_quick_onoff_enable(%d)\n",
-			__func__, imgsys_quick_onoff_enable());
+static void mtk_imgsys_hw_disconnect(struct mtk_imgsys_dev *imgsys_dev)
+{
+	u32 user_cnt;
 
-	mtk_imgsys_sys_mod_put(imgsys_dev);
+	mtk_imgsys_hcp_disconnect(imgsys_dev);
+	mtk_imgsys_power_off(imgsys_dev);
 
 	user_cnt = atomic_read(&imgsys_dev->imgsys_user_cnt);
 	if (user_cnt != 0)
@@ -3473,7 +3525,7 @@ imgsys_working_buf_alloc_helper(struct mtk_imgsys_dev *imgsys_dev)
 #ifdef OPLUS_FEATURE_CAMERA_COMMON
 int imgsys_power_daemon_create(void)
 {
-	imgsys_daemon_create(&s_daemon_info, mtk_imgsys_worker_power_on, "imgsys_power_on_daemon", true);
-	return 0;
+	return imgsys_daemon_create(&s_daemon_info, mtk_imgsys_worker_power_on,
+				    "imgsys_power_on_daemon", true);
 }
 #endif

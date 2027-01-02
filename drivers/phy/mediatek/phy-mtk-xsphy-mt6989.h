@@ -435,6 +435,7 @@ static int mt6989_u2_phy_instance_set_mode(struct mtk_xsphy *xsphy,
 			tmp |= P2D_FORCE_IDDIG;
 			tmp &= ~P2D_RG_IDDIG;
 			break;
+		case PHY_MODE_INVALID:
 		case PHY_MODE_USB_OTG:
 			tmp &= ~(P2D_FORCE_IDDIG | P2D_RG_IDDIG);
 			break;

@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_address.h>
+#include <linux/io.h>
 
 #include <ged_type.h>
 #include <ged_base.h>
@@ -17,15 +18,14 @@
 
 #if defined(MTK_GPU_SLC_POLICY)
 static unsigned int g_sysram_support;
-static phys_addr_t g_counter_pa, g_counter_va;
-static unsigned int g_counter_size;
 static struct gpu_slc_stat *g_slc_stat;
 
 static GED_ERROR gpu_slc_sysram_init(void)
 {
 	struct resource res = {};
 	struct device_node *node = NULL;
-	phys_addr_t counter_pa = 0, counter_va = 0, counter_size = 0;
+	resource_size_t counter_size;
+	void __iomem *counter_va;
 
 	/* get GPU SLC pre-defined device node from dts */
 	node = of_find_compatible_node(NULL, NULL, "mediatek,gpu_slc");
@@ -38,35 +38,34 @@ static GED_ERROR gpu_slc_sysram_init(void)
 	of_property_read_u32(node, "slc-sysram-support", &g_sysram_support);
 	if (unlikely(!g_sysram_support)) {
 		GED_LOGI("[GPU_SLC]%s sysram not support", __func__);
-		return GED_OK;
+		goto put_node;
 	}
 
 	/* get sysram address from "reg" property then translate into a resource */
 	if (unlikely(of_address_to_resource(node, 0, &res))) {
 		GED_LOGE("[GPU_SLC]%s Cannot get physical memory addr", __func__);
-		return GED_OK;
+		goto put_node;
 	}
-	counter_pa = res.start;
 	counter_size = resource_size(&res);
-	/* Transfer physical addr to virtual addr */
-	counter_va = (phys_addr_t)(size_t)ioremap_wc(counter_pa, counter_size);
+	if (counter_size < sizeof(struct gpu_slc_stat)) {
+		GED_LOGE("[GPU_SLC]%s sysram too small: %llu", __func__, counter_size);
+		goto put_node;
+	}
 
-	g_counter_pa = counter_pa;
-	g_counter_va = counter_va;
-	g_counter_size = counter_size;
-	g_slc_stat = (struct gpu_slc_stat *)(uintptr_t)g_counter_va;
+	counter_va = ioremap_wc(res.start, counter_size);
+	if (!counter_va) {
+		GED_LOGE("[GPU_SLC]%s cannot map sysram", __func__);
+		goto put_node;
+	}
 
-	/* release reference count for node using */
-	of_node_put(node);
+	memset_io(counter_va, 0, counter_size);
+	g_slc_stat = (__force struct gpu_slc_stat *)counter_va;
 
-	/* clear the buffer*/
-	memset((void *)g_counter_va, 0, g_counter_size);
-
-	GED_LOGI("[GPU_SLC]%s sysram phys_addr: 0x%llx, virt_addr: 0x%llx, size: %x",
-		__func__, g_counter_pa, g_counter_va, g_counter_size);
 	GED_LOGI("[GPU_SLC]%s slc sysram usage from 0x%llx ~ 0x%llx size: %llx",
-		__func__, res.start, res.end, resource_size(&res));
+		__func__, res.start, res.end, counter_size);
 
+put_node:
+	of_node_put(node);
 	return GED_OK;
 }
 
@@ -111,6 +110,9 @@ GED_ERROR ged_gpu_slc_init(void)
 
 void ged_gpu_slc_dynamic_mode(unsigned int idx)
 {
+	if (!g_slc_stat)
+		return;
+
 	/* clear and change mode*/
 	g_slc_stat->mode = idx;
 	g_slc_stat->policy_0_hit_rate_r = 0;

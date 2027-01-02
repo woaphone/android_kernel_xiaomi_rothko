@@ -3614,9 +3614,12 @@ void mtk_smmu_dump_dcm_en(struct device *dev)
 	mtk_smmu_power_put(smmu);
 }
 EXPORT_SYMBOL_GPL(mtk_smmu_dump_dcm_en);
+#endif /* CONFIG_DEVICE_MODULES_ARM_SMMU_V3 && CONFIG_MTK_IOMMU_DEBUG */
 
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMMU_V3_PMU)
 static struct arm_smmu_device *get_smmu_dev_for_pmu(struct smmuv3_pmu_device *pmu_device)
 {
+	struct arm_smmu_device *smmu;
 	struct platform_device *smmudev;
 	struct device_node *smmu_node;
 	struct device *dev;
@@ -3632,14 +3635,13 @@ static struct arm_smmu_device *get_smmu_dev_for_pmu(struct smmuv3_pmu_device *pm
 	}
 
 	smmudev = of_find_device_by_node(smmu_node);
-	if (!smmudev) {
-		dev_info(dev, "%s, can't find smmu dev\n", __func__);
-		of_node_put(smmu_node);
-		return ERR_PTR(-EINVAL);
-	}
-
 	of_node_put(smmu_node);
-	return platform_get_drvdata(smmudev);
+	if (!smmudev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	smmu = platform_get_drvdata(smmudev);
+	put_device(&smmudev->dev);
+	return smmu ?: ERR_PTR(-EPROBE_DEFER);
 }
 
 int mtk_smmu_register_pmu_device(struct smmuv3_pmu_device *pmu_device)
@@ -3648,23 +3650,32 @@ int mtk_smmu_register_pmu_device(struct smmuv3_pmu_device *pmu_device)
 	struct mtk_smmu_data *data;
 	unsigned long flags;
 	struct device *dev;
+	int ret;
 
 	smmu = get_smmu_dev_for_pmu(pmu_device);
 	if (IS_ERR(smmu))
-		return -ENOENT;
+		return PTR_ERR(smmu);
+	if (smmu->combined_irq <= 0)
+		return -ENXIO;
 
 	data = to_mtk_smmu_data(smmu);
 	dev = pmu_device->dev;
 
+	if (pmu_device->impl && pmu_device->impl->late_init) {
+		ret = pmu_device->impl->late_init(smmu->wp_base, dev);
+		if (ret)
+			return ret;
+	}
+
+	if (pmu_device->impl && pmu_device->impl->irq_set_up) {
+		ret = pmu_device->impl->irq_set_up(smmu->combined_irq, dev);
+		if (ret)
+			return ret;
+	}
+
 	spin_lock_irqsave(&data->pmu_lock, flags);
 	list_add(&pmu_device->node, &data->pmu_devices);
 	spin_unlock_irqrestore(&data->pmu_lock, flags);
-
-	if (pmu_device->impl && pmu_device->impl->late_init)
-		pmu_device->impl->late_init(smmu->wp_base, dev);
-
-	if (pmu_device->impl && pmu_device->impl->irq_set_up)
-		pmu_device->impl->irq_set_up(smmu->combined_irq, dev);
 
 	return 0;
 }
@@ -3689,7 +3700,7 @@ void mtk_smmu_unregister_pmu_device(struct smmuv3_pmu_device *pmu_device)
 	}
 }
 EXPORT_SYMBOL_GPL(mtk_smmu_unregister_pmu_device);
-#endif
+#endif /* CONFIG_DEVICE_MODULES_MTK_SMMU_V3_PMU */
 
 MODULE_DESCRIPTION("MediaTek SMMUv3 Customization");
 MODULE_AUTHOR("woaphone");

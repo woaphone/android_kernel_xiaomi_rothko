@@ -1349,7 +1349,7 @@ static int md_cd_power_on(struct ccci_modem *md)
 	CCCI_NORMAL_LOG(0, TAG,
 		"[POWER ON] MD MTCMOS ON start\n");
 #ifdef USING_PM_RUNTIME
-	ret = pm_runtime_get_sync(&md->plat_dev->dev);
+	ret = pm_runtime_resume_and_get(&md->plat_dev->dev);
 #else
 	ret = clk_prepare_enable(clk_table[0].clk_ref);
 #endif
@@ -1357,15 +1357,14 @@ static int md_cd_power_on(struct ccci_modem *md)
 		"[POWER ON] MD MTCMOS ON end: ret = %d\n", ret);
 	CCCI_NORMAL_LOG(0, TAG,
 		"[POWER ON] MD MTCMOS ON end: ret = %d\n", ret);
+	if (ret < 0)
+		return ret;
 
 #if IS_ENABLED(CONFIG_MTK_PBM)
 	kicker_pbm_by_md(KR_MD1, true);
 	CCCI_BOOTUP_LOG(0, TAG,
 		"Call end kicker_pbm_by_md(0,true)\n");
 #endif
-
-	if (ret)
-		return ret;
 
 #ifdef FEATURE_INFORM_NFC_VSIM_CHANGE
 	/* notify NFC */
@@ -1637,13 +1636,17 @@ static int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 	CCCI_NORMAL_LOG(0, TAG,
 		"[POWER ON] dummy: MD MTCMOS ON start\n");
 
-	retval = pm_runtime_get_sync(&dev_ptr->dev); /* match lk on */
+	retval = pm_runtime_resume_and_get(&dev_ptr->dev); /* match lk on */
 
 	CCCI_BOOTUP_LOG(0, TAG,
 		"[POWER ON] dummy: MD MTCMOS ON end %d\n", retval);
 	CCCI_NORMAL_LOG(0, TAG,
 		"[POWER ON] dummy: MD MTCMOS ON end %d\n", retval);
-
+	if (retval < 0) {
+		dev_pm_syscore_device(&dev_ptr->dev, false);
+		pm_runtime_disable(&dev_ptr->dev);
+		return retval;
+	}
 #endif
 
 	return 0;
@@ -1730,7 +1733,7 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 		CCCI_ERROR_LOG(-1, TAG,
 			"%s:get hw info fail(%d)\n", __func__, ret);
 		kfree(md_hw);
-		return -1;
+		return ret;
 	}
 #ifdef CCCI_KMODULE_ENABLE
 	ccci_init();

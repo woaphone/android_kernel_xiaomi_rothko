@@ -168,11 +168,26 @@ struct cmdq_flush_item {
 	struct cmdq_pkt *pkt;
 	cmdq_async_flush_cb cb;
 	void *data;
-	cmdq_async_flush_cb err_cb;
-	void *err_data;
+	struct cmdq_task_cb err_cb;
 	s32 err;
 	bool done;
 };
+
+#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+static void cmdq_pkt_err_dump_cb(struct cmdq_cb_data data);
+
+static void cmdq_pkt_restore_err_cb(struct cmdq_pkt *pkt)
+{
+	struct cmdq_flush_item *item = pkt->flush_item;
+
+	if (pkt->err_cb.cb != cmdq_pkt_err_dump_cb)
+		return;
+	if (item && item->err_cb.cb != cmdq_pkt_err_dump_cb)
+		pkt->err_cb = item->err_cb;
+	else
+		pkt->err_cb = (struct cmdq_task_cb){};
+}
+#endif
 
 #ifdef CMDQ_DCACHE_INVAL
 void __weak dcache_inval_poc(unsigned long start, unsigned long end)
@@ -1203,7 +1218,7 @@ struct cmdq_pkt *cmdq_pkt_create_with_id(struct cmdq_client *client, u32 debug_i
 
 	pkt = cmdq_pkt_create(client);
 
-	if(IS_ERR(pkt))
+	if (IS_ERR_OR_NULL(pkt))
 		return pkt;
 
 	pkt->debug_id = debug_id;
@@ -1848,6 +1863,10 @@ s32 cmdq_pkt_copy(struct cmdq_pkt *dst, struct cmdq_pkt *src)
 	memcpy(&dst->buf, &entry, sizeof(entry));
 	dst->debug_id = debug_id;
 	dst->buf_cnt = buf_cnt;
+#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+	/* Copy the caller's callback, never the source packet's dump wrapper. */
+	cmdq_pkt_restore_err_cb(dst);
+#endif
 	dst->flush_item = NULL;
 	cmd_size = src->cmd_buf_size;
 
@@ -2813,6 +2832,7 @@ static struct cmdq_flush_item *cmdq_prepare_flush_tiem(struct cmdq_pkt *pkt)
 {
 	struct cmdq_flush_item *item;
 
+	cmdq_pkt_restore_err_cb(pkt);
 	kfree(pkt->flush_item);
 	pkt->flush_item = NULL;
 
@@ -2921,6 +2941,16 @@ static void cmdq_flush_async_cb(struct cmdq_cb_data data)
 
 	cmdq_log("%s pkt:%p", __func__, pkt);
 
+	/* A successful loop IRQ is a progress notification. */
+	if (!pkt->loop || data.err)
+		cmdq_pkt_restore_err_cb(pkt);
+	/* A rejected packet still belongs to the submitter, including cb data. */
+	if (data.err == -ENOMEM && !READ_ONCE(pkt->task_alloc)) {
+		item->err = data.err;
+		complete(&pkt->cmplt);
+		return;
+	}
+
 	if (data.err == -EINVAL) {
 		cmdq_pkt_err_irq_dump(pkt);
 		if (error_irq_bug_on)
@@ -3005,13 +3035,13 @@ static void cmdq_print_wait_summary(void *chan, dma_addr_t pc,
 static void cmdq_pkt_call_item_cb(struct cmdq_flush_item *item)
 {
 	struct cmdq_cb_data cb_data = {
-		.data = item->err_data,
+		.data = item->err_cb.data,
 		.err = item->err,
 	};
 
-	if (!item->err_cb)
+	if (!item->err_cb.cb || item->err_cb.cb == cmdq_pkt_err_dump_cb)
 		return;
-	item->err_cb(cb_data);
+	item->err_cb.cb(cb_data);
 }
 #endif
 
@@ -3226,11 +3256,12 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 	pkt->cb.cb = cmdq_flush_async_cb;
 	pkt->cb.data = pkt;
 
-	item->err_cb = pkt->err_cb.cb;
-	item->err_data = pkt->err_cb.data;
+	if (pkt->err_cb.cb != cmdq_pkt_err_dump_cb)
+		item->err_cb = pkt->err_cb;
 	pkt->err_cb.cb = cmdq_pkt_err_dump_cb;
 	pkt->err_cb.data = pkt;
 
+	reinit_completion(&pkt->cmplt);
 	pkt->rec_irq = 0;
 	pkt->rec_submit = sched_clock();
 #else
@@ -3239,15 +3270,24 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 #endif
 
 	mutex_lock(&client->chan_mutex);
+	WRITE_ONCE(pkt->task_alloc, false);
 	err = mbox_send_message(client->chan, pkt);
-	if (!pkt->task_alloc) {
+	if (err >= 0 && !READ_ONCE(pkt->task_alloc)) {
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 		if (!pkt->rec_irq)
-			err = -ECONNABORTED;
+			err = item->err ?: -ECONNABORTED;
 #else
 		err = -ECONNABORTED;
 #endif
 	}
+#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+	if (err < 0) {
+		cmdq_pkt_restore_err_cb(pkt);
+		item->cb = NULL;
+		item->data = NULL;
+		item->err = err;
+	}
+#endif
 	/* We can send next packet immediately, so just call txdone. */
 	mbox_client_txdone(client->chan, 0);
 	mutex_unlock(&client->chan_mutex);
@@ -3292,16 +3332,16 @@ static int cmdq_pkt_wait_complete_loop(struct cmdq_pkt *pkt)
 	cmdq_mmp_wait(client->chan, pkt);
 #endif
 
-	while (!pkt->task_alloc) {
+	/* Even a no-timeout HW thread has a finite submission deadline. */
+	if (!READ_ONCE(pkt->task_alloc)) {
 		ret = wait_for_completion_timeout(&pkt->cmplt,
-			msecs_to_jiffies(CMDQ_PREDUMP_MS(timeout_ms)));
+			msecs_to_jiffies(CMDQ_TIMEOUT_DEFAULT));
 		if (ret) {
-			/* task alloc failed then skip predump */
 			skip = true;
-			break;
+		} else if (!READ_ONCE(pkt->task_alloc)) {
+			cmdq_err("timed out before submit pkt:%p", pkt);
+			return -ETIMEDOUT;
 		}
-		cmdq_msg("wait before submit pkt:%p, task_alloc: %d",
-			pkt, pkt->task_alloc);
 	}
 
 	while (!skip) {
@@ -3334,7 +3374,7 @@ static int cmdq_pkt_wait_complete_loop(struct cmdq_pkt *pkt)
 				CMDQ_LOG_FEAT_PERF);
 	}
 
-	pkt->task_alloc = false;
+	WRITE_ONCE(pkt->task_alloc, false);
 
 	if (clock)
 		cmdq_mbox_disable(client->chan);
@@ -3345,6 +3385,7 @@ static int cmdq_pkt_wait_complete_loop(struct cmdq_pkt *pkt)
 int cmdq_pkt_wait_complete(struct cmdq_pkt *pkt)
 {
 	struct cmdq_flush_item *item = pkt->flush_item;
+	int ret;
 
 	if (!item) {
 		cmdq_err("pkt need flush from flush async ex:0x%p", pkt);
@@ -3355,18 +3396,17 @@ int cmdq_pkt_wait_complete(struct cmdq_pkt *pkt)
 	cmdq_trace_begin("%s pkt:%p", __func__, pkt);
 
 #ifdef CMDQ_SECURE_SUPPORT
-	if (pkt->sec_data)
+	if (pkt->sec_data) {
 		cmdq_sec_helper->sec_pkt_wait_complete_fp(pkt);
-	else
-		cmdq_pkt_wait_complete_loop(pkt);
-#else
-	cmdq_pkt_wait_complete_loop(pkt);
+		ret = item->err;
+	} else
 #endif
+		ret = cmdq_pkt_wait_complete_loop(pkt);
 
 	cmdq_trace_end("%s pkt:%p", __func__, pkt);
 	cmdq_util_helper->track(pkt);
 
-	return item->err;
+	return ret;
 }
 EXPORT_SYMBOL(cmdq_pkt_wait_complete);
 #endif

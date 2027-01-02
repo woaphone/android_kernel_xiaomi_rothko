@@ -157,22 +157,25 @@ static int mtk_cg_is_done_hwv(struct clk_hw *hw)
 static int __cg_enable_hwv(struct clk_hw *hw, bool inv)
 {
 	struct mtk_clk_gate *cg = to_mtk_clk_gate(hw);
-	u32 val = 0, val2 = 0, val3 = 0;
+	u32 val = 0, val2 = 0, original;
 	bool is_done = false;
-	int i = 0;
+	int i = 0, ret;
 
 	if (cg->flags & CLK_EN_MM_INFRA_PWR) {
-		int ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
-
+		ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
 		if (ret)
 			return ret;
 	}
 
-	regmap_write(cg->hwv_regmap, cg->hwv_set_ofs,
-			BIT(cg->bit));
+	ret = regmap_read(cg->hwv_regmap, cg->hwv_set_ofs, &original);
+	if (ret)
+		goto out_power;
+	ret = regmap_write(cg->hwv_regmap, cg->hwv_set_ofs, BIT(cg->bit));
+	if (ret)
+		goto undo_vote;
 
 	while (!mtk_cg_is_set_hwv(hw)) {
-		if (i < MTK_WAIT_HWV_PREPARE_CNT)
+		if (i < MTK_HWV_ATOMIC_PREPARE_CNT)
 			udelay(MTK_WAIT_HWV_PREPARE_US);
 		else
 			goto hwv_prepare_fail;
@@ -195,7 +198,7 @@ static int __cg_enable_hwv(struct clk_hw *hw, bool inv)
 				break;
 		}
 
-		if (i < MTK_WAIT_HWV_DONE_CNT)
+		if (i < MTK_HWV_ATOMIC_DONE_CNT)
 			udelay(MTK_WAIT_HWV_DONE_US);
 		else
 			goto hwv_done_fail;
@@ -216,25 +219,23 @@ hwv_done_fail:
 	regmap_read(cg->regmap, cg->sta_ofs, &val);
 	regmap_read(cg->hwv_regmap, cg->hwv_sta_ofs, &val2);
 
-	if (inv)
-		regmap_write(cg->regmap, cg->set_ofs, BIT(cg->bit));
-	else
-		regmap_write(cg->regmap, cg->clr_ofs, BIT(cg->bit));
-	regmap_read(cg->regmap, cg->sta_ofs, &val3);
-
 	pr_err("%s cg enable timeout(%x %x)\n", clk_hw_get_name(hw), val, val2);
-	pr_err("%s cg rewrite(%x)\n", clk_hw_get_name(hw), val3);
 hwv_prepare_fail:
 	regmap_read(cg->hwv_regmap, cg->hwv_sta_ofs, &val);
 	pr_err("%s cg prepare timeout(%x)\n", clk_hw_get_name(hw), val);
 
+	ret = -ETIMEDOUT;
+undo_vote:
+	if (!(original & BIT(cg->bit)))
+		regmap_write(cg->hwv_regmap, cg->hwv_clr_ofs, BIT(cg->bit));
 	mt6989_clk_notify(cg->regmap, cg->hwv_regmap, clk_hw_get_name(hw),
 			cg->sta_ofs, (cg->hwv_set_ofs / MTK_HWV_ID_OFS),
 			cg->bit, CLK_EVT_HWV_CG_TIMEOUT);
+out_power:
 	if (cg->flags & CLK_EN_MM_INFRA_PWR)
 		mt6989_clk_mminfra_hwv_power_ctrl(false);
 
-	return -EBUSY;
+	return ret;
 }
 
 static int mtk_cg_enable_hwv(struct clk_hw *hw)
@@ -260,8 +261,11 @@ static void mtk_cg_disable_hwv(struct clk_hw *hw)
 	if (cg->flags & CLK_EN_MM_INFRA_PWR) {
 		int ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
 
-		if (ret)
+		if (ret) {
+			pr_warn_ratelimited("%s: skip HWV disable, MMINFRA vote failed (%d)\n",
+					    clk_hw_get_name(hw), ret);
 			return;
+		}
 	}
 
 	/* dummy read to clr idle signal of hw voter bus */
@@ -274,7 +278,7 @@ static void mtk_cg_disable_hwv(struct clk_hw *hw)
 	regmap_write(cg->hwv_regmap, cg->hwv_clr_ofs, BIT(cg->bit));
 
 	while (mtk_cg_is_set_hwv(hw)) {
-		if (i < MTK_WAIT_HWV_PREPARE_CNT)
+		if (i < MTK_HWV_ATOMIC_PREPARE_CNT)
 			udelay(MTK_WAIT_HWV_PREPARE_US);
 		else
 			goto hwv_prepare_fail;
@@ -284,7 +288,7 @@ static void mtk_cg_disable_hwv(struct clk_hw *hw)
 	i = 0;
 
 	while (!mtk_cg_is_done_hwv(hw)) {
-		if (i < MTK_WAIT_HWV_DONE_CNT)
+		if (i < MTK_HWV_ATOMIC_DONE_CNT)
 			udelay(MTK_WAIT_HWV_DONE_US);
 		else
 			goto hwv_done_fail;
@@ -324,7 +328,6 @@ static void mtk_cg_disable_unused_hwv(struct clk_hw *hw)
 	const char *c_n = clk_hw_get_name(hw);
 
 	pr_notice("disable_unused - %s\n", c_n);
-	/* MM HWCCF needs the same power vote and acknowledgment at boot. */
 	if (cg->flags & CLK_EN_MM_INFRA_PWR) {
 		mtk_cg_disable_hwv(hw);
 		return;
@@ -413,6 +416,7 @@ const struct clk_ops mt6989_clk_gate_ops_setclr_inv = {
 EXPORT_SYMBOL_GPL(mt6989_clk_gate_ops_setclr_inv);
 
 const struct clk_ops mt6989_clk_gate_ops_hwv = {
+	.prepare	= mt6989_clk_hwv_prepare,
 	.is_enabled	= mtk_cg_bit_is_cleared,
 	.enable		= mtk_cg_enable_hwv,
 	.disable	= mtk_cg_disable_hwv,
@@ -421,6 +425,7 @@ const struct clk_ops mt6989_clk_gate_ops_hwv = {
 EXPORT_SYMBOL_GPL(mt6989_clk_gate_ops_hwv);
 
 const struct clk_ops mt6989_clk_gate_ops_hwv_inv = {
+	.prepare	= mt6989_clk_hwv_prepare,
 	.is_enabled	= mtk_cg_bit_is_set,
 	.enable		= mtk_cg_enable_hwv_inv,
 	.disable	= mtk_cg_disable_hwv,

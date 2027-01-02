@@ -19,6 +19,7 @@
 #include <linux/math64.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -57,8 +58,11 @@ static unsigned int prev_freq_idx[CM_MGR_CPU_CLUSTER];
 static struct cm_mgr_hook local_hk;
 static ktime_t perf_now;
 
-struct timer_list cm_mgr_perf_timeout_timer;
-static struct delayed_work cm_mgr_timeout_work;
+static DEFINE_MUTEX(cm_mgr_perf_lock);
+static u32 perf_hint_peak_bw;
+static unsigned long perf_deadline;
+static struct timer_list cm_mgr_perf_timeout_timer;
+static struct work_struct cm_mgr_timeout_work;
 
 u32 *cm_mgr_perfs;
 
@@ -92,6 +96,23 @@ static u32 cm_mgr_get_perfs_mt6989(int num)
 	return cm_mgr_perfs[num];
 }
 
+/* cm_mgr_process() supplies the current CPU mapping or an out-of-range OPP. */
+static u32 cm_mgr_get_peak_bw_mt6989(int cpu_map_opp)
+{
+	u32 cpu_map_peak_bw = cm_mgr_get_perfs_mt6989(cpu_map_opp);
+
+	if (!cm_mgr_get_perf_enable())
+		return cpu_map_peak_bw;
+	return max(cpu_map_peak_bw, READ_ONCE(perf_hint_peak_bw));
+}
+
+static void cm_mgr_set_perf_hint_bw(u32 peak_bw)
+{
+	lockdep_assert_held(&cm_mgr_perf_lock);
+	WRITE_ONCE(perf_hint_peak_bw, peak_bw);
+	cm_mgr_process(NULL);
+}
+
 static int cm_mgr_check_dram_type(void)
 {
 	unsigned int ddr_type = mtk_dramc_get_ddr_type();
@@ -108,37 +129,55 @@ static int cm_mgr_check_dram_type(void)
 	return cm_mgr_to_sspm_command(IPI_CM_MGR_DRAM_TYPE, cm_mgr_idx | (sw_ver << 4));
 }
 
+static void cm_mgr_clear_perf_hint(void)
+{
+	lockdep_assert_held(&cm_mgr_perf_lock);
+	timer_delete(&cm_mgr_perf_timeout_timer);
+	cm_mgr_dram_opp = -1;
+	cm_mgr_set_dram_opp_base(-1);
+	pm_qos_update_request_status = 0;
+	debounce_times_perf_down_local_set(-1);
+	cm_mgr_set_perf_hint_bw(0);
+}
+
 static void cm_mgr_timeout_process(struct work_struct *work)
 {
-	icc_set_bw(cm_mgr_get_bw_path(), 0, 0);
+	mutex_lock(&cm_mgr_perf_lock);
+	/* A new hint may have extended the deadline after the timer fired. */
+	if (pm_qos_update_request_status && time_after_eq(jiffies, perf_deadline))
+		cm_mgr_clear_perf_hint();
+	mutex_unlock(&cm_mgr_perf_lock);
 }
 
 static void cm_mgr_perf_timeout_timer_fn(struct timer_list *timer)
 {
-	if (pm_qos_update_request_status) {
-		cm_mgr_dram_opp = -1;
-		cm_mgr_set_dram_opp_base(cm_mgr_dram_opp);
-		schedule_delayed_work(&cm_mgr_timeout_work, 1);
-
-		pm_qos_update_request_status = 0;
-		debounce_times_perf_down_local_set(-1);
-	}
+	schedule_work(&cm_mgr_timeout_work);
 }
 
 static void cm_mgr_perf_platform_set_status_mt6989(int enable)
 {
-	unsigned long expires;
+	bool blocked = !cm_mgr_get_enable() || cm_mgr_get_blank_status();
+	unsigned long flags;
 	int down_local;
 
+	if (blocked && !enable) {
+		/* Discard pre-blank OPPs, including those of now offline clusters. */
+		spin_lock_irqsave(&cm_mgr_lock, flags);
+		memset(prev_freq_idx, 0xff, sizeof(prev_freq_idx));
+		spin_unlock_irqrestore(&cm_mgr_lock, flags);
+	}
+	if (blocked || !cm_mgr_get_perf_enable()) {
+		if (pm_qos_update_request_status)
+			cm_mgr_clear_perf_hint();
+		return;
+	}
+
 	if (enable || pm_qos_update_request_status) {
-		expires = jiffies + CM_MGR_PERF_TIMEOUT_MS;
-		mod_timer(&cm_mgr_perf_timeout_timer, expires);
+		perf_deadline = jiffies + CM_MGR_PERF_TIMEOUT_MS;
+		mod_timer(&cm_mgr_perf_timeout_timer, perf_deadline);
 	}
 
 	if (enable) {
-		if (!cm_mgr_get_perf_enable())
-			return;
-
 		debounce_times_perf_down_local_set(0);
 
 		perf_now = ktime_get();
@@ -153,8 +192,7 @@ static void cm_mgr_perf_platform_set_status_mt6989(int enable)
 
 		cm_mgr_dram_opp = cm_mgr_judge_perfs_dram_opp(cm_mgr_dram_opp);
 
-		icc_set_bw(cm_mgr_get_bw_path(), 0,
-			   cm_mgr_get_perfs_mt6989(cm_mgr_dram_opp));
+		cm_mgr_set_perf_hint_bw(cm_mgr_get_perfs_mt6989(cm_mgr_dram_opp));
 
 		pm_qos_update_request_status = enable;
 	} else {
@@ -166,9 +204,7 @@ static void cm_mgr_perf_platform_set_status_mt6989(int enable)
 		debounce_times_perf_down_local_set(down_local);
 		if (down_local < debounce_times_perf_down_get()) {
 			if (cm_mgr_get_dram_opp_base() < 0) {
-				icc_set_bw(cm_mgr_get_bw_path(), 0, 0);
-				pm_qos_update_request_status = enable;
-				debounce_times_perf_down_local_set(-1);
+				cm_mgr_clear_perf_hint();
 				return;
 			}
 			if (ktime_ms_delta(ktime_get(), perf_now) < PERF_TIME)
@@ -182,21 +218,19 @@ static void cm_mgr_perf_platform_set_status_mt6989(int enable)
 					  debounce_times_perf_down_local_get() /
 					  debounce_times_perf_down_get();
 
-			icc_set_bw(cm_mgr_get_bw_path(), 0,
-				   cm_mgr_get_perfs_mt6989(cm_mgr_dram_opp));
+			cm_mgr_set_perf_hint_bw(cm_mgr_get_perfs_mt6989(cm_mgr_dram_opp));
 		} else {
-			cm_mgr_dram_opp = -1;
-			cm_mgr_set_dram_opp_base(cm_mgr_dram_opp);
-			icc_set_bw(cm_mgr_get_bw_path(), 0, 0);
-			pm_qos_update_request_status = enable;
-			debounce_times_perf_down_local_set(-1);
+			cm_mgr_clear_perf_hint();
 		}
 	}
 }
 
 static void cm_mgr_perf_set_status_mt6989(int enable)
 {
-	cm_mgr_perf_platform_set_status_mt6989(enable);
+	mutex_lock(&cm_mgr_perf_lock);
+	if (cm_mgr_get_bw_path())
+		cm_mgr_perf_platform_set_status_mt6989(enable);
+	mutex_unlock(&cm_mgr_perf_lock);
 }
 
 static void check_cm_mgr_status_mt6989(unsigned int cluster, unsigned int freq,
@@ -205,10 +239,14 @@ static void check_cm_mgr_status_mt6989(unsigned int cluster, unsigned int freq,
 	unsigned int bcpu_opp_max;
 	unsigned long spinlock_save_flag;
 
-	if (cluster < CM_MGR_B || cluster >= CM_MGR_CPU_CLUSTER || !cm_mgr_get_enable())
+	if (cluster < CM_MGR_B || cluster >= CM_MGR_CPU_CLUSTER)
 		return;
 
 	spin_lock_irqsave(&cm_mgr_lock, spinlock_save_flag);
+	if (!cm_mgr_get_enable() || cm_mgr_get_blank_status()) {
+		spin_unlock_irqrestore(&cm_mgr_lock, spinlock_save_flag);
+		return;
+	}
 
 	prev_freq_idx[cluster] = idx;
 
@@ -313,6 +351,17 @@ ERROR:
 	return ret;
 }
 
+static void cm_mgr_unregister_mt6989(void)
+{
+	cm_mgr_unregister_hook(&local_hk);
+	timer_shutdown_sync(&cm_mgr_perf_timeout_timer);
+	cancel_work_sync(&cm_mgr_timeout_work);
+	mutex_lock(&cm_mgr_perf_lock);
+	cm_mgr_clear_perf_hint();
+	cm_mgr_set_bw_path(NULL);
+	mutex_unlock(&cm_mgr_perf_lock);
+}
+
 static int platform_cm_mgr_probe(struct platform_device *pdev)
 {
 	int ret = 0;
@@ -347,11 +396,11 @@ static int platform_cm_mgr_probe(struct platform_device *pdev)
 	if (ret)
 		goto ERROR;
 
-	INIT_DELAYED_WORK(&cm_mgr_timeout_work, cm_mgr_timeout_process);
+	INIT_WORK(&cm_mgr_timeout_work, cm_mgr_timeout_process);
 	timer_setup(&cm_mgr_perf_timeout_timer, cm_mgr_perf_timeout_timer_fn,
 		    0);
 
-	local_hk.cm_mgr_get_perfs = cm_mgr_get_perfs_mt6989;
+	local_hk.cm_mgr_get_perfs = cm_mgr_get_peak_bw_mt6989;
 	local_hk.check_cm_mgr_status = check_cm_mgr_status_mt6989;
 	local_hk.cm_mgr_perf_set_status = cm_mgr_perf_set_status_mt6989;
 
@@ -377,8 +426,8 @@ static int platform_cm_mgr_probe(struct platform_device *pdev)
 	cm_mgr_register_hook(&local_hk);
 	ret = cm_mgr_common_init(&pdev->dev);
 	if (ret) {
-		cm_mgr_unregister_hook(&local_hk);
-		goto ERROR;
+		cm_mgr_unregister_mt6989();
+		return dev_err_probe(&pdev->dev, ret, "CM initialization failed\n");
 	}
 	pr_info("%s(%d): platform-cm_mgr_probe Done.\n", __func__, __LINE__);
 
@@ -392,11 +441,7 @@ ERROR:
 static void platform_cm_mgr_remove(struct platform_device *pdev)
 {
 	cm_mgr_common_exit();
-	cm_mgr_unregister_hook(&local_hk);
-	timer_shutdown_sync(&cm_mgr_perf_timeout_timer);
-	cancel_delayed_work_sync(&cm_mgr_timeout_work);
-	icc_set_bw(cm_mgr_get_bw_path(), 0, 0);
-	cm_mgr_set_bw_path(NULL);
+	cm_mgr_unregister_mt6989();
 }
 
 static const struct of_device_id platform_cm_mgr_of_match[] = {

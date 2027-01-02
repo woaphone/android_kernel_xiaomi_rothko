@@ -65,6 +65,7 @@
 #define SEMAPHORE_3WAY_TIMEOUT 5000
 /* scp ready timeout definition */
 #define SCP_READY_TIMEOUT (10 * HZ) /* 30 seconds*/
+#define SCP_MAX_CONSECUTIVE_RESETS 10
 #define SCP_A_TIMER 0
 
 #define DEBUG_CMD_BUFFER_SZ  0x40000
@@ -145,9 +146,16 @@ struct scp_timer {
 };
 static struct scp_timer scp_ready_timer[SCP_CORE_TOTAL];
 #endif
-static struct scp_work_struct scp_A_notify_work;
+static struct work_struct scp_A_notify_work;
+static unsigned int scp_reset_generation;
+static unsigned int scp_ready_generation;
+static bool scp_waiting_for_ready;
 
 static unsigned int scp_timeout_times;
+static DEFINE_MUTEX(scp_recovery_mutex);
+static bool scp_reset_pending;
+static bool scp_reset_resources_held;
+static bool scp_boot_pll_enabled;
 
 struct scp_resource_dump_info_st scp_resource_dump_info;
 
@@ -619,15 +627,48 @@ void scp_schedule_work(struct scp_work_struct *scp_ws)
 	queue_work(scp_workqueue, &scp_ws->work);
 }
 
-static void scp_schedule_reset_work(struct scp_work_struct *scp_ws)
+static void scp_release_reset_resources(void)
 {
-	if (!scp_reset_workqueue) {
-		pr_debug("%s scp_reset_workqueue not exist\n", __func__);
-		return;
+	if (scp_reset_resources_held) {
+		scp_lpm_rel_dram();
+		if (scp_dvfs_feature_enable())
+			scp_resource_req(SCP_REQ_RELEASE);
+		scp_reset_resources_held = false;
 	}
-	queue_work(scp_reset_workqueue, &scp_ws->work);
+	__pm_relax(scp_reset_lock);
 }
 
+#if SCP_RECOVERY_SUPPORT
+static void scp_abort_recovery(void)
+{
+#if SCP_BOOT_TIME_OUT_MONITOR
+	timer_delete_sync(&scp_ready_timer[SCP_A_ID].tl);
+#endif
+	scp_ready[SCP_A_ID] = 0;
+	scp_dvfs_cali_ready = 0;
+	scp_recovery_flag[SCP_A_ID] = 0;
+	scp_reset_by_cmd = 0;
+	/* The awake failure path can enable the mux before requesting reset. */
+	if (scp_boot_pll_enabled || (scp_sys_reset_work.flags == RESET_TYPE_AWAKE &&
+				     scp_dvfs_feature_enable())) {
+		scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
+		scp_boot_pll_enabled = false;
+	}
+	scp_release_reset_resources();
+	guard(spinlock_irqsave)(&scp_reset_spinlock);
+	WRITE_ONCE(scp_reset_generation, scp_reset_generation + 1);
+	scp_waiting_for_ready = false;
+	WRITE_ONCE(scp_reset_pending, false);
+	atomic_set(&scp_reset_status, RESET_STATUS_STOP);
+}
+
+static void scp_abort_recovery_ws(struct work_struct *work)
+{
+	guard(mutex)(&scp_recovery_mutex);
+	scp_abort_recovery();
+}
+static DECLARE_WORK(scp_abort_work, scp_abort_recovery_ws);
+#endif
 
 #if SCP_LOGGER_ENABLE
 void scp_schedule_logger_work(struct scp_work_struct *scp_ws)
@@ -640,45 +681,36 @@ void scp_schedule_logger_work(struct scp_work_struct *scp_ws)
 }
 #endif
 
-/*
- * callback function for work struct
- * notify apps to start their tasks
- * or generate an exception according to flag
- * NOTE: this function may be blocked
- * and should not be called in interrupt context
- * @param ws:   work struct
- */
 static void scp_A_notify_ws(struct work_struct *ws)
 {
-	struct scp_work_struct *sws =
-		container_of(ws, struct scp_work_struct, work);
-	unsigned int scp_notify_flag = sws->flags;
+	unsigned int generation = READ_ONCE(scp_ready_generation);
 
-	while (IS_ERR_OR_NULL((void const *) scpreg.scpsys))
-		msleep(100);
-
+	guard(mutex)(&scp_recovery_mutex);
+	/* A queued READY must never cancel the next boot's timer. */
+	if (generation != scp_reset_generation || READ_ONCE(scp_reset_pending) ||
+	    scp_dvfs_cali_ready)
+		return;
 #if SCP_RECOVERY_SUPPORT
-	if (atomic_read(&scp_reset_status) == RESET_STATUS_START_WDT) {
+#if SCP_BOOT_TIME_OUT_MONITOR
+	timer_delete_sync(&scp_ready_timer[SCP_A_ID].tl);
+#endif
+	if (atomic_cmpxchg(&scp_reset_status, RESET_STATUS_START_KICK,
+			   RESET_STATUS_STOP) == RESET_STATUS_START_WDT) {
 		pr_notice("[SCP] recovery fail, recovery again\n");
-		atomic_set(&scp_reset_status, RESET_STATUS_START);
 		scp_send_reset_wq(RESET_TYPE_WDT);
 		return;
 	}
-	pr_notice("[SCP] recovery success\n");
-	atomic_set(&scp_reset_status, RESET_STATUS_STOP);
+	if (READ_ONCE(scp_reset_pending) || atomic_read(&scp_reset_status) != RESET_STATUS_STOP)
+		return;
 #endif
 
-	if (scp_notify_flag) {
-		scp_recovery_flag[SCP_A_ID] = SCP_A_RECOVERY_OK;
+	if (scpreg.cfgreg_ap_en)
+		writel(0xff, scpreg.cfgreg_ap + 0x0018);
+	else
+		writel(0xff, SCP_TO_SPM_REG);
 
-		if (scpreg.cfgreg_ap_en)
-			writel(0xff, (scpreg.cfgreg_ap + 0x0018)); /* move ipc clear to cfgreg_ap */
-		else
-			writel(0xff, SCP_TO_SPM_REG); /* patch: clear SPM interrupt */
-
-		scp_ready[SCP_A_ID] = 1;
-		/* once scp recovery success reset timeout reset count */
-		scp_timeout_times = 0;
+	/* Calibration IPIs need scp_awake_lock() before clients see READY. */
+	scp_ready[SCP_A_ID] = 1;
 
 	if (scp_dvfs_feature_enable()) {
 		uint32_t cali_times = 0;
@@ -689,17 +721,20 @@ static void scp_A_notify_ws(struct work_struct *ws)
 			 * the scp seems stop again, try to wait WDT.
 			 */
 			pr_notice("[SCP] cali #%d fail\n", ++cali_times);
-			msleep(2000);
-			if (atomic_read(&scp_reset_status) == RESET_STATUS_START_WDT ||
-				cali_times >= 20) {
+			if (cali_times >= 20) {
 				pr_notice("[SCP] cali fail, do recovery\n");
-				atomic_set(&scp_reset_status, RESET_STATUS_START);
 				scp_send_reset_wq(RESET_TYPE_WDT);
 				return;
 			}
+			msleep(2000);
+			if (atomic_read(&scp_reset_status) != RESET_STATUS_STOP)
+				return;
 		}
 		/* release pll clock after scp ulposc calibration */
-		scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
+		if (scp_boot_pll_enabled) {
+			scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
+			scp_boot_pll_enabled = false;
+		}
 
 		/*
 		 * Calling sync_ulposc_cali_data_to_scp() will resets the frequency request
@@ -717,22 +752,18 @@ static void scp_A_notify_ws(struct work_struct *ws)
 		}
 	}
 
+	scoped_guard(spinlock_irqsave, &scp_reset_spinlock) {
+		if (scp_reset_pending || atomic_read(&scp_reset_status) != RESET_STATUS_STOP)
+			return;
 		scp_dvfs_cali_ready = 1;
-		pr_debug("[SCP] notify blocking call\n");
-		scp_extern_notify(SCP_EVENT_READY);
-		/* release dram */
-		scp_lpm_rel_dram();
+		scp_recovery_flag[SCP_A_ID] = SCP_A_RECOVERY_OK;
+		WRITE_ONCE(scp_timeout_times, 0);
 	}
+	pr_notice("[SCP] recovery success\n");
+	scp_extern_notify(SCP_EVENT_READY);
 
-
-	/*clear reset status and unlock wake lock*/
 	pr_debug("[SCP] clear scp reset flag and unlock\n");
-
-	/* request pll clock before turn on scp */
-	if (scp_dvfs_feature_enable())
-		scp_resource_req(SCP_REQ_RELEASE);
-
-	__pm_relax(scp_reset_lock);
+	scp_release_reset_resources();
 
 	/* register scp dvfs*/
 	scp_register_feature(RTOS_FEATURE_ID);
@@ -783,21 +814,34 @@ static int params_to_scp(void)
 }
 #endif
 
-/*
- * mark notify flag to 1 to notify apps to start their tasks
- */
-static void scp_A_set_ready(void)
+/* Arm before releasing reset so an immediate READY belongs to this boot. */
+static void scp_arm_ready(void)
 {
-	pr_debug("[SCP] %s()\n", __func__);
+	guard(spinlock_irqsave)(&scp_reset_spinlock);
+	if (scp_reset_pending) {
+		WRITE_ONCE(scp_reset_pending, false);
+		atomic_set(&scp_reset_status, RESET_STATUS_START_KICK);
+		scp_reset_by_cmd = 0;
+	}
+	WRITE_ONCE(scp_reset_generation, scp_reset_generation + 1);
+	scp_waiting_for_ready = true;
 #if SCP_BOOT_TIME_OUT_MONITOR
-	/* confirm scpsys has already probed */
-	if (IS_ERR_OR_NULL((void const *) scpreg.scpsys))
-		pr_notice("[SCP] scpreg.scpsys error\n");
-	else
-		timer_delete(&scp_ready_timer[SCP_A_ID].tl);
+	mod_timer(&scp_ready_timer[SCP_A_ID].tl, jiffies + SCP_READY_TIMEOUT);
 #endif
-	scp_A_notify_work.flags = 1;
-	scp_schedule_work(&scp_A_notify_work);
+}
+
+static bool scp_A_set_ready(unsigned int generation)
+{
+	guard(spinlock_irqsave)(&scp_reset_spinlock);
+	if (!scp_workqueue || !scp_waiting_for_ready || generation != scp_reset_generation)
+		return false;
+	scp_waiting_for_ready = false;
+	WRITE_ONCE(scp_ready_generation, generation);
+#if SCP_BOOT_TIME_OUT_MONITOR
+	timer_delete(&scp_ready_timer[SCP_A_ID].tl);
+#endif
+	queue_work(scp_workqueue, &scp_A_notify_work);
+	return true;
 }
 
 /*
@@ -809,14 +853,9 @@ static void scp_A_set_ready(void)
 static void scp_wait_ready_timeout(struct timer_list *t)
 {
 #if SCP_RECOVERY_SUPPORT
-	if (scp_timeout_times < 10)
-		scp_send_reset_wq(RESET_TYPE_TIMEOUT);
-	else
-		__pm_relax(scp_reset_lock);
-
+	scp_send_reset_wq(RESET_TYPE_TIMEOUT);
 #endif
-	scp_timeout_times++;
-	pr_notice("[SCP] scp_timeout_times=%x\n", scp_timeout_times);
+	pr_notice("[SCP] scp_timeout_times=%x\n", READ_ONCE(scp_timeout_times));
 }
 #endif
 
@@ -833,10 +872,11 @@ static void scp_wait_ready_timeout(struct timer_list *t)
 static int scp_A_ready_ipi_handler(unsigned int id, void *prdata, void *data,
 				    unsigned int len)
 {
+	unsigned int generation = READ_ONCE(scp_reset_generation);
 	unsigned int scp_image_size = *(unsigned int *)data;
 
-	if (!scp_ready[SCP_A_ID])
-		scp_A_set_ready();
+	if (!scp_A_set_ready(generation))
+		return 0;
 
 	/*verify scp image size*/
 	if (scp_image_size != SCP_A_TCM_SIZE) {
@@ -905,17 +945,20 @@ EXPORT_SYMBOL_GPL(is_scp_ready);
  */
 int reset_scp(int reset)
 {
+	guard(mutex)(&scp_recovery_mutex);
 	scp_extern_notify(SCP_EVENT_STOP);
 
-	/* request pll clock before turn on scp */
+	/* Initial boot inherits the firmware DRAM and probe's 26 MHz request. */
+	scp_reset_resources_held = true;
 	if (scp_dvfs_feature_enable())
-		scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
+		scp_boot_pll_enabled = !scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
 
 	if (reset & 0x0f) { /* do reset */
 		/* make sure scp is in idle state */
 		scp_reset_wait_timeout();
 	}
 	if (scp_enable[SCP_A_ID]) {
+		scp_arm_ready();
 		/* write scp reserved memory address/size to GRP1/GRP2
 		 * to let scp setup MPU
 		 */
@@ -931,10 +974,6 @@ int reset_scp(int reset)
 		writel(1, R_CORE0_SW_RSTN_CLR);  /* release reset */
 		dsb(SY); /* may take lot of time */
 		}
-#if SCP_BOOT_TIME_OUT_MONITOR
-		scp_ready_timer[SCP_A_ID].tl.expires = jiffies + SCP_READY_TIMEOUT;
-		add_timer(&scp_ready_timer[SCP_A_ID].tl);
-#endif
 	}
 	pr_debug("[SCP] %s: done\n", __func__);
 	return 0;
@@ -1284,6 +1323,7 @@ static ssize_t scp_reset_store(struct device *dev
 	if (magic != 666)
 		return -EINVAL;
 
+	guard(spinlock_irqsave)(&scp_reset_spinlock);
 	scp_reset_counts = counts;
 	return n;
 }
@@ -1986,7 +2026,11 @@ static void scp_sys_reset_ws(struct work_struct *ws)
 	unsigned int scp_reset_type = sws->flags;
 	unsigned long spin_flags;
 
-	pr_notice("[SCP] %s(): remain %d times\n", __func__, scp_reset_counts);
+	guard(mutex)(&scp_recovery_mutex);
+#if SCP_BOOT_TIME_OUT_MONITOR
+	timer_delete_sync(&scp_ready_timer[SCP_A_ID].tl);
+#endif
+	pr_notice("[SCP] %s(): remain %d times\n", __func__, READ_ONCE(scp_reset_counts));
 	/*notify scp functions stop*/
 	pr_notice("[SCP] %s(): scp_extern_notify\n", __func__);
 	scp_extern_notify(SCP_EVENT_STOP);
@@ -1999,15 +2043,18 @@ static void scp_sys_reset_ws(struct work_struct *ws)
 	 */
 	scp_ready[SCP_A_ID] = 0;
 	scp_dvfs_cali_ready = 0;
+	scp_recovery_flag[SCP_A_ID] = 0;
 
 	/* wake lock AP*/
 	__pm_stay_awake(scp_reset_lock);
 
-	if (scp_dvfs_feature_enable())
-		scp_resource_req(SCP_REQ_26M);
-
-	/* request dram */
-	scp_lpm_req_dram();
+	/* Retries share the outstanding resource requests until READY or abort. */
+	if (!scp_reset_resources_held) {
+		if (scp_dvfs_feature_enable())
+			scp_resource_req(SCP_REQ_26M);
+		scp_lpm_req_dram();
+		scp_reset_resources_held = true;
+	}
 
 	/* dump scp related resource information */
 	scp_reousrce_dump();
@@ -2024,9 +2071,9 @@ static void scp_sys_reset_ws(struct work_struct *ws)
 	scp_logger_init_set(0);
 
 	/*request pll clock before turn off scp */
-	if (scp_dvfs_feature_enable()) {
+	if (scp_dvfs_feature_enable() && !scp_boot_pll_enabled) {
 		pr_debug("[SCP] %s(): scp_pll_ctrl_set\n", __func__);
-		scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
+		scp_boot_pll_enabled = !scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
 	}
 
 	pr_notice("[SCP] %s(): scp_reset_type %d\n", __func__, scp_reset_type);
@@ -2091,14 +2138,17 @@ static void scp_sys_reset_ws(struct work_struct *ws)
 	/* The function, sending parameters to scp must be anchored before
 	 * 1. disabling 26M, 2. resetting SCP
 	 */
-	if (params_to_scp() != 0)
+	if (params_to_scp() != 0) {
+		scp_abort_recovery();
 		return;
+	}
 #endif
 
 	spin_lock_irqsave(&scp_awake_spinlock, spin_flags);
 	scp_reset_awake_counts();
 	spin_unlock_irqrestore(&scp_awake_spinlock, spin_flags);
 
+	scp_arm_ready();
 #if SCP_RESERVED_MEM && IS_ENABLED(CONFIG_OF_RESERVED_MEM)
 	if (scpreg.secure_dump) {
 		pr_notice("[SCP] start scp\n");
@@ -2119,27 +2169,50 @@ static void scp_sys_reset_ws(struct work_struct *ws)
 	pr_notice("[SCP] rstn core0 %x\n", readl(R_CORE0_SW_RSTN_CLR));
 	dsb(SY); /* may take lot of time */
 	}
-	atomic_set(&scp_reset_status, RESET_STATUS_START_KICK);
-#if SCP_BOOT_TIME_OUT_MONITOR
-	mod_timer(&scp_ready_timer[SCP_A_ID].tl, jiffies + SCP_READY_TIMEOUT);
-#endif
-	/* clear scp reset by cmd flag*/
-	scp_reset_by_cmd = 0;
 }
 
 
-/*
- * schedule a work to reset scp
- * @param type: exception type
- */
+/* Called with scp_reset_spinlock held. Only charge work actually queued. */
+static bool scp_try_send_reset_wq(enum SCP_RESET_TYPE type)
+{
+	/* Calibration uses WDT recovery and can also fail in the IPI awake hook. */
+	bool counted = type == RESET_TYPE_TIMEOUT || type == RESET_TYPE_WDT ||
+		       (type == RESET_TYPE_AWAKE && !scp_dvfs_cali_ready);
+
+	if (scp_reset_counts <= 0 ||
+	    (counted && scp_timeout_times >= SCP_MAX_CONSECUTIVE_RESETS))
+		return false;
+	if (!queue_work(scp_reset_workqueue, &scp_sys_reset_work.work))
+		return false;
+	if (counted)
+		WRITE_ONCE(scp_timeout_times, scp_timeout_times + 1);
+	scp_reset_counts--;
+	return true;
+}
+
+/* Keep the void interface used by the IRQ and awake drivers. */
 void scp_send_reset_wq(enum SCP_RESET_TYPE type)
 {
-	scp_sys_reset_work.flags = (unsigned int) type;
+	guard(spinlock_irqsave)(&scp_reset_spinlock);
+	if (scp_reset_pending || (type == RESET_TYPE_TIMEOUT && !scp_waiting_for_ready))
+		return;
+	if (!scp_workqueue || !scp_reset_workqueue || !scp_reset_lock)
+		goto cancel;
+	scp_waiting_for_ready = false;
+	WRITE_ONCE(scp_reset_pending, true);
+	atomic_set(&scp_reset_status, RESET_STATUS_START);
+	scp_sys_reset_work.flags = type;
 	scp_sys_reset_work.id = SCP_A_ID;
-	if (scp_reset_counts > 0) {
-		scp_reset_counts--;
-		scp_schedule_reset_work(&scp_sys_reset_work);
-	}
+	if (scp_try_send_reset_wq(type))
+		return;
+
+	/* Timer and WDT callers cannot unprepare the clock in atomic context. */
+	pr_notice("[SCP] recovery unavailable, remaining resets: %d\n", scp_reset_counts);
+	if (queue_work(scp_reset_workqueue, &scp_abort_work))
+		return;
+cancel:
+	WRITE_ONCE(scp_reset_pending, false);
+	atomic_set(&scp_reset_status, RESET_STATUS_STOP);
 }
 #endif
 
@@ -2170,31 +2243,42 @@ static void scp_region_info_init(void)
 static void scp_region_info_init(void) {}
 #endif
 
-static void scp_recovery_init(void)
+static int scp_recovery_init(void)
 {
+	scp_workqueue = create_singlethread_workqueue("SCP_WQ");
+	if (!scp_workqueue)
+		return -ENOMEM;
+	INIT_WORK(&scp_A_notify_work, scp_A_notify_ws);
 #if SCP_RECOVERY_SUPPORT
-	/*create wq for scp reset*/
 	scp_reset_workqueue = create_singlethread_workqueue("SCP_RESET_WQ");
-	/*init reset work*/
+	if (!scp_reset_workqueue)
+		return -ENOMEM;
 	INIT_WORK(&scp_sys_reset_work.work, scp_sys_reset_ws);
+	scp_reset_lock = wakeup_source_register(NULL, "scp reset wakelock");
+	if (!scp_reset_lock)
+		return -ENOMEM;
+	scp_reset_by_cmd = 0;
+
+#if SCP_RESERVED_MEM && IS_ENABLED(CONFIG_OF_RESERVED_MEM)
+	/* Secure firmware restores the loader and DRAM and collects the dump. */
+	if (scpreg.secure_dump)
+		return 0;
+#endif
 
 	scp_loader_virt = ioremap_wc(
 		scp_region_info_copy.ap_loader_start,
 		scp_region_info_copy.ap_loader_size);
+	if (!scp_loader_virt)
+		return -ENOMEM;
 	pr_notice("[SCP] loader image mem: virt:0x%llx - 0x%llx\n",
 		(uint64_t)(phys_addr_t)scp_loader_virt,
 		(uint64_t)(phys_addr_t)scp_loader_virt +
 		(phys_addr_t)scp_region_info_copy.ap_loader_size);
-	/*init wake,
-	 *this is for prevent scp pll cpu clock disabled during reset flow
-	 */
-	scp_reset_lock = wakeup_source_register(NULL, "scp reset wakelock");
-	/* init reset by cmd flag */
-	scp_reset_by_cmd = 0;
-
 	scp_regdump_virt = ioremap(
 			scp_region_info_copy.regdump_start,
 			scp_region_info_copy.regdump_size);
+	if (!scp_regdump_virt)
+		return -ENOMEM;
 	pr_debug("[SCP] scp_regdump_virt map: 0x%x + 0x%x\n",
 		scp_region_info_copy.regdump_start,
 		scp_region_info_copy.regdump_size);
@@ -2202,13 +2286,47 @@ static void scp_recovery_init(void)
 	if ((int)(scp_region_info_copy.ap_dram_size) > 0) {
 		/*if l1c enable, map it (include backup) */
 		scp_ap_dram_virt = ioremap_wc(
-		scp_region_info_copy.ap_dram_start,
-		ROUNDUP(scp_region_info_copy.ap_dram_size, 1024)*4);
+			scp_region_info_copy.ap_dram_start,
+			ROUNDUP(scp_region_info_copy.ap_dram_size, 1024) * 4);
+		if (!scp_ap_dram_virt)
+			return -ENOMEM;
 
-	pr_notice("[SCP] scp_ap_dram_virt map: 0x%x + 0x%x\n",
-		scp_region_info_copy.ap_dram_start,
-		scp_region_info_copy.ap_dram_size);
+		pr_notice("[SCP] scp_ap_dram_virt map: 0x%x + 0x%x\n",
+			scp_region_info_copy.ap_dram_start,
+			scp_region_info_copy.ap_dram_size);
 	}
+#endif
+	return 0;
+}
+
+static void scp_recovery_exit(void)
+{
+	struct workqueue_struct *notify_wq;
+
+	/* Stop READY and reset producers before draining either queue. */
+	scoped_guard(spinlock_irqsave, &scp_reset_spinlock) {
+		notify_wq = scp_workqueue;
+		scp_workqueue = NULL;
+		scp_waiting_for_ready = false;
+	}
+#if SCP_BOOT_TIME_OUT_MONITOR
+	timer_shutdown_sync(&scp_ready_timer[SCP_A_ID].tl);
+#endif
+	if (notify_wq)
+		destroy_workqueue(notify_wq);
+#if SCP_RECOVERY_SUPPORT
+	if (scp_reset_workqueue) {
+		destroy_workqueue(scp_reset_workqueue);
+		scp_reset_workqueue = NULL;
+	}
+	wakeup_source_unregister(scp_reset_lock);
+	scp_reset_lock = NULL;
+	if (scp_ap_dram_virt)
+		iounmap(scp_ap_dram_virt);
+	if (scp_regdump_virt)
+		iounmap(scp_regdump_virt);
+	if (scp_loader_virt)
+		iounmap(scp_loader_virt);
 #endif
 }
 
@@ -2854,42 +2972,7 @@ static int scp_device_probe(struct platform_device *pdev)
 	pr_notice("[SCP] scp_awake_timeout = %d\n", scp_awake_timeout);
 
 	scpreg.irq0 = platform_get_irq_byname(pdev, "ipc0");
-	if (scpreg.irq0 < 0)
-		pr_notice("[SCP] get ipc0 irq failed\n");
-	else {
-		pr_debug("ipc0 %d\n", scpreg.irq0);
-		ret = request_irq(scpreg.irq0, scp_A_irq_handler,
-			IRQF_TRIGGER_NONE, "SCP IPC0", NULL);
-		if (ret < 0)
-			pr_notice("[SCP]ipc0 require fail %d %d\n",
-				scpreg.irq0, ret);
-		else {
-			scp_A_irq0_tasklet.data = scpreg.irq0;
-			ret = enable_irq_wake(scpreg.irq0);
-			if (ret < 0)
-				pr_notice("[SCP] ipc0 wake fail:%d,%d\n",
-					scpreg.irq0, ret);
-		}
-	}
-
 	scpreg.irq1 = platform_get_irq_byname(pdev, "ipc1");
-	if (scpreg.irq1 < 0)
-		pr_notice("[SCP] get ipc1 irq failed\n");
-	else {
-		pr_debug("ipc1 %d\n", scpreg.irq1);
-		ret = request_irq(scpreg.irq1, scp_A_irq_handler,
-			IRQF_TRIGGER_NONE, "SCP IPC1", NULL);
-		if (ret < 0)
-			pr_notice("[SCP]ipc1 require irq fail %d %d\n",
-				scpreg.irq1, ret);
-		else {
-			scp_A_irq1_tasklet.data = scpreg.irq1;
-			ret = enable_irq_wake(scpreg.irq1);
-			if (ret < 0)
-				pr_notice("[SCP] irq wake fail:%d,%d\n",
-					scpreg.irq1, ret);
-		}
-	}
 
 	/* probe mbox info from dts */
 	if (!scp_ipi_table_init(&scp_mboxdev, pdev))
@@ -3143,6 +3226,27 @@ static bool __init scp_is_recovery_boot(void)
 	return is_rec;
 }
 
+static void __init scp_request_wdt_irq(int *irq, struct tasklet_struct *tasklet,
+				       const char *name)
+{
+	int ret;
+
+	if (*irq < 0) {
+		pr_notice("[SCP] get %s irq failed: %d\n", name, *irq);
+		return;
+	}
+	tasklet->data = *irq;
+	ret = request_irq(*irq, scp_A_irq_handler, IRQF_NO_AUTOEN, name, NULL);
+	if (ret) {
+		pr_notice("[SCP] request %s irq failed: %d\n", name, ret);
+		*irq = ret;
+		return;
+	}
+	ret = enable_irq_wake(*irq);
+	if (ret)
+		pr_notice("[SCP] %s irq wake failed: %d\n", name, ret);
+}
+
 static int __init scp_init(void)
 {
 	int ret = 0;
@@ -3197,19 +3301,26 @@ static int __init scp_init(void)
 	timer_setup(&(scp_ready_timer[SCP_A_ID].tl), scp_wait_ready_timeout, 0);
 	scp_timeout_times = 0;
 #endif
+	if (IS_ERR_OR_NULL(scpreg.scpsys)) {
+		pr_notice("[SCP] scpsys probe did not complete\n");
+		ret = -ENODEV;
+		goto err;
+	}
 	sap_init();
 	/* scp platform initialise */
 	scp_region_info_init();
 	pr_debug("[SCP] platform init\n");
 	scp_awake_init();
-	scp_workqueue = create_singlethread_workqueue("SCP_WQ");
+	ret = scp_recovery_init();
+	if (ret) {
+		pr_notice("[SCP] recovery init failed: %d\n", ret);
+		goto err;
+	}
 	ret = scp_excep_init();
 	if (ret) {
 		pr_notice("[SCP]Excep Init Fail\n");
 		goto err;
 	}
-
-	INIT_WORK(&scp_A_notify_work.work, scp_A_notify_ws);
 
 	if (mbox_check_recv_table(IPI_IN_SCP_MPOOL_0))
 		scp_legacy_ipi_init();
@@ -3255,6 +3366,10 @@ static int __init scp_init(void)
 	pr_debug("[SCP] logger init\n");
 	/*create wq for scp logger*/
 	scp_logger_workqueue = create_singlethread_workqueue("SCP_LOG_WQ");
+	if (!scp_logger_workqueue) {
+		ret = -ENOMEM;
+		goto err;
+	}
 	ret = scp_logger_init(scp_get_reserve_mem_virt(SCP_A_LOGGER_MEM_ID),
 			     scp_get_reserve_mem_size(SCP_A_LOGGER_MEM_ID));
 	if (ret < 0) {
@@ -3265,8 +3380,6 @@ static int __init scp_init(void)
 	/* scp chre manager init for channel and device node */
 	scp_chre_manager_init();
 
-	scp_recovery_init();
-
 #ifdef SCP_PARAMS_TO_SCP_SUPPORT
 	/* The function, sending parameters to scp must be anchored before
 	 * 1. disabling 26M, 2. resetting SCP
@@ -3276,6 +3389,10 @@ static int __init scp_init(void)
 		goto err;
 #endif
 
+	/* WDT can schedule recovery as soon as its IRQ is enabled. */
+	scp_request_wdt_irq(&scpreg.irq0, &scp_A_irq0_tasklet, "SCP IPC0");
+	scp_request_wdt_irq(&scpreg.irq1, &scp_A_irq1_tasklet, "SCP IPC1");
+
 	/* remember to release pll */
 	if (scp_dvfs_feature_enable())
 		scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
@@ -3283,6 +3400,10 @@ static int __init scp_init(void)
 	driver_init_done = true;
 	if (!system_shutdown)
 		reset_scp(SCP_ALL_ENABLE);
+	if (scpreg.irq0 >= 0)
+		enable_irq(scpreg.irq0);
+	if (scpreg.irq1 >= 0)
+		enable_irq(scpreg.irq1);
 
 	if (scp_dvfs_feature_enable())
 		scp_init_vcore_request();
@@ -3298,6 +3419,13 @@ static int __init scp_init(void)
 
 	return 0;
 err:
+#if SCP_LOGGER_ENABLE
+	if (scp_logger_workqueue) {
+		destroy_workqueue(scp_logger_workqueue);
+		scp_logger_workqueue = NULL;
+	}
+#endif
+	scp_recovery_exit();
 	platform_driver_unregister(&mtk_scpsys_device);
 err_unregister_scp:
 	scp_enable[SCP_A_ID] = 0;
@@ -3317,39 +3445,27 @@ err_without_unregister:
  */
 static void __exit scp_exit(void)
 {
-#if SCP_BOOT_TIME_OUT_MONITOR
-	int i = 0;
-#endif
-
 	unregister_3way_semaphore_notifier(&scp_semaphore_init_notifier);
 
+	if (scpreg.irq0 >= 0)
+		free_irq(scpreg.irq0, NULL);
+	if (scpreg.irq1 >= 0)
+		free_irq(scpreg.irq1, NULL);
+	tasklet_kill(&scp_A_irq0_tasklet);
+	tasklet_kill(&scp_A_irq1_tasklet);
+	scp_recovery_exit();
 	scp_dvfs_exit();
 
 #if SCP_LOGGER_ENABLE
 	scp_logger_uninit();
 #endif
 
-	free_irq(scpreg.irq0, NULL);
-	free_irq(scpreg.irq1, NULL);
 	misc_deregister(&scp_device);
 	scp_chre_manager_exit();
-
-	flush_workqueue(scp_workqueue);
-	destroy_workqueue(scp_workqueue);
-
-#if SCP_RECOVERY_SUPPORT
-	flush_workqueue(scp_reset_workqueue);
-	destroy_workqueue(scp_reset_workqueue);
-#endif
 
 #if SCP_LOGGER_ENABLE
 	flush_workqueue(scp_logger_workqueue);
 	destroy_workqueue(scp_logger_workqueue);
-#endif
-
-#if SCP_BOOT_TIME_OUT_MONITOR
-	for (i = 0; i < SCP_CORE_TOTAL ; i++)
-		timer_delete(&scp_ready_timer[i].tl);
 #endif
 }
 

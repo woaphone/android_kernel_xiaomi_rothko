@@ -1012,15 +1012,17 @@ void mtk_drm_idlemgr_async_complete(struct drm_crtc *crtc, unsigned int user_id,
 	struct mtk_drm_crtc *mtk_crtc = NULL;
 	unsigned long flags = 0;
 
-	if (mtk_drm_idlemgr_get_async_status(crtc) == false)
-		return;
-
 	mtk_crtc = to_mtk_crtc(crtc);
 	idlemgr = mtk_crtc->idlemgr;
 	if (cb_data != NULL) {
-		cb = kmalloc(sizeof(struct mtk_drm_async_cb), GFP_KERNEL);
+		if (mtk_drm_idlemgr_get_async_status(crtc))
+			cb = kmalloc(sizeof(*cb), GFP_KERNEL);
 		if (cb == NULL) {
-			DDPPR_ERR("%s, failed to allocate cb node\n", __func__);
+			/* The submitted packet owns cb_data until IRQ. */
+			cmdq_pkt_wait_complete(cb_data->handle);
+			if (cb_data->free_handle)
+				cmdq_pkt_destroy(cb_data->handle);
+			kfree(cb_data);
 			return;
 		}
 
@@ -1058,6 +1060,7 @@ static int mtk_drm_idle_async_flush_func(struct drm_crtc *crtc,
 {
 	struct mtk_drm_async_cb_data *cb_data = NULL;
 	bool async = mtk_drm_idlemgr_get_async_status(crtc);
+	int ret;
 
 	if (async == false)
 		return -EFAULT;
@@ -1071,7 +1074,12 @@ static int mtk_drm_idle_async_flush_func(struct drm_crtc *crtc,
 	cb_data->free_handle = free_handle;
 	cb_data->user_id = user_id;
 	mtk_drm_idlemgr_async_get(crtc, user_id);
-	cmdq_pkt_flush_async(cmdq_handle, cb, cb_data);
+	ret = cmdq_pkt_flush_async(cmdq_handle, cb, cb_data);
+	if (ret < 0) {
+		mtk_drm_idlemgr_async_put(crtc, user_id);
+		kfree(cb_data);
+		return ret;
+	}
 	mtk_drm_idlemgr_async_complete(crtc, user_id, cb_data);
 
 	return 0;
@@ -2579,14 +2587,16 @@ void mtk_drm_idlemgr_wb_enter(struct mtk_drm_crtc *mtk_crtc, struct cmdq_pkt *cm
 	struct cmdq_operand lop, rop;
 
 	/* hrt bw add wdma part */
-	bw_base = mtk_drm_primary_frame_bw(crtc);
-	mtk_crtc->qos_ctx->last_hrt_req += bw_base;
-	mtk_disp_set_hrt_bw(mtk_crtc, mtk_crtc->qos_ctx->last_hrt_req);
-
 	if (!cmdq_handle) {
 		seprated_pkt = true;
 		mtk_crtc_pkt_create(&cmdq_handle, crtc, mtk_crtc->gce_obj.client[CLIENT_CFG]);
+		if (IS_ERR_OR_NULL(cmdq_handle))
+			return;
 	}
+
+	bw_base = mtk_drm_primary_frame_bw(crtc);
+	mtk_crtc->qos_ctx->last_hrt_req += bw_base;
+	mtk_disp_set_hrt_bw(mtk_crtc, mtk_crtc->qos_ctx->last_hrt_req);
 
 	status = mtk_get_gce_backup_slot_va(mtk_crtc, DISP_SLOT_IDLEMGR_BY_WB_STATUS);
 	*status = MTK_DRM_IDLEMGR_BY_WB_ENTERING;
@@ -2635,14 +2645,24 @@ void mtk_drm_idlemgr_wb_enter(struct mtk_drm_crtc *mtk_crtc, struct cmdq_pkt *cm
 		cb_data = kmalloc(sizeof(*cb_data), GFP_KERNEL);
 		if (!cb_data) {
 			DDPPR_ERR("%s:%d, cb data creation failed\n", __func__, __LINE__);
-			return;
+			goto submit_failed;
 		}
 		cb_data->cmdq_handle = cmdq_handle;
 		cb_data->crtc = crtc;
-		if (cmdq_pkt_flush_threaded(cmdq_handle, mtk_drm_idlemgr_wb_cmdq_cb, cb_data) < 0)
+		if (cmdq_pkt_flush_threaded(cmdq_handle, mtk_drm_idlemgr_wb_cmdq_cb, cb_data) < 0) {
 			DDPPR_ERR("%s:%d, failed to flush cmdq pkt\n", __func__, __LINE__);
+			kfree(cb_data);
+			goto submit_failed;
+		}
 	}
 	mtk_crtc->idlemgr->idlemgr_ctx->wb_entered = true;
+	return;
+
+submit_failed:
+	cmdq_pkt_destroy(cmdq_handle);
+	*status = MTK_DRM_IDLEMGR_BY_WB_NONE;
+	mtk_crtc->qos_ctx->last_hrt_req -= bw_base;
+	mtk_disp_set_hrt_bw(mtk_crtc, mtk_crtc->qos_ctx->last_hrt_req);
 }
 
 void mtk_drm_idlemgr_wb_leave(struct mtk_drm_crtc *mtk_crtc, struct cmdq_pkt *cmdq_handle)

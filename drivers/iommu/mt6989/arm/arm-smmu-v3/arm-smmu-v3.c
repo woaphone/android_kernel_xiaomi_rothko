@@ -633,10 +633,10 @@ static void arm_smmu_cmdq_poll_valid_map(struct arm_smmu_cmdq *cmdq,
 
 /* Wait for the command queue to become non-full */
 static int arm_smmu_cmdq_poll_until_not_full(struct arm_smmu_device *smmu,
-					     struct arm_smmu_ll_queue *llq)
+					     struct arm_smmu_ll_queue *llq,
+					     struct arm_smmu_queue_poll *qp)
 {
 	unsigned long flags;
-	struct arm_smmu_queue_poll qp;
 	struct arm_smmu_cmdq *cmdq = arm_smmu_get_cmdq(smmu);
 	int ret = 0;
 
@@ -651,13 +651,12 @@ static int arm_smmu_cmdq_poll_until_not_full(struct arm_smmu_device *smmu,
 		return 0;
 	}
 
-	queue_poll_init(smmu, &qp);
 	do {
 		llq->val = READ_ONCE(cmdq->q.llq.val);
 		if (!queue_full(llq))
 			break;
 
-		ret = queue_poll(&qp);
+		ret = queue_poll(qp);
 	} while (!ret);
 
 	return ret;
@@ -683,7 +682,7 @@ static int __arm_smmu_cmdq_poll_until_msi(struct arm_smmu_device *smmu,
 	 */
 	qp.wfe = false;
 	smp_cond_load_relaxed(cmd, !VAL || (ret = queue_poll(&qp)));
-	llq->cons = ret ? llq->prod : queue_inc_prod_n(llq, 1);
+	llq->cons = ret ? readl(cmdq->q.cons_reg) : queue_inc_prod_n(llq, 1);
 
 	if (ret)
 		dev_info(smmu->dev,
@@ -707,6 +706,8 @@ static int __arm_smmu_cmdq_poll_until_consumed(struct arm_smmu_device *smmu,
 	int ret = 0;
 
 	queue_poll_init(smmu, &qp);
+	/* A stalled SMMU cannot wake WFE to enforce the sync deadline. */
+	qp.wfe = false;
 	llq->val = READ_ONCE(cmdq->q.llq.val);
 	do {
 		if (queue_consumed(llq, prod))
@@ -805,6 +806,7 @@ static int arm_smmu_cmdq_issue_cmdlist(struct arm_smmu_device *smmu,
 	bool owner;
 	struct arm_smmu_cmdq *cmdq = arm_smmu_get_cmdq(smmu);
 	struct arm_smmu_ll_queue llq, head;
+	struct arm_smmu_queue_poll qp = {};
 	int ret = 0;
 
 	llq.max_n_shift = cmdq->q.llq.max_n_shift;
@@ -817,8 +819,19 @@ static int arm_smmu_cmdq_issue_cmdlist(struct arm_smmu_device *smmu,
 
 		while (!queue_has_space(&llq, n + sync)) {
 			local_irq_restore(flags);
-			if (arm_smmu_cmdq_poll_until_not_full(smmu, &llq))
-				dev_err_ratelimited(smmu->dev, "CMDQ timeout\n");
+			/* A non-full queue may still lack room for this batch. */
+			if (!qp.timeout) {
+				queue_poll_init(smmu, &qp);
+				/* A stalled consumer may never issue an event. */
+				qp.wfe = false;
+			}
+			if (ktime_compare(ktime_get(), qp.timeout) >= 0 ||
+			    arm_smmu_cmdq_poll_until_not_full(smmu, &llq, &qp)) {
+				dev_err_ratelimited(smmu->dev,
+					"CMDQ timeout waiting for %d slots (prod %#x cons %#x)\n",
+					n + sync, llq.prod, llq.cons);
+				return -ETIMEDOUT;
+			}
 			local_irq_save(flags);
 		}
 
@@ -959,10 +972,17 @@ void arm_smmu_cmdq_batch_add(struct arm_smmu_device *smmu,
 			     struct arm_smmu_cmdq_batch *cmds,
 			     struct arm_smmu_cmdq_ent *cmd)
 {
-	int index;
+	int index, ret;
 
+	/* The void batch API carries the first error through to submit. */
+	if (unlikely(cmds->num < 0))
+		return;
 	if (cmds->num == CMDQ_BATCH_ENTRIES) {
-		arm_smmu_cmdq_issue_cmdlist(smmu, cmds->cmds, cmds->num, false);
+		ret = arm_smmu_cmdq_issue_cmdlist(smmu, cmds->cmds, cmds->num, false);
+		if (ret) {
+			cmds->num = ret;
+			return;
+		}
 		cmds->num = 0;
 	}
 
@@ -970,6 +990,7 @@ void arm_smmu_cmdq_batch_add(struct arm_smmu_device *smmu,
 	if (unlikely(arm_smmu_cmdq_build_cmd(&cmds->cmds[index], cmd))) {
 		dev_warn(smmu->dev, "ignoring unknown CMDQ opcode 0x%x\n",
 			 cmd->opcode);
+		cmds->num = -EINVAL;
 		return;
 	}
 
@@ -979,6 +1000,8 @@ void arm_smmu_cmdq_batch_add(struct arm_smmu_device *smmu,
 int arm_smmu_cmdq_batch_submit(struct arm_smmu_device *smmu,
 			       struct arm_smmu_cmdq_batch *cmds)
 {
+	if (unlikely(cmds->num < 0))
+		return cmds->num;
 	return arm_smmu_cmdq_issue_cmdlist(smmu, cmds->cmds, cmds->num, true);
 }
 
@@ -1013,7 +1036,8 @@ static void arm_smmu_page_response(struct device *dev,
 		return;
 	}
 
-	arm_smmu_cmdq_issue_cmd(master->smmu, &cmd);
+	if (arm_smmu_cmdq_issue_cmd(master->smmu, &cmd))
+		dev_err_ratelimited(dev, "Failed to queue page response for SID %d\n", sid);
 	/*
 	 * Don't send a SYNC, it doesn't do anything for RESUME or PRI_RESP.
 	 * RESUME consumption guarantees that the stalled transaction will be
@@ -1024,7 +1048,7 @@ static void arm_smmu_page_response(struct device *dev,
 }
 
 /* Context descriptor manipulation functions */
-void arm_smmu_tlb_inv_asid(struct arm_smmu_device *smmu, u16 asid)
+static int __arm_smmu_tlb_inv_asid(struct arm_smmu_device *smmu, u16 asid)
 {
 	struct arm_smmu_cmdq_ent cmd = {
 		.opcode	= smmu->features & ARM_SMMU_FEAT_E2H ?
@@ -1032,10 +1056,18 @@ void arm_smmu_tlb_inv_asid(struct arm_smmu_device *smmu, u16 asid)
 		.tlbi.asid = asid,
 	};
 
-	arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+	return arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
 }
 
-static void arm_smmu_sync_cd(struct arm_smmu_domain *smmu_domain,
+void arm_smmu_tlb_inv_asid(struct arm_smmu_device *smmu, u16 asid)
+{
+	int ret = __arm_smmu_tlb_inv_asid(smmu, asid);
+
+	if (ret)
+		dev_crit_ratelimited(smmu->dev, "ASID %u invalidation failed: %d\n", asid, ret);
+}
+
+static int arm_smmu_sync_cd(struct arm_smmu_domain *smmu_domain,
 			     int ssid, bool leaf)
 {
 	size_t i;
@@ -1058,11 +1090,14 @@ static void arm_smmu_sync_cd(struct arm_smmu_domain *smmu_domain,
 		for (i = 0; i < master->num_streams; i++) {
 			cmd.cfgi.sid = master->streams[i].id;
 			arm_smmu_cmdq_batch_add(smmu, &cmds, &cmd);
+			if (unlikely(cmds.num < 0))
+				goto unlock;
 		}
 	}
+unlock:
 	spin_unlock_irqrestore(&smmu_domain->devices_lock, flags);
 
-	arm_smmu_cmdq_batch_submit(smmu, &cmds);
+	return arm_smmu_cmdq_batch_submit(smmu, &cmds);
 }
 
 static int arm_smmu_alloc_cd_leaf_table(struct arm_smmu_device *smmu,
@@ -1105,13 +1140,17 @@ static __le64 *arm_smmu_get_cd_ptr(struct arm_smmu_domain *smmu_domain,
 	idx = ssid >> CTXDESC_SPLIT;
 	l1_desc = &cdcfg->l1_desc[idx];
 	if (!l1_desc->l2ptr) {
-		if (arm_smmu_alloc_cd_leaf_table(smmu, l1_desc))
-			return NULL;
+		int ret = arm_smmu_alloc_cd_leaf_table(smmu, l1_desc);
+
+		if (ret)
+			return ERR_PTR(ret);
 
 		l1ptr = cdcfg->cdtab + idx * CTXDESC_L1_DESC_DWORDS;
 		arm_smmu_write_cd_l1_desc(l1ptr, l1_desc);
 		/* An invalid L1CD can be cached */
-		arm_smmu_sync_cd(smmu_domain, ssid, false);
+		ret = arm_smmu_sync_cd(smmu_domain, ssid, false);
+		if (ret)
+			return ERR_PTR(ret);
 	}
 	idx = ssid & (CTXDESC_L2_ENTRIES - 1);
 	return l1_desc->l2ptr + idx * CTXDESC_CD_DWORDS;
@@ -1134,13 +1173,14 @@ int arm_smmu_write_ctx_desc(struct arm_smmu_domain *smmu_domain, int ssid,
 	u64 val;
 	bool cd_live;
 	__le64 *cdptr;
+	int ret;
 
 	if (WARN_ON(ssid >= (1 << smmu_domain->s1_cfg.s1cdmax)))
 		return -E2BIG;
 
 	cdptr = arm_smmu_get_cd_ptr(smmu_domain, ssid);
-	if (!cdptr)
-		return -ENOMEM;
+	if (IS_ERR(cdptr))
+		return PTR_ERR(cdptr);
 
 	val = le64_to_cpu(cdptr[0]);
 	cd_live = !!(val & CTXDESC_CD_0_V);
@@ -1166,7 +1206,9 @@ int arm_smmu_write_ctx_desc(struct arm_smmu_domain *smmu_domain, int ssid,
 		 * order. Ensure that it observes valid values before reading
 		 * V=1.
 		 */
-		arm_smmu_sync_cd(smmu_domain, ssid, true);
+		ret = arm_smmu_sync_cd(smmu_domain, ssid, true);
+		if (ret)
+			return ret;
 
 		val = cd->tcr |
 #ifdef __BIG_ENDIAN
@@ -1192,8 +1234,7 @@ int arm_smmu_write_ctx_desc(struct arm_smmu_domain *smmu_domain, int ssid,
 	 *   without first making the structure invalid.
 	 */
 	WRITE_ONCE(cdptr[0], cpu_to_le64(val));
-	arm_smmu_sync_cd(smmu_domain, ssid, true);
-	return 0;
+	return arm_smmu_sync_cd(smmu_domain, ssid, true);
 }
 
 static int arm_smmu_alloc_cd_tables(struct arm_smmu_domain *smmu_domain)
@@ -1305,7 +1346,7 @@ arm_smmu_write_strtab_l1_desc(__le64 *dst, struct arm_smmu_strtab_l1_desc *desc)
 	WRITE_ONCE(*dst, cpu_to_le64(val));
 }
 
-void arm_smmu_sync_ste_for_sid(struct arm_smmu_device *smmu, u32 sid)
+static int __arm_smmu_sync_ste_for_sid(struct arm_smmu_device *smmu, u32 sid)
 {
 	struct arm_smmu_cmdq_ent cmd = {
 		.opcode	= CMDQ_OP_CFGI_STE,
@@ -1315,10 +1356,18 @@ void arm_smmu_sync_ste_for_sid(struct arm_smmu_device *smmu, u32 sid)
 		},
 	};
 
-	arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+	return arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
 }
 
-static void arm_smmu_write_strtab_ent(struct arm_smmu_master *master, u32 sid,
+void arm_smmu_sync_ste_for_sid(struct arm_smmu_device *smmu, u32 sid)
+{
+	int ret = __arm_smmu_sync_ste_for_sid(smmu, sid);
+
+	if (ret)
+		dev_crit_ratelimited(smmu->dev, "STE sync failed for SID %u: %d\n", sid, ret);
+}
+
+static int arm_smmu_write_strtab_ent(struct arm_smmu_master *master, u32 sid,
 				      __le64 *dst)
 {
 	/*
@@ -1339,6 +1388,7 @@ static void arm_smmu_write_strtab_ent(struct arm_smmu_master *master, u32 sid,
 	 */
 	u64 val = le64_to_cpu(dst[0]);
 	bool ste_live = false;
+	int ret;
 	struct arm_smmu_device *smmu = NULL;
 	struct arm_smmu_s1_cfg *s1_cfg = NULL;
 	struct arm_smmu_s2_cfg *s2_cfg = NULL;
@@ -1403,9 +1453,7 @@ static void arm_smmu_write_strtab_ent(struct arm_smmu_master *master, u32 sid,
 		 * The SMMU can perform negative caching, so we must sync
 		 * the STE regardless of whether the old value was live.
 		 */
-		if (smmu)
-			arm_smmu_sync_ste_for_sid(smmu, sid);
-		return;
+		return smmu ? __arm_smmu_sync_ste_for_sid(smmu, sid) : 0;
 	}
 
 	if (s1_cfg) {
@@ -1458,10 +1506,14 @@ static void arm_smmu_write_strtab_ent(struct arm_smmu_master *master, u32 sid,
 	if (smmu->impl && smmu->impl->smmu_setup_features)
 		smmu->impl->smmu_setup_features(master, sid, dst);
 
-	arm_smmu_sync_ste_for_sid(smmu, sid);
+	ret = __arm_smmu_sync_ste_for_sid(smmu, sid);
+	if (ret)
+		return ret;
 	/* See comment in arm_smmu_write_ctx_desc() */
 	WRITE_ONCE(dst[0], cpu_to_le64(val));
-	arm_smmu_sync_ste_for_sid(smmu, sid);
+	ret = __arm_smmu_sync_ste_for_sid(smmu, sid);
+	if (ret)
+		return ret;
 
 	dev_info(smmu->dev,
 		 "[%s] sid:%u, val:0x%llx, dst0:0x%lx, dst1:0x%lx, dst2:0x%lx, dst3:0x%lx\n",
@@ -1469,8 +1521,10 @@ static void arm_smmu_write_strtab_ent(struct arm_smmu_master *master, u32 sid,
 		(unsigned long)dst[2], (unsigned long)dst[3]);
 
 	/* It's likely that we'll want to use the new STE soon */
-	if (!(smmu->options & ARM_SMMU_OPT_SKIP_PREFETCH))
-		arm_smmu_cmdq_issue_cmd(smmu, &prefetch_cmd);
+	if (!(smmu->options & ARM_SMMU_OPT_SKIP_PREFETCH) &&
+	    arm_smmu_cmdq_issue_cmd(smmu, &prefetch_cmd))
+		dev_warn_ratelimited(smmu->dev, "STE prefetch failed for SID %u\n", sid);
+	return 0;
 }
 
 static void arm_smmu_init_bypass_stes(__le64 *strtab, unsigned int nent, bool force)
@@ -1684,7 +1738,8 @@ static void arm_smmu_handle_ppr(struct arm_smmu_device *smmu, u64 *evt)
 			},
 		};
 
-		arm_smmu_cmdq_issue_cmd(smmu, &cmd);
+		if (arm_smmu_cmdq_issue_cmd(smmu, &cmd))
+			dev_err_ratelimited(smmu->dev, "Failed to queue PRI response for SID %u\n", sid);
 	}
 }
 
@@ -1967,6 +2022,8 @@ static int arm_smmu_atc_inv_master(struct arm_smmu_master *master)
 	for (i = 0; i < master->num_streams; i++) {
 		cmd.atc.sid = master->streams[i].id;
 		arm_smmu_cmdq_batch_add(master->smmu, &cmds, &cmd);
+		if (unlikely(cmds.num < 0))
+			return cmds.num;
 	}
 
 	return arm_smmu_cmdq_batch_submit(master->smmu, &cmds);
@@ -2013,28 +2070,22 @@ int arm_smmu_atc_inv_domain(struct arm_smmu_domain *smmu_domain, int ssid,
 		for (i = 0; i < master->num_streams; i++) {
 			cmd.atc.sid = master->streams[i].id;
 			arm_smmu_cmdq_batch_add(smmu_domain->smmu, &cmds, &cmd);
+			if (unlikely(cmds.num < 0))
+				goto unlock;
 		}
 	}
+unlock:
 	spin_unlock_irqrestore(&smmu_domain->devices_lock, flags);
 
 	return arm_smmu_cmdq_batch_submit(smmu_domain->smmu, &cmds);
 }
 
 /* IO_PGTABLE API */
-static void arm_smmu_tlb_inv_context(void *cookie)
+static int __arm_smmu_tlb_inv_context(struct arm_smmu_domain *smmu_domain)
 {
-	struct arm_smmu_domain *smmu_domain = cookie;
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 	struct arm_smmu_cmdq_ent cmd = {0};
 	int ret;
-
-	ret = arm_smmu_rpm_get(smmu);
-	if (ret) {
-		dev_dbg(smmu->dev, "[%s] power_status:%d\n", __func__, ret);
-		if (smmu->impl && smmu->impl->tlb_flush)
-			smmu->impl->tlb_flush(smmu_domain, 0, 0, ret);
-		return;
-	}
 
 	/*
 	 * NOTE: when io-pgtable is in non-strict mode, we may get here with
@@ -2044,22 +2095,41 @@ static void arm_smmu_tlb_inv_context(void *cookie)
 	 * careful, 007.
 	 */
 	if (smmu_domain->stage == ARM_SMMU_DOMAIN_S1) {
-		arm_smmu_tlb_inv_asid(smmu, smmu_domain->s1_cfg.cd.asid);
+		ret = __arm_smmu_tlb_inv_asid(smmu, smmu_domain->s1_cfg.cd.asid);
 	} else {
 		cmd.opcode	= CMDQ_OP_TLBI_S12_VMALL;
 		cmd.tlbi.vmid	= smmu_domain->s2_cfg.vmid;
-		arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
+		ret = arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
 	}
+	if (ret)
+		return ret;
 
 	if (smmu->impl && smmu->impl->tlb_flush)
 		smmu->impl->tlb_flush(smmu_domain, 0, 0, 0);
 
-	arm_smmu_atc_inv_domain(smmu_domain, 0, 0, 0);
+	return arm_smmu_atc_inv_domain(smmu_domain, 0, 0, 0);
+}
 
+static void arm_smmu_tlb_inv_context(void *cookie)
+{
+	struct arm_smmu_domain *smmu_domain = cookie;
+	struct arm_smmu_device *smmu = smmu_domain->smmu;
+	int ret = arm_smmu_rpm_get(smmu);
+
+	if (ret) {
+		dev_dbg(smmu->dev, "[%s] power_status:%d\n", __func__, ret);
+		if (smmu->impl && smmu->impl->tlb_flush)
+			smmu->impl->tlb_flush(smmu_domain, 0, 0, ret);
+		return;
+	}
+
+	ret = __arm_smmu_tlb_inv_context(smmu_domain);
+	if (ret)
+		dev_crit_ratelimited(smmu->dev, "TLB/ATC context sync failed: %d\n", ret);
 	arm_smmu_rpm_put(smmu);
 }
 
-static void __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
+static int __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
 				     unsigned long iova, size_t size,
 				     size_t granule,
 				     struct arm_smmu_domain *smmu_domain)
@@ -2070,7 +2140,7 @@ static void __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
 	struct arm_smmu_cmdq_batch cmds = {0};
 
 	if (!size)
-		return;
+		return 0;
 
 	if (smmu->impl && smmu->impl->tlb_flush)
 		smmu->impl->tlb_flush(smmu_domain, iova, size, 0);
@@ -2118,12 +2188,14 @@ static void __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
 
 		cmd->tlbi.addr = iova;
 		arm_smmu_cmdq_batch_add(smmu, &cmds, cmd);
+		if (unlikely(cmds.num < 0))
+			return cmds.num;
 		iova += inv_range;
 	}
-	arm_smmu_cmdq_batch_submit(smmu, &cmds);
+	return arm_smmu_cmdq_batch_submit(smmu, &cmds);
 }
 
-static void arm_smmu_tlb_inv_range_domain(unsigned long iova, size_t size,
+static int arm_smmu_tlb_inv_range_domain(unsigned long iova, size_t size,
 					  size_t granule, bool leaf,
 					  struct arm_smmu_domain *smmu_domain)
 {
@@ -2141,7 +2213,7 @@ static void arm_smmu_tlb_inv_range_domain(unsigned long iova, size_t size,
 			__func__, ret, iova, size, granule, leaf);
 		if (smmu_domain->smmu->impl && smmu_domain->smmu->impl->tlb_flush)
 			smmu_domain->smmu->impl->tlb_flush(smmu_domain, iova, size, ret);
-		return;
+		return ret;
 	}
 
 	if (smmu_domain->stage == ARM_SMMU_DOMAIN_S1) {
@@ -2152,15 +2224,20 @@ static void arm_smmu_tlb_inv_range_domain(unsigned long iova, size_t size,
 		cmd.opcode	= CMDQ_OP_TLBI_S2_IPA;
 		cmd.tlbi.vmid	= smmu_domain->s2_cfg.vmid;
 	}
-	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, smmu_domain);
+	ret = __arm_smmu_tlb_inv_range(&cmd, iova, size, granule, smmu_domain);
 
 	/*
 	 * Unfortunately, this can't be leaf-only since we may have
 	 * zapped an entire table.
 	 */
-	arm_smmu_atc_inv_domain(smmu_domain, 0, iova, size);
+	if (!ret)
+		ret = arm_smmu_atc_inv_domain(smmu_domain, 0, iova, size);
+	/* A partial batch needs one full invalidation while power is held. */
+	if (unlikely(ret))
+		ret = __arm_smmu_tlb_inv_context(smmu_domain);
 
 	arm_smmu_rpm_put(smmu_domain->smmu);
+	return ret;
 }
 
 void arm_smmu_tlb_inv_range_asid(unsigned long iova, size_t size, int asid,
@@ -2185,7 +2262,9 @@ void arm_smmu_tlb_inv_range_asid(unsigned long iova, size_t size, int asid,
 		return;
 	}
 
-	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, smmu_domain);
+	ret = __arm_smmu_tlb_inv_range(&cmd, iova, size, granule, smmu_domain);
+	if (unlikely(ret))
+		arm_smmu_tlb_inv_asid(smmu_domain->smmu, asid);
 
 	arm_smmu_rpm_put(smmu_domain->smmu);
 }
@@ -2203,7 +2282,12 @@ static void arm_smmu_tlb_inv_page_nosync(struct iommu_iotlb_gather *gather,
 static void arm_smmu_tlb_inv_walk(unsigned long iova, size_t size,
 				  size_t granule, void *cookie)
 {
-	arm_smmu_tlb_inv_range_domain(iova, size, granule, false, cookie);
+	struct arm_smmu_domain *smmu_domain = cookie;
+	int ret = arm_smmu_tlb_inv_range_domain(iova, size, granule, false, cookie);
+
+	if (ret)
+		dev_crit_ratelimited(smmu_domain->smmu->dev,
+				     "TLB walk sync failed at %#lx: %d\n", iova, ret);
 }
 
 static const struct iommu_flush_ops arm_smmu_flush_ops = {
@@ -2542,9 +2626,9 @@ static __le64 *arm_smmu_get_step_for_sid(struct arm_smmu_device *smmu, u32 sid)
 	return step;
 }
 
-static void arm_smmu_install_ste_for_dev(struct arm_smmu_master *master)
+static int arm_smmu_install_ste_for_dev(struct arm_smmu_master *master)
 {
-	int i, j;
+	int i, j, ret = 0;
 	struct arm_smmu_device *smmu = master->smmu;
 
 	for (i = 0; i < master->num_streams; ++i) {
@@ -2558,8 +2642,15 @@ static void arm_smmu_install_ste_for_dev(struct arm_smmu_master *master)
 		if (j < i)
 			continue;
 
-		arm_smmu_write_strtab_ent(master, sid, step);
+		/* On detach, invalidate every software STE even if sync failed. */
+		if (ret)
+			arm_smmu_write_strtab_ent(NULL, sid, step);
+		else
+			ret = arm_smmu_write_strtab_ent(master, sid, step);
+		if (ret && master->domain)
+			break;
 	}
+	return ret;
 }
 
 static bool arm_smmu_ats_supported(struct arm_smmu_master *master)
@@ -2577,33 +2668,42 @@ static bool arm_smmu_ats_supported(struct arm_smmu_master *master)
 	return dev_is_pci(dev) && pci_ats_supported(to_pci_dev(dev));
 }
 
-static void arm_smmu_enable_ats(struct arm_smmu_master *master)
+static int arm_smmu_enable_ats(struct arm_smmu_master *master)
 {
 	size_t stu;
+	int ret;
 	struct pci_dev *pdev;
 	struct arm_smmu_device *smmu = master->smmu;
 	struct arm_smmu_domain *smmu_domain = master->domain;
 
 	/* Don't enable ATS at the endpoint if it's not enabled in the STE */
 	if (!master->ats_enabled)
-		return;
+		return 0;
 
 	/* Smallest Translation Unit: log2 of the smallest supported granule */
 	stu = __ffs(smmu->pgsize_bitmap);
 	pdev = to_pci_dev(master->dev);
 
 	atomic_inc(&smmu_domain->nr_ats_masters);
-	arm_smmu_atc_inv_domain(smmu_domain, 0, 0, 0);
+	ret = arm_smmu_atc_inv_domain(smmu_domain, 0, 0, 0);
+	if (ret) {
+		atomic_dec(&smmu_domain->nr_ats_masters);
+		master->ats_enabled = false;
+		dev_err(master->dev, "ATC sync failed, leaving ATS disabled\n");
+		return ret;
+	}
 	if (pci_enable_ats(pdev, stu))
 		dev_err(master->dev, "Failed to enable ATS (STU %zu)\n", stu);
+	return 0;
 }
 
-static void arm_smmu_disable_ats(struct arm_smmu_master *master)
+static int arm_smmu_disable_ats(struct arm_smmu_master *master)
 {
 	struct arm_smmu_domain *smmu_domain = master->domain;
+	int ret;
 
 	if (!master->ats_enabled)
-		return;
+		return 0;
 
 	pci_disable_ats(to_pci_dev(master->dev));
 	/*
@@ -2611,8 +2711,9 @@ static void arm_smmu_disable_ats(struct arm_smmu_master *master)
 	 * ATC invalidation via the SMMU.
 	 */
 	wmb();
-	arm_smmu_atc_inv_master(master);
+	ret = arm_smmu_atc_inv_master(master);
 	atomic_dec(&smmu_domain->nr_ats_masters);
+	return ret;
 }
 
 static int arm_smmu_enable_pasid(struct arm_smmu_master *master)
@@ -2662,22 +2763,22 @@ static void arm_smmu_disable_pasid(struct arm_smmu_master *master)
 	pci_disable_pasid(pdev);
 }
 
-static void arm_smmu_detach_dev(struct arm_smmu_master *master)
+static int arm_smmu_detach_dev(struct arm_smmu_master *master)
 {
 	unsigned long flags;
 	struct arm_smmu_domain *smmu_domain = master->domain;
 	int ret;
 
 	if (!smmu_domain)
-		return;
+		return 0;
 
 	ret = arm_smmu_rpm_get(master->smmu);
 	if (ret) {
 		dev_info(smmu_domain->smmu->dev, "[%s] power_status:%d\n", __func__, ret);
-		return;
+		return ret;
 	}
 
-	arm_smmu_disable_ats(master);
+	ret = arm_smmu_disable_ats(master);
 
 	spin_lock_irqsave(&smmu_domain->devices_lock, flags);
 	list_del(&master->domain_head);
@@ -2685,9 +2786,10 @@ static void arm_smmu_detach_dev(struct arm_smmu_master *master)
 
 	master->domain = NULL;
 	master->ats_enabled = false;
-	arm_smmu_install_ste_for_dev(master);
+	ret = arm_smmu_install_ste_for_dev(master) ?: ret;
 
 	arm_smmu_rpm_put(master->smmu);
+	return ret;
 }
 
 static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
@@ -2719,7 +2821,9 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 		return -EBUSY;
 	}
 
-	arm_smmu_detach_dev(master);
+	ret = arm_smmu_detach_dev(master);
+	if (ret)
+		return ret;
 
 	mutex_lock(&smmu_domain->init_mutex);
 	ret = arm_smmu_rpm_get(smmu);
@@ -2733,7 +2837,7 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 		ret = arm_smmu_domain_finalise(domain, master);
 		if (ret) {
 			smmu_domain->smmu = NULL;
-			goto out_unlock;
+			goto out_put;
 		}
 	} else if (smmu_domain->smmu != smmu) {
 		dev_err(dev,
@@ -2741,20 +2845,20 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 			dev_name(smmu_domain->smmu->dev),
 			dev_name(smmu->dev));
 		ret = -ENXIO;
-		goto out_unlock;
+		goto out_put;
 	} else if (smmu_domain->stage == ARM_SMMU_DOMAIN_S1 &&
 		   master->ssid_bits != smmu_domain->s1_cfg.s1cdmax) {
 		dev_err(dev,
 			"cannot attach to incompatible domain (%u SSID bits != %u)\n",
 			smmu_domain->s1_cfg.s1cdmax, master->ssid_bits);
 		ret = -EINVAL;
-		goto out_unlock;
+		goto out_put;
 	} else if (smmu_domain->stage == ARM_SMMU_DOMAIN_S1 &&
 		   smmu_domain->stall_enabled != master->stall_enabled) {
 		dev_err(dev, "cannot attach to stall-%s domain\n",
 			smmu_domain->stall_enabled ? "enabled" : "disabled");
 		ret = -EINVAL;
-		goto out_unlock;
+		goto out_put;
 	}
 
 	master->domain = smmu_domain;
@@ -2777,14 +2881,27 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 			 __func__, dev_name(dev));
 	}
 
-	arm_smmu_install_ste_for_dev(master);
+	ret = arm_smmu_install_ste_for_dev(master);
+	if (ret)
+		goto undo_ste;
 
 	spin_lock_irqsave(&smmu_domain->devices_lock, flags);
 	list_add(&master->domain_head, &smmu_domain->devices);
 	spin_unlock_irqrestore(&smmu_domain->devices_lock, flags);
 
-	arm_smmu_enable_ats(master);
+	ret = arm_smmu_enable_ats(master);
+	if (!ret)
+		goto out_put;
 
+	spin_lock_irqsave(&smmu_domain->devices_lock, flags);
+	list_del(&master->domain_head);
+	spin_unlock_irqrestore(&smmu_domain->devices_lock, flags);
+undo_ste:
+	master->domain = NULL;
+	master->ats_enabled = false;
+	if (arm_smmu_install_ste_for_dev(master))
+		dev_crit_ratelimited(dev, "Failed to sync STEs after failed attach\n");
+out_put:
 	arm_smmu_rpm_put(smmu);
 
 out_unlock:
@@ -2836,6 +2953,7 @@ static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
 {
 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+	int ret;
 
 	if (!gather->pgsize)
 		return;
@@ -2843,9 +2961,11 @@ static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
 	if (smmu && smmu->impl && smmu->impl->iotlb_sync)
 		smmu->impl->iotlb_sync(domain, gather);
 
-	arm_smmu_tlb_inv_range_domain(gather->start,
-				      gather->end - gather->start + 1,
-				      gather->pgsize, true, smmu_domain);
+	ret = arm_smmu_tlb_inv_range_domain(gather->start, gather->end - gather->start + 1,
+					    gather->pgsize, true, smmu_domain);
+	if (ret)
+		dev_crit_ratelimited(smmu->dev, "IOTLB sync failed [%#lx-%#lx]: %d\n",
+				     gather->start, gather->end, ret);
 }
 
 static int arm_smmu_iotlb_sync_map(struct iommu_domain *domain, unsigned long iova,
@@ -3129,7 +3249,8 @@ static void arm_smmu_release_device(struct device *dev)
 
 	if (WARN_ON(arm_smmu_master_sva_enabled(master)))
 		iopf_queue_remove_device(master->smmu->evtq.iopf, dev);
-	arm_smmu_detach_dev(master);
+	if (arm_smmu_detach_dev(master))
+		dev_crit_ratelimited(dev, "SMMU detach failed on release\n");
 	arm_smmu_disable_pasid(master);
 	arm_smmu_remove_master(master);
 	kfree(master);

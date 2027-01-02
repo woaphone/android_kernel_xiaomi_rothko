@@ -20,6 +20,7 @@
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/workqueue.h>
 #include <linux/string.h>
 
@@ -167,7 +168,8 @@ static struct lbat_regs_t mt6379_lbat1_regs = {
 };
 
 
-static DEFINE_MUTEX(lbat_mutex);
+/* Also serializes the throttling driver's voltage-to-level map with IRQs. */
+DEFINE_MUTEX(lbat_mutex);
 static struct list_head lbat_hv_list = LIST_HEAD_INIT(lbat_hv_list);
 static struct list_head lbat_lv_list = LIST_HEAD_INIT(lbat_lv_list);
 
@@ -395,8 +397,9 @@ static ssize_t lbat_user_modify_thd_ext_store(struct device *dev,
 		return -EINVAL;
 	}
 
-	lbat_user_modify_thd_ext(lbat_user_table[i], thd_volt, thd_volt_size);
-
+	ret = lbat_user_modify_thd_ext_locked(lbat_user_table[i], thd_volt, thd_volt_size);
+	if (ret)
+		return ret;
 	return size;
 }
 static DEVICE_ATTR_RW(lbat_user_modify_thd_ext);
@@ -638,104 +641,93 @@ out:
 }
 EXPORT_SYMBOL(lbat_user_register_ext);
 
+struct lbat_thd_update {
+	struct lbat_thd_t *thd;
+	unsigned int old_volt;
+};
+
+static int lbat_update_cmp(const void *a, const void *b)
+{
+	const struct lbat_thd_update *left = a, *right = b;
+
+	return right->old_volt - left->old_volt;
+}
+
+static int lbat_program_thresholds(void)
+{
+	int ret;
+
+	list_sort(NULL, &lbat_hv_list, hv_list_cmp);
+	list_sort(NULL, &lbat_lv_list, lv_list_cmp);
+	cur_hv_ptr = list_first_entry_or_null(&lbat_hv_list, struct lbat_thd_t, list);
+	cur_lv_ptr = list_first_entry_or_null(&lbat_lv_list, struct lbat_thd_t, list);
+	if (cur_hv_ptr) {
+		ret = __regmap_update_bits(regmap, &lbat_regs->volt_max,
+					   VOLT_TO_RAW(cur_hv_ptr->thd_volt));
+		if (ret)
+			return ret;
+	}
+	if (cur_lv_ptr)
+		return __regmap_update_bits(regmap, &lbat_regs->volt_min,
+					    VOLT_TO_RAW(cur_lv_ptr->thd_volt));
+	return 0;
+}
+
 int lbat_user_modify_thd_ext(struct lbat_user *user, unsigned int *thd_volt_arr,
 			     unsigned int thd_volt_size)
 {
-	int i, thd_list_size = 0, ret = 0;
-	int hv_thd_cnt = 0, lv_thd_cnt = 0;
-	struct lbat_thd_t *n, *thd, **hv_thd, **lv_thd;
-
-#if LBAT_SERVICE_DBG
-	pr_info("[%s] name=%s\n", __func__, user->name);
-	for (i = 0; i < thd_volt_size; ++i)
-		pr_info("thd_volt_arr[%d]=%d ", i, thd_volt_arr[i]);
-#endif
+	struct lbat_thd_update *updates __free(kfree) = NULL;
+	struct list_head *lists[] = { &lbat_hv_list, &lbat_lv_list, NULL };
+	struct lbat_thd_t *thd;
+	unsigned int i, count = 0;
+	int ret;
 
 	if (!regmap)
 		return -EPROBE_DEFER;
-
 	lockdep_assert_held(&lbat_mutex);
-	lbat_irq_disable();
-
+	if (!user || !thd_volt_arr || !thd_volt_size)
+		return -EINVAL;
 	for (i = 0; i < user_count; i++) {
 		if (user == lbat_user_table[i])
 			break;
 	}
-	if (i >= user_count) {
-		ret = -EINVAL;
-		goto out;
-	}
-	if (thd_volt_arr[0] >= THD_VOLT_MAX || thd_volt_arr[thd_volt_size - 1] <= THD_VOLT_MIN) {
-		ret = -EINVAL;
-		goto out;
-	}
+	if (i == user_count || user->hv_thd)
+		return -EINVAL;
 
-	list_for_each_entry_safe(thd, n, &lbat_hv_list, list) {
-		if (thd->user == user)
-			hv_thd_cnt++;
-	}
-
-	list_for_each_entry_safe(thd, n, &lbat_lv_list, list) {
-		if (thd->user == user)
-			lv_thd_cnt++;
-	}
-	hv_thd = kcalloc(hv_thd_cnt, sizeof(struct lbat_thd_t *), GFP_KERNEL);
-	lv_thd = kcalloc(lv_thd_cnt, sizeof(struct lbat_thd_t *), GFP_KERNEL);
-
-	i = 0;
-	list_for_each_entry_safe(thd, n, &lbat_hv_list, list) {
-		if (thd->user == user) {
-			list_move(&thd->list, &user->thd_list);
-			hv_thd[i++] = thd;
+	/* Validate the entire update before masking IRQs or moving any nodes. */
+	updates = kcalloc(thd_volt_size, sizeof(*updates), GFP_KERNEL);
+	if (!updates)
+		return -ENOMEM;
+	lists[2] = &user->thd_list;
+	for (i = 0; i < ARRAY_SIZE(lists); i++) {
+		list_for_each_entry(thd, lists[i], list) {
+			if (thd->user != user)
+				continue;
+			if (count == thd_volt_size)
+				return -EINVAL;
+			updates[count].thd = thd;
+			updates[count++].old_volt = thd->thd_volt;
 		}
 	}
-
-	i = 0;
-	list_for_each_entry_safe(thd, n, &lbat_lv_list, list) {
-		if (thd->user == user) {
-			list_move(&thd->list, &user->thd_list);
-			lv_thd[i++] = thd;
-		}
+	if (count != thd_volt_size)
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		if (thd_volt_arr[i] >= THD_VOLT_MAX || thd_volt_arr[i] <= THD_VOLT_MIN ||
+		    (i && thd_volt_arr[i] > thd_volt_arr[i - 1]))
+			return -EINVAL;
 	}
+	sort(updates, count, sizeof(*updates), lbat_update_cmp, NULL);
 
-	list_for_each_entry(thd, &user->thd_list, list) {
-		thd_list_size++;
-	}
-	if (thd_volt_size != thd_list_size) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	list_sort(NULL, &user->thd_list, lv_list_cmp);
-
-	i = 0;
-	list_for_each_entry_safe(thd, n, &user->thd_list, list) {
-		if (thd_volt_arr[i] != thd->thd_volt) {
-			thd->is_dirty = true;
-			thd->thd_volt = thd_volt_arr[i];
-		}
-		++i;
-	}
-
-out:
-	/* If hv_thd/lv_thd is not equal to NULL, add to corresponding list */
-	for (i = 0; i < hv_thd_cnt; i++)
-		lbat_list_add(hv_thd[i], &lbat_hv_list);
-
-	for (i = 0; i < lv_thd_cnt; i++)
-		lbat_list_add(lv_thd[i], &lbat_lv_list);
-
-	kfree(hv_thd);
-	kfree(lv_thd);
+	lbat_irq_disable();
+	for (i = 0; i < count; i++)
+		updates[i].thd->thd_volt = thd_volt_arr[i];
+	ret = lbat_program_thresholds();
 	if (ret) {
-		pr_notice("[%s] error ret=%d\n", __func__, ret);
-		return ret;
+		for (i = 0; i < count; i++)
+			updates[i].thd->thd_volt = updates[i].old_volt;
+		if (lbat_program_thresholds())
+			pr_err("LBAT failed to restore previous thresholds\n");
 	}
-
-#if LBAT_SERVICE_DBG
-	dump_lbat_user_thd();
-#endif
-
 	lbat_irq_enable();
 	return ret;
 }
@@ -814,7 +806,6 @@ int lbat_user_modify_thd(struct lbat_user *user, unsigned int hv_thd_volt,
 	if (!regmap)
 		return -EPROBE_DEFER;
 	lockdep_assert_held(&lbat_mutex);
-	lbat_irq_disable();
 	for (i = 0; i < user_count; i++) {
 		if (user == lbat_user_table[i])
 			break;
@@ -832,6 +823,7 @@ int lbat_user_modify_thd(struct lbat_user *user, unsigned int hv_thd_volt,
 	}
 	pr_info("[%s] name=%s, hv=%d, lv1=%d, lv2=%d\n",
 		__func__, user->name, hv_thd_volt, lv1_thd_volt, lv2_thd_volt);
+	lbat_irq_disable();
 	if (hv_thd_volt != user->hv_thd->thd_volt) {
 		user->hv_thd->is_dirty = true;
 		user->hv_thd->thd_volt = hv_thd_volt;
@@ -848,12 +840,10 @@ int lbat_user_modify_thd(struct lbat_user *user, unsigned int hv_thd_volt,
 #if LBAT_SERVICE_DBG
 	dump_lbat_user_thd();
 #endif
-out:
-	if (ret) {
-		pr_notice("[%s] error ret=%d\n", __func__, ret);
-		return ret;
-	}
 	lbat_irq_enable();
+out:
+	if (ret)
+		pr_notice("[%s] error ret=%d\n", __func__, ret);
 	return ret;
 }
 EXPORT_SYMBOL(lbat_user_modify_thd);
@@ -910,11 +900,12 @@ static irqreturn_t bat_h_int_handler(int irq, void *data)
 {
 	struct lbat_user *user;
 
+	mutex_lock(&lbat_mutex);
 	if (cur_hv_ptr == NULL) {
 		lbat_max_en_setting(0);
+		mutex_unlock(&lbat_mutex);
 		return IRQ_NONE;
 	}
-	mutex_lock(&lbat_mutex);
 
 	user = cur_hv_ptr->user;
 	pr_info("[%s] user=%s, cur_thd_volt=%d\n", __func__, user->name, cur_hv_ptr->thd_volt);
@@ -954,11 +945,12 @@ static irqreturn_t bat_l_int_handler(int irq, void *data)
 {
 	struct lbat_user *user;
 
+	mutex_lock(&lbat_mutex);
 	if (cur_lv_ptr == NULL) {
 		lbat_min_en_setting(0);
+		mutex_unlock(&lbat_mutex);
 		return IRQ_NONE;
 	}
-	mutex_lock(&lbat_mutex);
 
 	user = cur_lv_ptr->user;
 	pr_info("[%s] user:%s, cur_thd_volt=%d\n", __func__, user->name, cur_lv_ptr->thd_volt);

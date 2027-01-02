@@ -513,6 +513,8 @@ void kbase_device_put_list(const struct list_head *dev_list)
 }
 KBASE_EXPORT_TEST_API(kbase_device_put_list);
 
+int kbase_pm_register_access_enable_checked(struct kbase_device *kbdev);
+
 int kbase_device_early_init(struct kbase_device *kbdev)
 {
 	int err;
@@ -536,7 +538,9 @@ int kbase_device_early_init(struct kbase_device *kbdev)
 	spin_lock_init(&kbdev->hwaccess_lock);
 
 	/* Ensure we can access the GPU registers */
-	kbase_pm_register_access_enable(kbdev);
+	err = kbase_pm_register_access_enable_checked(kbdev);
+	if (err)
+		goto fail_interrupts;
 
 	/*
 	 * Find out GPU properties based on the GPU feature registers.

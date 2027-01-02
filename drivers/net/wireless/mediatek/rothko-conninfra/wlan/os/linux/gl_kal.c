@@ -5530,6 +5530,21 @@ void kalProcessTxReq(struct GLUE_INFO *prGlueInfo,
 
 #if CFG_SUPPORT_MULTITHREAD
 
+static bool kalHifHasWork(struct GLUE_INFO *pr)
+{
+	unsigned long events = READ_ONCE(pr->ulFlag) & GLUE_FLAG_HIF_PROCESS;
+
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	if (READ_ONCE(pr->rHifInfo.fgPciSuspending))
+		return false;
+#endif
+	/* SER completion wakes HIF after nicSerStartTxRx(). Keep TX queued. */
+	if (nicSerIsTxStop(pr->prAdapter))
+		events &= ~(GLUE_FLAG_HIF_TX | GLUE_FLAG_HIF_TX_CMD |
+			    GLUE_FLAG_MGMT_DIRECT_HIF_TX);
+	return events != 0;
+}
+
 /*----------------------------------------------------------------------------*/
 /*!
  * @brief
@@ -5575,11 +5590,7 @@ int hif_thread(void *data)
 		}
 
 		/* Unlock wakelock if hif_thread going to idle */
-		if (!(prGlueInfo->ulFlag & GLUE_FLAG_HIF_PROCESS)
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-		    || READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending)
-#endif
-		   )
+		if (!kalHifHasWork(prGlueInfo))
 			KAL_WAKE_UNLOCK(prGlueInfo->prAdapter,
 					prHifThreadWakeLock);
 
@@ -5591,12 +5602,8 @@ int hif_thread(void *data)
 		 */
 		do {
 			ret = wait_event_interruptible(prGlueInfo->waitq_hif,
-				(((prGlueInfo->ulFlag & GLUE_FLAG_HIF_PROCESS)
-				!= 0)
-#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-				&& !READ_ONCE(prGlueInfo->rHifInfo.fgPciSuspending)
-#endif
-				) || test_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag)
+				kalHifHasWork(prGlueInfo)
+				|| test_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag)
 				|| kalIsResetting());
 		} while (ret != 0);
 
@@ -7009,31 +7016,29 @@ uint32_t kalRxTaskWorkDone(struct GLUE_INFO *pr, u_int8_t fgIsInt)
 		return WLAN_STATUS_NOT_SUPPORTED;
 	}
 
-	/* fix abnormal logic if u4RxTaskScheduleCnt is zero */
-	if (GLUE_GET_REF_CNT(pr->u4RxTaskScheduleCnt) > 1) {
-		/* more than 1 time schedule, do one more schedule */
-		GLUE_DEC_REF_CNT(pr->u4RxTaskScheduleCnt);
-		/* reschedule RxTasklet due to pending INT */
-#if CFG_SUPPORT_RX_WORK
-		kalRxWorkSchedule(pr);
-#else /* CFG_SUPPORT_RX_WORK */
+	/* The sole consumer must include IRQs racing with the decrement. */
+	if (GLUE_GET_REF_CNT(pr->u4RxTaskScheduleCnt) &&
+	    GLUE_DEC_REF_CNT(pr->u4RxTaskScheduleCnt)) {
+#if !CFG_SUPPORT_RX_WORK
 		kalRxTaskletSchedule(pr);
-#endif /* CFG_SUPPORT_RX_WORK */
-	} else {
-		if (GLUE_GET_REF_CNT(pr->u4RxTaskScheduleCnt) == 1)
-			GLUE_DEC_REF_CNT(pr->u4RxTaskScheduleCnt);
-
-		/* no more schedule, so enable interrupt */
-		if (fgIsInt) {
-#if CFG_SUPPORT_RX_NAPI
-			kalNapiWakeup();
-#endif /* CFG_SUPPORT_RX_NAPI */
-			nicEnableInterrupt(pr->prAdapter);
-			return WLAN_STATUS_SUCCESS;
-		}
+#endif
+		/* kalRxWork requeues after restoring the interrupt bit. */
+		return WLAN_STATUS_PENDING;
 	}
 
-	return WLAN_STATUS_PENDING;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE) && CFG_SUPPORT_RX_WORK
+	/* Unmasking here would clear the MSI bits needed to drain the ring. */
+	if (READ_ONCE(pr->rHifInfo.fgRxPendingOnResume))
+		return WLAN_STATUS_PENDING;
+#endif
+	if (fgIsInt) {
+#if CFG_SUPPORT_RX_NAPI
+		kalNapiWakeup();
+#endif /* CFG_SUPPORT_RX_NAPI */
+		nicEnableInterrupt(pr->prAdapter);
+	}
+
+	return WLAN_STATUS_SUCCESS;
 }
 
 void kalSetIntEvent(struct GLUE_INFO *pr)
@@ -10034,11 +10039,24 @@ inline int32_t kalPerMonStart(struct GLUE_INFO
 
 		return 0;
 
-	if (KAL_TEST_BIT(PERF_MON_DISABLE_BIT,
-			 prPerMonitor->ulPerfMonFlag) ||
-	    KAL_TEST_BIT(PERF_MON_RUNNING_BIT,
-			 prPerMonitor->ulPerfMonFlag))
+	if (KAL_TEST_BIT(PERF_MON_DISABLE_BIT, prPerMonitor->ulPerfMonFlag))
 		return 0;
+	if (KAL_TEST_BIT(PERF_MON_RUNNING_BIT, prPerMonitor->ulPerfMonFlag)) {
+		uint32_t period = READ_ONCE(prPerMonitor->u4UpdatePeriod);
+		uint32_t normal =
+			prGlueInfo->prAdapter->rWifiVar.u4PerfMonUpdatePeriod;
+		struct TIMER *timer = &prPerMonitor->rPerfMonTimer;
+
+		/* Only the first TX/RX after idle may shorten the pending timer. */
+		if (period <= normal ||
+		    cmpxchg(&prPerMonitor->u4UpdatePeriod, period, normal) != period)
+			return 0;
+		if (!KAL_TEST_BIT(PERF_MON_STOP_BIT, prPerMonitor->ulPerfMonFlag) &&
+		    TIME_BEFORE(kalGetTimeTick() + MSEC_TO_SYSTIME(normal),
+				READ_ONCE(timer->rExpiredSysTime)))
+			cnmTimerStartTimer(prGlueInfo->prAdapter, timer, normal);
+		return 0;
+	}
 
 	prPerMonitor->u4CurrPerfLevel = 0;
 	prPerMonitor->u4TarPerfLevel = 0;
@@ -10191,7 +10209,7 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 
 	if (!KAL_TEST_BIT(PERF_MON_INIT_BIT, perf->ulPerfMonFlag) ||
 	    !CHECK_FOR_TIMEOUT(now, last,
-			MSEC_TO_SYSTIME(perf->u4UpdatePeriod))) {
+			MSEC_TO_SYSTIME(READ_ONCE(perf->u4UpdatePeriod)))) {
 		ret = WLAN_STATUS_PENDING;
 		goto done;
 	}
@@ -11013,8 +11031,9 @@ void kalPerMonHandler(struct ADAPTER *prAdapter,
 		return;
 	} else {
 		uint32_t u4PrevTputLv, u4CurrTputLv;
+		uint32_t period = prAdapter->rWifiVar.u4PerfMonUpdatePeriod;
 
-		if (prPerMonitor->u4UpdatePeriod < SEC_TO_MSEC(1)) {
+		if (READ_ONCE(prPerMonitor->u4UpdatePeriod) < SEC_TO_MSEC(1)) {
 			u4CurrTputLv = max(
 				prPerMonitor->u4TarPerfLevel,
 				prPerMonitor->u4CurrPerfLevel);
@@ -11109,12 +11128,14 @@ void kalPerMonHandler(struct ADAPTER *prAdapter,
 		}
 #endif
 
-		prPerMonitor->u4UpdatePeriod =
-			prAdapter->rWifiVar.u4PerfMonUpdatePeriod;
+		if (prPerMonitor->fgIdle && !u4CurrTputLv && !maxTput &&
+		    !GLUE_GET_REF_CNT(prGlueInfo->i4TxPendingFrameNum))
+			period = max_t(uint32_t, period, SEC_TO_MSEC(2));
+		WRITE_ONCE(prPerMonitor->u4UpdatePeriod, period);
 
 		cnmTimerStartTimer(prGlueInfo->prAdapter,
 				&prPerMonitor->rPerfMonTimer,
-				prPerMonitor->u4UpdatePeriod);
+				READ_ONCE(prPerMonitor->u4UpdatePeriod));
 
 	}
 	prPerMonitor->u4CurrPerfLevel =
@@ -11124,7 +11145,7 @@ void kalPerMonHandler(struct ADAPTER *prAdapter,
 	prPerMonitor->u4RunCnt++;
 
 	/* handle the case that u4UpdatePeriod is lower than 1s */
-	if ((prPerMonitor->u4UpdatePeriod < SEC_TO_MSEC(1)) &&
+	if ((READ_ONCE(prPerMonitor->u4UpdatePeriod) < SEC_TO_MSEC(1)) &&
 		((prPerMonitor->u4RunCnt % prPerMonitor->u4TriggerCnt) != 0))
 		return;
 
@@ -16829,43 +16850,74 @@ inline void kalRxNapiWorkSchedule(struct GLUE_INFO *pr)
 #endif /* CFG_SUPPORT_RX_NAPI_WORK */
 
 #if CFG_SUPPORT_RX_WORK
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+#define RX_OWN_RETRIES 2
+#define RX_OWN_RETRY_MS 20
+
+int halRxWorkOnce(struct GLUE_INFO *prGlueInfo);
+
+static bool kalRxWorkPaused(struct GLUE_INFO *pr)
+{
+	return READ_ONCE(pr->rHifInfo.fgPciSuspending) ||
+		!READ_ONCE(pr->fgRxTaskReady) ||
+		test_bit(GLUE_FLAG_HALT_BIT, &pr->ulFlag) ||
+		kalIsResetting() || READ_ONCE(fgIsBusAccessFailed);
+}
+#endif
+
 void kalRxWork(struct work_struct *work)
 {
 	struct GLUE_INFO *pr = kalWorkGetGlueInfo(work);
-	static int32_t i4UserCnt;
+	static atomic_t active = ATOMIC_INIT(0);
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	unsigned int retry;
+	int ret = 0;
+#endif
 
-	if (!pr)
+	/* The active worker checks for pending RX again after dropping the gate. */
+	if (!pr || atomic_cmpxchg(&active, 0, 1))
 		return;
 
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
 	down_read(&pr->rHifInfo.rPciSuspendLock);
-	if (READ_ONCE(pr->rHifInfo.fgPciSuspending)) {
-		up_read(&pr->rHifInfo.rPciSuspendLock);
-		/* Keep the schedule count and interrupt bits for resume_early. */
-		return;
-	}
 #endif
-	if (GLUE_INC_REF_CNT(i4UserCnt) > 1)
+	/* Resume and a CPU switch can both queue the same pending pass. */
+	if (!GLUE_GET_REF_CNT(pr->u4RxTaskScheduleCnt) ||
+	    kalWorkCheckState(work) != WLAN_STATUS_SUCCESS)
 		goto end;
 
-	if (kalWorkCheckState(work) != WLAN_STATUS_SUCCESS)
-		goto end;
+#if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
+	for (retry = 0; !kalRxWorkPaused(pr); retry++) {
+		ret = TRACE(halRxWorkOnce(pr), "halRxWork");
+		if (ret != -EAGAIN || kalRxWorkPaused(pr))
+			break;
+		if (retry == RX_OWN_RETRIES) {
+			/* RX interrupts may still be masked. Hand off to recovery. */
+			halTriggerDrvOwnReset(pr->prAdapter);
+			break;
+		}
 
+		/* Leave the pending count and interrupt bit intact across retries. */
+		up_read(&pr->rHifInfo.rPciSuspendLock);
+		kalMsleep(RX_OWN_RETRY_MS << retry);
+		down_read(&pr->rHifInfo.rPciSuspendLock);
+	}
+#else
 	TRACE(halRxWork(pr), "halRxWork");
+#endif
 
 #if CFG_SUPPORT_CPU_STAT
 	CPU_STAT_INC_CNT(pr, CPU_RX_WORK_DONE);
 #endif /* CFG_SUPPORT_CPU_STAT */
 end:
-	/* reschedule to run one more time */
+	atomic_set_release(&active, 0);
 	if (GLUE_GET_REF_CNT(pr->u4RxTaskScheduleCnt)
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
-	    && !READ_ONCE(pr->rHifInfo.fgPciSuspending)
+	    && !ret && !kalRxWorkPaused(pr)
 #endif
 	   )
 		kalRxWorkSchedule(pr);
 
-	GLUE_DEC_REF_CNT(i4UserCnt);
 #if IS_ENABLED(CONFIG_MTK_ROTHKO_WLAN) && defined(_HIF_PCIE)
 	up_read(&pr->rHifInfo.rPciSuspendLock);
 #endif

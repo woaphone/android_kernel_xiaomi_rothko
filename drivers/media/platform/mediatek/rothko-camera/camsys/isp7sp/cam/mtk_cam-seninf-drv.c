@@ -1099,6 +1099,13 @@ static int seninf_core_probe(struct platform_device *pdev)
 		return PTR_ERR(core->reg_ana);
 	}
 
+	/* Require a real supply, without a dummy regulator fallback. */
+	core->dvfsrc_vcore_power = devm_regulator_get_optional(dev, "dvfsrc-vcore");
+	if (IS_ERR_OR_NULL(core->dvfsrc_vcore_power)) {
+		ret = core->dvfsrc_vcore_power ? PTR_ERR(core->dvfsrc_vcore_power) : -ENODEV;
+		return dev_err_probe(dev, ret, "failed to get dvfsrc-vcore\n");
+	}
+
 	ret = get_seninf_ops(dev, core);
 	if (ret) {
 		dev_err(dev, "%s: get_seninf_ops failed\n", __func__);
@@ -1162,13 +1169,6 @@ static int seninf_core_probe(struct platform_device *pdev)
 	core->aov_abnormal_deinit_usr_fd_kill_flag = 0;
 	core->aov_abnormal_init_flag = 0;
 	core->aov_ut_debug_for_get_csi_param = 0;
-
-	/* vcore node get */
-	core->dvfsrc_vcore_power = devm_regulator_get_optional(dev, "dvfsrc-vcore");
-	if (IS_ERR(core->dvfsrc_vcore_power)) {
-		dev_err(dev, "%s: failed to get dvfsrc-vcore\n", __func__);
-		core->dvfsrc_vcore_power = NULL;
-	}
 
 	/* clk node get */
 	for (i = 0; i < CLK_MAXCNT; i++) {
@@ -1942,10 +1942,16 @@ static int get_pixel_rate(struct seninf_ctx *ctx, struct v4l2_subdev *sd,
 	return 0;
 }
 
+static bool seninf_valid_lanes(int lanes, bool is_cphy)
+{
+	return lanes > 0 && lanes <= (is_cphy ? 3 : 4);
+}
+
 static int get_mbus_config(struct seninf_ctx *ctx, struct v4l2_subdev *sd)
 {
 	struct v4l2_mbus_config cfg = {0};
-	int ret;
+	bool is_cphy;
+	int lanes, ret;
 #if AOV_GET_PARAM
 	struct seninf_core *core = ctx->core;
 #endif
@@ -1954,11 +1960,15 @@ static int get_mbus_config(struct seninf_ctx *ctx, struct v4l2_subdev *sd)
 	if (ret) {
 		dev_info(ctx->dev, "no g_mbus_config in %s\n",
 			 sd->entity.name);
-		return -1;
+		return ret;
 	}
 
-	ctx->is_cphy = cfg.type == V4L2_MBUS_CSI2_CPHY;
-	ctx->num_data_lanes = cfg.bus.mipi_csi2.num_data_lanes;
+	is_cphy = cfg.type == V4L2_MBUS_CSI2_CPHY;
+	lanes = cfg.bus.mipi_csi2.num_data_lanes;
+	if (!seninf_valid_lanes(lanes, is_cphy))
+		return -EINVAL;
+	ctx->is_cphy = is_cphy;
+	ctx->num_data_lanes = lanes;
 
 #if AOV_GET_PARAM
 	if (!(core->aov_sensor_id < 0) &&
@@ -2161,9 +2171,13 @@ static int seninf_csi_s_stream(struct v4l2_subdev *sd, int enable)
 	if (enable) {
 		if (!(core->err_detect_init_flag))
 			debug_err_detect_initialize(ctx);
-		get_mbus_config(ctx, ctx->sensor_sd);
+		ret = get_mbus_config(ctx, ctx->sensor_sd);
+		if (ret)
+			return ret;
 
-		get_pixel_rate(ctx, ctx->sensor_sd, &ctx->mipi_pixel_rate);
+		ret = get_pixel_rate(ctx, ctx->sensor_sd, &ctx->mipi_pixel_rate);
+		if (ret)
+			return ret;
 
 		ctx->buffered_pixel_rate = ctx->mipi_pixel_rate;
 		get_buffered_pixel_rate(ctx, ctx->sensor_sd,
@@ -3638,7 +3652,7 @@ static int set_vcore_power(struct seninf_ctx *ctx, u64 data_rate)
 		"line:%d,index(%u),vcore_voltage(%d)\n",
 		__LINE__, index, vcore_voltage);
 	/* regulator api to set vcore voltage. unit: uV */
-	if (!IS_ERR(core->dvfsrc_vcore_power)) {
+	if (!IS_ERR_OR_NULL(core->dvfsrc_vcore_power)) {
 		if (regulator_get_voltage(core->dvfsrc_vcore_power) < vcore_voltage) {
 			ret = regulator_set_voltage(core->dvfsrc_vcore_power,
 				vcore_voltage, INT_MAX);
@@ -3849,30 +3863,34 @@ static int runtime_resume(struct device *dev)
 		 * set vcore according to data rate
 		 * set csi clk according to vcore range
 		 */
-		data_rate = ctx->mipi_pixel_rate * bit_per_pixel;
-		if (data_rate > 0 || ctx->is_test_model) {
+		/* The internal test generator has no CSI lanes. */
+		if (!ctx->is_test_model) {
+			int lanes = ctx->num_data_lanes;
+
+			if (!seninf_valid_lanes(lanes, ctx->is_cphy) || ctx->mipi_pixel_rate <= 0 ||
+			    bit_per_pixel <= 0) {
+				seninf_logi(ctx, "invalid rate %lld, bpp %d, lanes %d\n",
+					ctx->mipi_pixel_rate, bit_per_pixel, lanes);
+				ret = -EINVAL;
+				goto err_disable_tsrec;
+			}
+			data_rate = ctx->mipi_pixel_rate * bit_per_pixel;
 			seninf_logd(ctx,
 				"data rate(%llu),mipi pixel rate(%lld),bit_per_pixel(%d),num_data_lanes(%d)\n",
-				data_rate, ctx->mipi_pixel_rate, bit_per_pixel, ctx->num_data_lanes);
+				data_rate, ctx->mipi_pixel_rate, bit_per_pixel, lanes);
 			if (!ctx->is_cphy) {	// Dphy
-				do_div(data_rate, ctx->num_data_lanes);
+				do_div(data_rate, lanes);
 			} else {	// Cphy
 				data_rate *= 7;
-				do_div(data_rate, ctx->num_data_lanes*16);
+				do_div(data_rate, lanes * 16);
 			}
-		} else {
-			seninf_logi(ctx,
-				"please check data rate(%llu),mipi pixel rate(%lld),bit_per_pixel(%d),num_data_lanes(%d)\n",
-				data_rate, ctx->mipi_pixel_rate, bit_per_pixel, ctx->num_data_lanes);
-			ret = -EINVAL;
-			goto err_disable_tsrec;
 		}
 		ret = set_vcore_power(ctx, data_rate);
 		if (ret) {
 			seninf_logi(ctx, "set_vcore_power(fail),ret(%d)\n", ret);
 			goto err_disable_tsrec;
 		} else {
-			if (!IS_ERR(core->dvfsrc_vcore_power))
+			if (!IS_ERR_OR_NULL(core->dvfsrc_vcore_power))
 				seninf_logd(ctx,
 					"set_vcore_power(%d)(success),ret(%d)\n",
 					regulator_get_voltage(core->dvfsrc_vcore_power), ret);

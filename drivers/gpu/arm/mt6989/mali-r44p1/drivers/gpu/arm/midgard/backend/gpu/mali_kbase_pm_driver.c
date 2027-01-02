@@ -3215,11 +3215,14 @@ static void update_user_reg_page_mapping(struct kbase_device *kbdev)
  * 0x0004: PMU VERSION ID (RO) (0x00000000)
  * 0x0008: CLOCK ENABLE (RW) (31:1 SBZ, 0 CLOCK STATE)
  */
-void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
+int kbase_pm_clock_on_checked(struct kbase_device *kbdev, bool is_resume);
+
+int kbase_pm_clock_on_checked(struct kbase_device *kbdev, bool is_resume)
 {
 	struct kbase_pm_backend_data *backend = &kbdev->pm.backend;
 	bool reset_required = is_resume;
 	unsigned long flags;
+	int ret;
 
 	KBASE_DEBUG_ASSERT(kbdev != NULL);
 #if !MALI_USE_CSF
@@ -3231,7 +3234,7 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 	if (WARN_ON(kbase_pm_is_gpu_lost(kbdev))) {
 		dev_err(kbdev->dev,
 			"%s: Cannot power up while GPU lost", __func__);
-		return;
+		return -ENODEV;
 	}
 #endif
 
@@ -3248,7 +3251,7 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 		kbdev->poweroff_pending = false;
 		KBASE_DEBUG_ASSERT(!is_resume);
 		WARN_ON(!kbdev->pm.backend.gpu_ready);
-		return;
+		return 0;
 	}
 
 	kbdev->poweroff_pending = false;
@@ -3257,9 +3260,13 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 
 	if (is_resume && backend->callback_power_resume) {
 		backend->callback_power_resume(kbdev);
-		return;
+		return 0;
 	} else if (backend->callback_power_on) {
-		reset_required = backend->callback_power_on(kbdev);
+		ret = backend->callback_power_on(kbdev);
+
+		if (ret < 0)
+			return ret;
+		reset_required = ret;
 #if IS_ENABLED(CONFIG_MALI_MTK_MFGSYS_PM)
 		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 		backend->mfgsys_powered = true;
@@ -3281,7 +3288,9 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 		/* GPU state was lost, reset GPU to ensure it is in a
 		 * consistent state
 		 */
-		kbase_pm_init_hw(kbdev, PM_ENABLE_IRQS);
+		ret = kbase_pm_init_hw(kbdev, PM_ENABLE_IRQS);
+		if (ret)
+			return ret;
 	}
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	else {
@@ -3293,9 +3302,11 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 			 * the Arbiter, a reset will have already been done.
 			 * However, it is still necessary to initialize the GPU.
 			 */
-			if (arb_vm_state->vm_arb_starting)
-				kbase_pm_init_hw(kbdev, PM_ENABLE_IRQS |
-						PM_NO_RESET);
+			if (arb_vm_state->vm_arb_starting) {
+				ret = kbase_pm_init_hw(kbdev, PM_ENABLE_IRQS | PM_NO_RESET);
+				if (ret)
+					return ret;
+			}
 		}
 	}
 	/*
@@ -3352,6 +3363,15 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 		backend->gpu_idled = false;
 	}
 #endif
+	return 0;
+}
+
+void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
+{
+	int ret = kbase_pm_clock_on_checked(kbdev, is_resume);
+
+	if (ret)
+		dev_err(kbdev->dev, "GPU clock on failed: %d\n", ret);
 }
 
 KBASE_EXPORT_TEST_API(kbase_pm_clock_on);
@@ -3359,6 +3379,7 @@ KBASE_EXPORT_TEST_API(kbase_pm_clock_on);
 bool kbase_pm_clock_off(struct kbase_device *kbdev)
 {
 	unsigned long flags;
+	bool snoop_enabled;
 
 	KBASE_DEBUG_ASSERT(kbdev != NULL);
 	lockdep_assert_held(&kbdev->pm.lock);
@@ -3390,6 +3411,7 @@ bool kbase_pm_clock_off(struct kbase_device *kbdev)
 		return false;
 	}
 
+	snoop_enabled = kbdev->cci_snoop_enabled;
 	kbase_pm_cache_snoop_disable(kbdev);
 #if MALI_USE_CSF
 	kbase_ipa_control_handle_gpu_power_off(kbdev);
@@ -3419,12 +3441,24 @@ bool kbase_pm_clock_off(struct kbase_device *kbdev)
 	update_user_reg_page_mapping(kbdev);
 #endif
 
-#ifdef CONFIG_MALI_ARBITER_SUPPORT
-	kbase_arbiter_pm_vm_event(kbdev, KBASE_VM_GPU_IDLE_EVENT);
-#endif /* CONFIG_MALI_ARBITER_SUPPORT */
-
 	if (kbdev->pm.backend.callback_power_off) {
 		kbdev->pm.backend.callback_power_off(kbdev);
+		if (unlikely(kbdev->pm.backend.gpu_powered)) {
+			spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+			kbdev->pm.backend.gpu_ready = true;
+			kbdev->poweroff_pending = false;
+			if (snoop_enabled)
+				kbase_pm_cache_snoop_enable(kbdev);
+#if MALI_USE_CSF
+			kbase_ipa_control_handle_gpu_power_on(kbdev);
+#endif
+			spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+#if MALI_USE_CSF
+			update_user_reg_page_mapping(kbdev);
+#endif
+			kbase_pm_enable_interrupts(kbdev);
+			return false;
+		}
 #if IS_ENABLED(CONFIG_MALI_MTK_MFGSYS_PM)
 		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 		/* The GPU power must be turned off from this point */
@@ -3432,6 +3466,9 @@ bool kbase_pm_clock_off(struct kbase_device *kbdev)
 		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 #endif /* CONFIG_MALI_MTK_MFGSYS_PM */
 	}
+#ifdef CONFIG_MALI_ARBITER_SUPPORT
+	kbase_arbiter_pm_vm_event(kbdev, KBASE_VM_GPU_IDLE_EVENT);
+#endif
 	return true;
 }
 
@@ -3971,7 +4008,10 @@ int kbase_pm_init_hw(struct kbase_device *kbdev, unsigned int flags)
 	/* Ensure the clock is on before attempting to access the hardware */
 	if (!kbdev->pm.backend.gpu_powered) {
 		if (kbdev->pm.backend.callback_power_on) {
-			kbdev->pm.backend.callback_power_on(kbdev);
+			int ret = kbdev->pm.backend.callback_power_on(kbdev);
+
+			if (ret < 0)
+				return ret;
 #if IS_ENABLED(CONFIG_MALI_MTK_MFGSYS_PM)
 			spin_lock_irqsave(&kbdev->hwaccess_lock, irq_flags);
 			kbdev->pm.backend.mfgsys_powered = true;

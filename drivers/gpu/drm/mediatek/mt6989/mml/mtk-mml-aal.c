@@ -656,9 +656,15 @@ static void clarity_hist_ctrl(struct mml_comp *comp, struct mml_task *task,
 		aal->clts[ccfg->pipe] = mml_get_cmdq_clt(cfg->mml,
 			ccfg->pipe + GCE_THREAD_START);
 
-	if ((!aal->hist_pkts[ccfg->pipe] && aal->clts[ccfg->pipe]))
+	if (!aal->hist_pkts[ccfg->pipe] && aal->clts[ccfg->pipe])
 		aal->hist_pkts[ccfg->pipe] =
 			cmdq_pkt_create(aal->clts[ccfg->pipe]);
+	if (IS_ERR_OR_NULL(aal->hist_pkts[ccfg->pipe])) {
+		aal->hist_pkts[ccfg->pipe] = NULL;
+		if (readback)
+			mml_pq_aal_flag_check(cfg->dual, ccfg->node->out_idx);
+		return;
+	}
 
 	if (!aal->clarity_hist[ccfg->pipe])
 		aal->clarity_hist[ccfg->pipe] =
@@ -674,7 +680,11 @@ static void clarity_hist_ctrl(struct mml_comp *comp, struct mml_task *task,
 			&aal->clarity_hist[ccfg->pipe]->pa);
 	}
 
-	if (aal->clarity_hist[ccfg->pipe] && aal->clarity_hist[ccfg->pipe]->va && readback) {
+	if (readback) {
+		if (!aal->clarity_hist[ccfg->pipe] || !aal->clarity_hist[ccfg->pipe]->va) {
+			mml_pq_aal_flag_check(cfg->dual, ccfg->node->out_idx);
+			return;
+		}
 		mml_pq_get_pq_task(aal->pq_task);
 		aal->hist_pkts[ccfg->pipe]->no_irq = task->config->dpc;
 
@@ -2328,12 +2338,38 @@ static void aal_readback_work(struct work_struct *work_item)
 
 }
 
+static void clarity_hist_cleanup(struct mml_comp_aal *aal)
+{
+	struct mml_comp *comp = &aal->comp;
+
+	if (aal_get_rb_mode(aal) == RB_EOF_MODE) {
+		mml_clock_lock(aal->mml);
+		call_hw_op(comp, clk_disable, aal->dpc);
+		/* dpc exception flow off */
+		mml_msg_dpc("%s dpc exception flow off", __func__);
+		mml_dpc_exc_release(aal->mml);
+		/* ccf power off */
+		call_hw_op(aal->mmlsys_comp, pw_disable);
+		call_hw_op(aal->mmlsys_comp, mminfra_pw_disable);
+		mml_clock_unlock(aal->mml);
+		mml_lock_wake_lock(aal->mml, false);
+	}
+
+	mml_pq_put_pq_task(aal->pq_task);
+
+	mml_pq_aal_flag_check(aal->dual, aal->out_idx);
+}
+
 static void clarity_histdone_cb(struct cmdq_cb_data data)
 {
 	struct cmdq_pkt *pkt = (struct cmdq_pkt *)data.data;
 	struct mml_comp_aal *aal = (struct mml_comp_aal *)pkt->user_data;
-	struct mml_comp *comp = &aal->comp;
 	u32 pipe;
+
+	if (data.err) {
+		clarity_hist_cleanup(aal);
+		return;
+	}
 
 	mml_pq_ir_log("%s jobid[%d] hist_pkts[0] = [%p] hdr->hist_pkts[1] = [%p]",
 		__func__, aal->jobid, aal->hist_pkts[0], aal->hist_pkts[1]);
@@ -2363,22 +2399,7 @@ static void clarity_histdone_cb(struct cmdq_cb_data data)
 		&(aal->clarity_hist[pipe]->va[0]), aal->jobid, AAL_CLARITY_STATUS_NUM,
 		AAL_CLARITY_HIST_START, aal->dual);
 
-	if (aal_get_rb_mode(aal) == RB_EOF_MODE) {
-		mml_clock_lock(aal->mml);
-		call_hw_op(comp, clk_disable, aal->dpc);
-		/* dpc exception flow off */
-		mml_msg_dpc("%s dpc exception flow off", __func__);
-		mml_dpc_exc_release(aal->mml);
-		/* ccf power off */
-		call_hw_op(aal->mmlsys_comp, pw_disable);
-		call_hw_op(aal->mmlsys_comp, mminfra_pw_disable);
-		mml_clock_unlock(aal->mml);
-		mml_lock_wake_lock(aal->mml, false);
-	}
-
-	mml_pq_put_pq_task(aal->pq_task);
-
-	mml_pq_aal_flag_check(aal->dual, aal->out_idx);
+	clarity_hist_cleanup(aal);
 
 	mml_pq_ir_log("%s end jobid[%d] pkt[%p] hdr[%p] pipe[%d]",
 		__func__, aal->jobid, pkt, aal, pipe);
@@ -2392,6 +2413,7 @@ static void clarity_hist_work(struct work_struct *work_item)
 	struct mml_comp *comp = NULL;
 	struct cmdq_pkt *pkt = NULL;
 	struct cmdq_operand lop, rop;
+	int ret;
 	struct mml_pq_task *pq_task __maybe_unused = NULL;
 
 	const u16 idx_val = CMDQ_THR_SPR_IDX2;
@@ -2414,6 +2436,10 @@ static void clarity_hist_work(struct work_struct *work_item)
 	comp = &aal->comp;
 	base_pa = comp->base_pa;
 	pkt = aal->hist_pkts[pipe];
+	if (IS_ERR_OR_NULL(pkt)) {
+		clarity_hist_cleanup(aal);
+		return;
+	}
 	idx_out = aal->data->cpr[aal->pipe];
 	pq_task = aal->pq_task;
 
@@ -2428,6 +2454,7 @@ static void clarity_hist_work(struct work_struct *work_item)
 		mml_pq_err("%s job_id[%d] eng_id[%d] pipe[%d] pkt[%p] clarity_hist is null",
 			__func__, aal->jobid, comp->id, pipe,
 			aal->hist_pkts[pipe]);
+		clarity_hist_cleanup(aal);
 		return;
 	}
 
@@ -2478,7 +2505,12 @@ aal_hist_cmd_done:
 		wait_for_completion(&aal->pq_task->hdr_curve_ready[aal->pipe]);
 
 	cmdq_pkt_refinalize(pkt);
-	cmdq_pkt_flush_threaded(pkt, clarity_histdone_cb, (void *)aal->hist_pkts[pipe]);
+	ret = cmdq_pkt_flush_threaded(pkt, clarity_histdone_cb, pkt);
+	if (ret < 0) {
+		mml_pq_err("%s job %u flush failed %d", __func__, aal->jobid, ret);
+		clarity_hist_cleanup(aal);
+		return;
+	}
 
 	mml_pq_ir_log("%s job_id[%d] hist_pkts[%p %p] id[%d] buf_size[%zu] hist_cmd_done[%d]",
 		__func__, aal->jobid,

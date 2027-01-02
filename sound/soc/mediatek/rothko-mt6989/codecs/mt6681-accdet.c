@@ -3088,10 +3088,25 @@ static void delay_init_timerhandler(struct timer_list *t)
 
 int mt6681_accdet_init(struct snd_soc_component *component, struct snd_soc_card *card)
 {
+	struct device *dev __free(put_device) =
+		device_find_child_by_name(component->dev->parent, "mt6681-accdet");
+	struct mt63xx_accdet_data *priv;
+	struct snd_jack *jack;
 	int ret;
 
+	/* The sibling can defer both before and after allocating its drvdata. */
+	if (!dev)
+		return -EPROBE_DEFER;
+
+	guard(device)(dev);
+	if (dev->driver != &accdet_driver.driver || !device_is_bound(dev))
+		return -EPROBE_DEFER;
+	priv = dev_get_drvdata(dev);
+	if (!priv)
+		return -EPROBE_DEFER;
+
 	guard(mutex)(&accdet_jack_lock);
-	if (!accdet_ready || !accdet)
+	if (!accdet_ready)
 		return -EPROBE_DEFER;
 	if (active_jack)
 		return active_jack->card == card ? 0 : -EBUSY;
@@ -3102,20 +3117,19 @@ int mt6681_accdet_init(struct snd_soc_component *component, struct snd_soc_card 
 				    SND_JACK_HEADSET |
 				    SND_JACK_LINEOUT |
 				    SND_JACK_MECHANICAL,
-				    &accdet->jack);
-	if (ret) {
-		pr_notice("Property 'mediatek,soc-accdet' missing/invalid\n");
-		return ret;
-	}
+				    &priv->jack);
+	if (ret)
+		return dev_err_probe(card->dev, ret, "Failed to create headset jack\n");
 
-	accdet->jack.jack->input_dev->id.bustype = BUS_HOST;
-	snd_jack_set_key(accdet->jack.jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
-	snd_jack_set_key(accdet->jack.jack, SND_JACK_BTN_1, KEY_VOLUMEDOWN);
-	snd_jack_set_key(accdet->jack.jack, SND_JACK_BTN_2, KEY_VOLUMEUP);
-	snd_jack_set_key(accdet->jack.jack, SND_JACK_BTN_3, KEY_VOICECOMMAND);
+	jack = priv->jack.jack;
+	jack->input_dev->id.bustype = BUS_HOST;
+	snd_jack_set_key(jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
+	snd_jack_set_key(jack, SND_JACK_BTN_1, KEY_VOLUMEDOWN);
+	snd_jack_set_key(jack, SND_JACK_BTN_2, KEY_VOLUMEUP);
+	snd_jack_set_key(jack, SND_JACK_BTN_3, KEY_VOICECOMMAND);
 
-	snd_soc_component_set_jack(component, &accdet->jack, NULL);
-	active_jack = &accdet->jack;
+	snd_soc_component_set_jack(component, &priv->jack, NULL);
+	active_jack = &priv->jack;
 
 	return ret;
 }

@@ -232,8 +232,6 @@ static int adspsys_drv_probe(struct platform_device *pdev)
 
 	register_adspsys(adspsys);
 
-	switch_adsp_power(true);
-
 	pr_info("%s, success\n", __func__);
 ERROR:
 	return ret;
@@ -437,7 +435,8 @@ static bool __init mtk_adsp_rothko_recovery(void)
 
 static int __init platform_adsp_init(void)
 {
-	int ret;
+	struct adsp_priv *pdata;
+	int ret, cid;
 
 	if (mtk_adsp_rothko_recovery()) {
 		pr_info("[ADSP] Skipping ADSP initialization in Recovery\n");
@@ -448,10 +447,28 @@ static int __init platform_adsp_init(void)
 	if (ret)
 		return ret;
 
-	register_3way_semaphore_notifier(&adsp_semaphore_init_notifier);
+	/* On success the first Core A suspend drops this boot reference. */
+	ret = adsp_enable_clock();
+	if (ret)
+		return ret;
+	adsp_select_clock_mode(CLK_DEFAULT_INIT);
 
-	adsp_system_bootup();
-	return 0;
+	register_3way_semaphore_notifier(&adsp_semaphore_init_notifier);
+	ret = adsp_system_bootup();
+	if (!ret)
+		return 0;
+
+	unregister_3way_semaphore_notifier(&adsp_semaphore_init_notifier);
+	/* Bootup already stops a timed-out core. Stop its running peers first. */
+	for (cid = (int)get_adsp_core_total() - 1; cid >= 0; cid--) {
+		pdata = get_adsp_core_by_id(cid);
+		if (!pdata || get_adsp_state(pdata) != ADSP_RUNNING)
+			continue;
+		adsp_core_stop(cid);
+		set_adsp_state(pdata, ADSP_RESET);
+	}
+	switch_adsp_power(false);
+	return ret;
 }
 
 static void __exit platform_adsp_exit(void)

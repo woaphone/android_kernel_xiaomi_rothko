@@ -18,6 +18,9 @@
 #include "clk-mt6989-mtk.h"
 #include "clk-mt6989-mux.h"
 
+/* Distinguish DFS voters from other target clocks used by MMDVFS. */
+#define MT6989_CLK_HWV_DFS	BIT(25)
+
 static bool is_registered;
 static const struct dfs_ops *mux_dfs_ops;
 
@@ -122,21 +125,25 @@ static int mtk_clk_hwv_mux_is_done(struct clk_hw *hw)
 static int mtk_clk_hwv_mux_enable(struct clk_hw *hw)
 {
 	struct mtk_clk_mux *mux = to_mtk_clk_mux(hw);
-	u32 val = 0, val2 = 0;
+	u32 val = 0, val2 = 0, original;
+	u32 mask = BIT(mux->data->gate_shift);
 	bool is_done = false;
-	int i = 0;
+	int i = 0, ret;
 
 	if (mux->flags & CLK_EN_MM_INFRA_PWR) {
-		int ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
-
+		ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
 		if (ret)
 			return ret;
 	}
-	regmap_write(mux->hwv_regmap, mux->data->hwv_set_ofs,
-			BIT(mux->data->gate_shift));
+	ret = regmap_read(mux->hwv_regmap, mux->data->hwv_set_ofs, &original);
+	if (ret)
+		goto out_power;
+	ret = regmap_write(mux->hwv_regmap, mux->data->hwv_set_ofs, mask);
+	if (ret)
+		goto undo_vote;
 
 	while (!mtk_clk_hwv_mux_is_enabled(hw)) {
-		if (i < MTK_WAIT_HWV_PREPARE_CNT)
+		if (i < MTK_HWV_ATOMIC_PREPARE_CNT)
 			udelay(MTK_WAIT_HWV_PREPARE_US);
 		else
 			goto hwv_prepare_fail;
@@ -158,7 +165,7 @@ static int mtk_clk_hwv_mux_enable(struct clk_hw *hw)
 				break;
 		}
 
-		if (i < MTK_WAIT_HWV_DONE_CNT)
+		if (i < MTK_HWV_ATOMIC_DONE_CNT)
 			udelay(MTK_WAIT_HWV_DONE_US);
 		else
 			goto hwv_done_fail;
@@ -176,16 +183,21 @@ hwv_done_fail:
 	regmap_read(mux->hwv_regmap, mux->data->hwv_sta_ofs, &val2);
 	pr_err("%s mux enable timeout(%x %x)\n", clk_hw_get_name(hw), val, val2);
 hwv_prepare_fail:
-	regmap_read(mux->regmap, mux->data->hwv_sta_ofs, &val);
+	regmap_read(mux->hwv_regmap, mux->data->hwv_sta_ofs, &val);
 	pr_err("%s mux prepare timeout(%x)\n", clk_hw_get_name(hw), val);
 
+	ret = -ETIMEDOUT;
+undo_vote:
+	if (!(original & mask))
+		regmap_write(mux->hwv_regmap, mux->data->hwv_clr_ofs, mask);
 	mt6989_clk_notify(mux->regmap, mux->hwv_regmap, NULL,
 			mux->data->mux_ofs, (mux->data->hwv_set_ofs / MTK_HWV_ID_OFS),
 			mux->data->gate_shift, CLK_EVT_HWV_CG_TIMEOUT);
+out_power:
 	if (mux->flags & CLK_EN_MM_INFRA_PWR)
 		mt6989_clk_mminfra_hwv_power_ctrl(false);
 
-	return -EBUSY;
+	return ret;
 }
 
 static void mtk_clk_hwv_mux_disable(struct clk_hw *hw)
@@ -208,7 +220,7 @@ static void mtk_clk_hwv_mux_disable(struct clk_hw *hw)
 			BIT(mux->data->gate_shift));
 
 	while (mtk_clk_hwv_mux_is_enabled(hw)) {
-		if (i < MTK_WAIT_HWV_PREPARE_CNT)
+		if (i < MTK_HWV_ATOMIC_PREPARE_CNT)
 			udelay(MTK_WAIT_HWV_PREPARE_US);
 		else
 			goto hwv_prepare_fail;
@@ -218,7 +230,7 @@ static void mtk_clk_hwv_mux_disable(struct clk_hw *hw)
 	i = 0;
 
 	while (!mtk_clk_hwv_mux_is_done(hw)) {
-		if (i < MTK_WAIT_HWV_DONE_CNT)
+		if (i < MTK_HWV_ATOMIC_DONE_CNT)
 			udelay(MTK_WAIT_HWV_DONE_US);
 		else
 			goto hwv_done_fail;
@@ -252,6 +264,10 @@ static int mtk_clk_ipi_mux_enable(struct clk_hw *hw)
 	struct ipi_callbacks *cb;
 	u32 val = 0;
 	int ret = 0;
+
+	ret = mt6989_clk_hwv_prepare(hw);
+	if (ret)
+		return ret;
 
 	cb = mt6989_clk_get_ipi_cb();
 
@@ -352,7 +368,9 @@ static int __mtk_clk_mux_set_parent_lock(struct clk_hw *hw, u8 index, bool setcl
 
 				if (!mt6989_hwv_pll_is_on(qs_hw)) {
 					/* mainpll2 enable for quick switch */
-					mt6989_hwv_pll_on(qs_hw);
+					ret = mt6989_hwv_pll_on(qs_hw);
+					if (ret)
+						goto null_pointer_error;
 					qs_pll_need_off = true;
 				}
 			}
@@ -420,11 +438,10 @@ static int mtk_clk_hwv_mux_set_parent(struct clk_hw *hw, u8 index)
 	u32 mask;
 	u32 opp_mask;
 	u32 val = 0, val2 = 0, orig = 0, renew = 0;
-	int i = 0;
+	int i = 0, ret;
 
 	if (mux->flags & CLK_EN_MM_INFRA_PWR) {
-		int ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
-
+		ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
 		if (ret)
 			return ret;
 	}
@@ -432,7 +449,9 @@ static int mtk_clk_hwv_mux_set_parent(struct clk_hw *hw, u8 index)
 	mask = GENMASK(6, 0) << mux->data->mux_shift;
 	opp_mask = GENMASK(index, 0) << mux->data->mux_shift;
 
-	regmap_read(mux->hwv_regmap, mux->data->hwv_set_ofs, &orig);
+	ret = regmap_read(mux->hwv_regmap, mux->data->hwv_set_ofs, &orig);
+	if (ret)
+		goto out_power;
 
 	val = orig & mask;
 	val ^= opp_mask;
@@ -446,7 +465,7 @@ static int mtk_clk_hwv_mux_set_parent(struct clk_hw *hw, u8 index)
 		regmap_read(mux->hwv_regmap, mux->data->hwv_set_ofs, &renew);
 		if ((renew & opp_mask) == opp_mask)
 			break;
-		if (i < MTK_WAIT_HWV_PREPARE_CNT)
+		if (i < MTK_HWV_ATOMIC_PREPARE_CNT)
 			udelay(MTK_WAIT_HWV_PREPARE_US);
 		else
 			goto hwv_prepare_fail;
@@ -461,7 +480,7 @@ static int mtk_clk_hwv_mux_set_parent(struct clk_hw *hw, u8 index)
 		if ((renew & val) == val)
 			break;
 
-		if (i < MTK_WAIT_HWV_DONE_CNT)
+		if (i < MTK_HWV_ATOMIC_DONE_CNT)
 			udelay(MTK_WAIT_HWV_DONE_US);
 		else
 			goto hwv_done_fail;
@@ -479,15 +498,21 @@ hwv_done_fail:
 	regmap_read(mux->hwv_regmap, mux->data->hwv_sta_ofs, &val2);
 	pr_err("%s mux enable timeout(%x %x)\n", clk_hw_get_name(hw), val, val2);
 hwv_prepare_fail:
-	regmap_read(mux->regmap, mux->data->hwv_sta_ofs, &val);
+	regmap_read(mux->hwv_regmap, mux->data->hwv_sta_ofs, &val);
 	pr_err("%s mux prepare timeout(%x)\n", clk_hw_get_name(hw), val);
+	if (opp_mask & ~orig)
+		regmap_write(mux->hwv_regmap, mux->data->hwv_clr_ofs, opp_mask & ~orig);
+	if (orig & mask & ~opp_mask)
+		regmap_write(mux->hwv_regmap, mux->data->hwv_set_ofs, orig & mask & ~opp_mask);
+	ret = -ETIMEDOUT;
 	mt6989_clk_notify(mux->regmap, mux->hwv_regmap, clk_hw_get_name(hw),
 			mux->data->mux_ofs, (mux->data->hwv_set_ofs / MTK_HWV_ID_OFS),
 			mux->data->gate_shift, CLK_EVT_SET_PARENT_TIMEOUT);
+out_power:
 	if (mux->flags & CLK_EN_MM_INFRA_PWR)
 		mt6989_clk_mminfra_hwv_power_ctrl(false);
 
-	return -EBUSY;
+	return ret;
 }
 
 static int mtk_clk_mux_determine_rate_closest(struct clk_hw *hw, struct clk_rate_request *req)
@@ -515,32 +540,32 @@ static int mtk_clk_mux_determine_rate_closest(struct clk_hw *hw, struct clk_rate
 	return now;
 }
 
+static int mtk_clk_mux_get_opp_parent(struct clk_hw *hw, struct clk_hw **parent)
+{
+	int index;
+
+	if (!mux_dfs_ops || !mux_dfs_ops->get_opp)
+		return -EINVAL;
+
+	index = mux_dfs_ops->get_opp(clk_hw_get_name(hw));
+	if (index < 0)
+		return index;
+	if (index >= clk_hw_get_num_parents(hw))
+		return -EINVAL;
+
+	*parent = clk_hw_get_parent_by_index(hw, index);
+	return *parent ? index : -EINVAL;
+}
+
 static int mtk_clk_mux_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
 {
-	int idx, parent_index = -1;
-	int ret = 0;
+	int index = mtk_clk_mux_get_opp_parent(hw, &req->best_parent_hw);
 
-	if (mux_dfs_ops != NULL && mux_dfs_ops->get_opp != NULL)
-		parent_index = mux_dfs_ops->get_opp(clk_hw_get_name(hw));
+	if (index < 0)
+		return index;
 
-	if (parent_index >= 0) {
-		ret = mtk_clk_hwv_mux_set_parent(hw, parent_index);
-		if (!ret) {
-			idx = mtk_clk_mux_get_parent(hw);
-			req->best_parent_hw = clk_hw_get_parent_by_index(hw, parent_index);
-			if (!req->best_parent_hw)
-				return -EINVAL;
-
-			req->best_parent_rate = clk_hw_get_rate(req->best_parent_hw);
-			ret = clk_hw_set_parent(hw, req->best_parent_hw);
-			if (ret)
-				pr_err("mux set parent error(%d)\n", ret);
-		}
-
-		return ret;
-	} else
-		return parent_index;
-
+	req->best_parent_rate = clk_hw_get_rate(req->best_parent_hw);
+	req->rate = req->best_parent_rate;
 	return 0;
 }
 
@@ -597,6 +622,7 @@ const struct clk_ops mt6989_mux_gate_clr_set_upd_ops = {
 EXPORT_SYMBOL_GPL(mt6989_mux_gate_clr_set_upd_ops);
 
 const struct clk_ops mt6989_hwv_mux_ops = {
+	.prepare = mt6989_clk_hwv_prepare,
 	.enable = mtk_clk_hwv_mux_enable,
 	.disable = mtk_clk_hwv_mux_disable,
 	.is_enabled = mtk_clk_mux_is_enabled,
@@ -607,6 +633,7 @@ const struct clk_ops mt6989_hwv_mux_ops = {
 EXPORT_SYMBOL_GPL(mt6989_hwv_mux_ops);
 
 const struct clk_ops mt6989_hwv_dfs_mux_dummy_ops = {
+	.prepare = mt6989_clk_hwv_prepare,
 	.get_parent = mtk_clk_mux_get_parent,
 	.set_parent = mtk_clk_hwv_mux_set_parent,
 	.determine_rate = mtk_clk_mux_determine_rate,
@@ -614,6 +641,7 @@ const struct clk_ops mt6989_hwv_dfs_mux_dummy_ops = {
 EXPORT_SYMBOL_GPL(mt6989_hwv_dfs_mux_dummy_ops);
 
 const struct clk_ops mt6989_hwv_dfs_mux_ops = {
+	.prepare = mt6989_clk_hwv_prepare,
 	.enable = mtk_clk_hwv_mux_enable,
 	.disable = mtk_clk_hwv_mux_disable,
 	.is_enabled = mtk_clk_mux_is_enabled,
@@ -662,6 +690,9 @@ static struct clk *mtk_clk_register_mux(const struct mtk_mux *mux,
 			init.ops = mux->dma_ops;
 	} else
 		init.ops = mux->ops;
+
+	if (init.ops->set_parent == mtk_clk_hwv_mux_set_parent)
+		init.flags |= MT6989_CLK_HWV_DFS;
 
 	clk_mux->regmap = regmap;
 	clk_mux->hwv_regmap = hw_voter_regmap;
@@ -737,15 +768,32 @@ EXPORT_SYMBOL_GPL(mt6989_clk_register_muxes);
 
 static int mtk_clk_mux_user_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
 {
-	struct mtk_clk_user *user = to_mtk_clk_user(hw);
-	struct clk_hw *hw_t = user->target_hw;
-
-	if (mux_dfs_ops != NULL && mux_dfs_ops->set_opp != NULL) {
-		mux_dfs_ops->set_opp(clk_hw_get_name(hw), req->rate);
-		req->rate = clk_hw_round_rate(hw_t, req->rate);
-	}
-
+	/* A user votes its requested rate. The target OPP combines all users. */
 	return 0;
+}
+
+static int mtk_clk_mux_user_set_rate(struct clk_hw *hw, unsigned long rate,
+				     unsigned long parent_rate)
+{
+	struct clk_hw *target = to_mtk_clk_user(hw)->target_hw;
+	struct clk_hw *parent;
+	int ret, index;
+
+	if (!mux_dfs_ops || !mux_dfs_ops->set_opp)
+		return -EINVAL;
+
+	ret = mux_dfs_ops->set_opp(clk_hw_get_name(hw), rate);
+	if (ret || !(clk_hw_get_flags(target) & MT6989_CLK_HWV_DFS))
+		return ret;
+
+	index = mtk_clk_mux_get_opp_parent(target, &parent);
+	if (index < 0)
+		return index;
+
+	/* CCF skips .set_parent for an unchanged parent, even after a lost vote. */
+	if (clk_hw_get_parent(target) == parent)
+		return mtk_clk_hwv_mux_set_parent(target, index);
+	return clk_hw_set_parent(target, parent);
 }
 
 static unsigned long mtk_clk_mux_user_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
@@ -758,6 +806,7 @@ static unsigned long mtk_clk_mux_user_recalc_rate(struct clk_hw *hw, unsigned lo
 
 const struct clk_ops mt6989_mux_user_ops = {
 	.determine_rate = mtk_clk_mux_user_determine_rate,
+	.set_rate = mtk_clk_mux_user_set_rate,
 	.recalc_rate = mtk_clk_mux_user_recalc_rate,
 };
 EXPORT_SYMBOL_GPL(mt6989_mux_user_ops);

@@ -38,6 +38,8 @@
 #include "mtk_imgsys-probe.h"
 #include "iommu_debug.h"
 
+int imgsys_cmdq_init_checked(struct mtk_imgsys_dev *imgsys_dev, int nr_imgsys_dev);
+
 #ifdef OPLUS_FEATURE_CAMERA_COMMON
 extern int imgsys_worker_daemon_create(void);
 extern int imgsys_power_daemon_create(void);
@@ -2552,12 +2554,9 @@ static void mtk_imgsys_request_free(struct media_request *req)
 {
 	struct mtk_imgsys_request *imgsys_req =
 					mtk_imgsys_media_req_to_imgsys_req(req);
-	long leavetime = 0;
 
-	if (imgsys_req->used)
-		leavetime = wait_for_completion_timeout(&imgsys_req->done, HZ);
-	if (leavetime < 0)
-		pr_info("request_free_timeout(%ld)", leavetime);
+	if (imgsys_req->used && wait_for_completion_timeout(&imgsys_req->done, HZ) == 0)
+		pr_info("request_free_timeout\n");
 	vfree(imgsys_req->buf_map);
 	vfree(imgsys_req);
 
@@ -3384,6 +3383,16 @@ static int mtk_imgsys_get_ccu_phandle(struct mtk_imgsys_dev *imgsys_dev)
 					imgsys_dev->rproc_ccu_handle);
 }
 
+static void mtk_imgsys_put_cmdq_dev(void *data)
+{
+	platform_device_put(data);
+}
+
+static void mtk_imgsys_release_cmdq(void *data)
+{
+	imgsys_cmdq_release(data);
+}
+
 int mtk_imgsys_probe(struct platform_device *pdev)
 {
 	struct mtk_imgsys_dev *imgsys_dev;
@@ -3408,6 +3417,14 @@ int mtk_imgsys_probe(struct platform_device *pdev)
 
 	imgsys_dev->dev = &pdev->dev;
 	ret = mtk_imgsys_get_ccu_phandle(imgsys_dev);
+	if (ret)
+		return ret;
+
+	imgsys_dev->imgcmdq_pdev = mtk_imgsys_cmdq_get_plat_dev(pdev);
+	if (!imgsys_dev->imgcmdq_pdev)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER, "waiting for IMGSYS CMDQ\n");
+	ret = devm_add_action_or_reset(&pdev->dev, mtk_imgsys_put_cmdq_dev,
+				       imgsys_dev->imgcmdq_pdev);
 	if (ret)
 		return ret;
 
@@ -3460,6 +3477,13 @@ int mtk_imgsys_probe(struct platform_device *pdev)
 	if (pdev->dev.dma_parms)
 		dma_set_max_seg_size(imgsys_dev->dev, UINT_MAX);
 
+	ret = imgsys_cmdq_init_checked(imgsys_dev, 1);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "IMGSYS CMDQ init failed\n");
+	ret = devm_add_action_or_reset(&pdev->dev, mtk_imgsys_release_cmdq, imgsys_dev);
+	if (ret)
+		return ret;
+
 #if MTK_CM4_SUPPORT
 	imgsys_dev->scp_pdev = scp_get_pdev(pdev);
 	if (!imgsys_dev->scp_pdev) {
@@ -3489,13 +3513,6 @@ int mtk_imgsys_probe(struct platform_device *pdev)
 	if (!imgsys_dev->scp_pdev) {
 		dev_info(imgsys_dev->dev,
 			"%s: failed to get hcp device\n",
-			__func__);
-		return -EINVAL;
-	}
-	imgsys_dev->imgcmdq_pdev = mtk_imgsys_cmdq_get_plat_dev(pdev);
-	if (!imgsys_dev->imgcmdq_pdev) {
-		dev_info(imgsys_dev->dev,
-			"%s: failed to get imgsys cmdq device\n",
 			__func__);
 		return -EINVAL;
 	}
@@ -3581,8 +3598,6 @@ bypass_larbs:
 		goto err_release_deinit_v4l2;
 	}
 
-	imgsys_cmdq_init(imgsys_dev, 1);
-
 	#if DVFS_QOS_READY
 	mtk_imgsys_mmdvfs_init(imgsys_dev);
 
@@ -3606,7 +3621,10 @@ bypass_larbs:
 
 #ifdef OPLUS_FEATURE_CAMERA_COMMON
 	imgsys_worker_daemon_create();
-	imgsys_power_daemon_create();
+	ret = imgsys_power_daemon_create();
+	if (ret)
+		dev_warn(imgsys_dev->dev, "power daemon unavailable (%d), using synchronous power-on\n",
+			 ret);
 #endif
 	return 0;
 
@@ -3631,7 +3649,6 @@ void mtk_imgsys_remove(struct platform_device *pdev)
 	mtk_imgsys_mmqos_uninit(imgsys_dev);
 	mtk_imgsys_mmdvfs_uninit(imgsys_dev);
 	#endif
-	imgsys_cmdq_release(imgsys_dev);
 }
 EXPORT_SYMBOL(mtk_imgsys_remove);
 
@@ -3709,13 +3726,15 @@ int imgsys_daemon_create(struct imgsys_daemon_info *info, int (*threadfn)(void *
 	printk("%s: E\n", __func__);
 	if (info->daemon_task == NULL)
 	{
-		info->daemon_task = kthread_create(threadfn, NULL, name);
-		if (IS_ERR(info->daemon_task)) {
+		struct task_struct *task = kthread_create(threadfn, NULL, "%s", name);
+
+		if (IS_ERR(task)) {
 			printk("%s: kthread_run %s failed\n", __func__, name);
-			return PTR_ERR(info->daemon_task);
+			return PTR_ERR(task);
 		}
 		init_waitqueue_head(&info->wq);
 		atomic_set(&info->is_thread_run, 0);
+		info->daemon_task = task;
 
 		if (is_fifo)
 		{

@@ -1200,22 +1200,16 @@ int mtk_cam_power_ctrl_ccu(struct device *dev, int on_off)
 		rproc_np = of_find_node_by_phandle(cam->rproc_ccu_phandle);
 		if (!rproc_np) {
 			dev_info(dev, "failed to find node of ccu rproc\n");
-			rproc_put(cam->rproc_ccu_handle);
-			cam->rproc_ccu_handle = NULL;
-
 			ret = -1;
-			goto EXIT;
+			goto put_rproc;
 		}
 
 		cam->ccu_pdev = of_find_device_by_node(rproc_np);
+		of_node_put(rproc_np);
 		if (!cam->ccu_pdev) {
 			dev_info(dev, "failed to find ccu rproc pdev\n");
-			of_node_put(rproc_np);
-			rproc_put(cam->rproc_ccu_handle);
-			cam->rproc_ccu_handle = NULL;
-
 			ret = -1;
-			goto EXIT;
+			goto put_rproc;
 		}
 
 #if IS_ENABLED(CONFIG_MTK_CCU_DEBUG)
@@ -1225,10 +1219,11 @@ int mtk_cam_power_ctrl_ccu(struct device *dev, int on_off)
 #endif
 		if (ret) {
 			dev_info(dev, "boot ccu rproc fail, ret=%d\n", ret);
-			goto EXIT;
+			goto put_ccu;
 		}
 
 		++cam->ccu_use_cnt;
+		goto EXIT;
 	} else {
 
 		if (WARN_ON(!cam->ccu_use_cnt)) {
@@ -1248,14 +1243,14 @@ int mtk_cam_power_ctrl_ccu(struct device *dev, int on_off)
 #else
 		rproc_shutdown(cam->rproc_ccu_handle);
 #endif
-
-		rproc_put(cam->rproc_ccu_handle);
-		platform_device_put(cam->ccu_pdev);
-
-		cam->rproc_ccu_handle = NULL;
-		cam->ccu_pdev = NULL;
 	}
 
+put_ccu:
+	platform_device_put(cam->ccu_pdev);
+	cam->ccu_pdev = NULL;
+put_rproc:
+	rproc_put(cam->rproc_ccu_handle);
+	cam->rproc_ccu_handle = NULL;
 EXIT:
 	dev_info(dev, "%s: on %d cnt %d, ret = %d\n", __func__,
 		 on_off, cam->ccu_use_cnt, ret);
@@ -2650,7 +2645,7 @@ struct mtk_cam_ctx *mtk_cam_start_ctx(struct mtk_cam_device *cam,
 	mtk_cam_ctrl_start(&ctx->cam_ctrl, ctx);
 	mtk_raw_hdr_tsfifo_reset(ctx);
 
-	if (cam->cmdq_clt) {
+	if (!IS_ERR_OR_NULL(cam->cmdq_clt)) {
 		cmdq_mbox_enable(cam->cmdq_clt->chan);
 		ctx->cmdq_enabled = 1;
 	}
@@ -4370,6 +4365,11 @@ static int mtk_cam_mminfra_dbg_cb(struct notifier_block *nb,
 	return 0;
 }
 
+static void mtk_cam_destroy_cmdq(void *data)
+{
+	cmdq_mbox_destroy(data);
+}
+
 static int mtk_cam_probe(struct platform_device *pdev)
 {
 	struct mtk_cam_device *cam_dev;
@@ -4457,9 +4457,13 @@ static int mtk_cam_probe(struct platform_device *pdev)
 	//enable_irq(irq);
 
 	cam_dev->cmdq_clt = cmdq_mbox_create(dev, 0);
-
-	if (!cam_dev->cmdq_clt)
-		pr_err("probe cmdq_mbox_create fail\n");
+	if (IS_ERR_OR_NULL(cam_dev->cmdq_clt)) {
+		ret = cam_dev->cmdq_clt ? PTR_ERR(cam_dev->cmdq_clt) : -ENODEV;
+		return dev_err_probe(dev, ret, "failed to create CAMSYS CMDQ client\n");
+	}
+	ret = devm_add_action_or_reset(dev, mtk_cam_destroy_cmdq, cam_dev->cmdq_clt);
+	if (ret)
+		return ret;
 #ifdef OPLUS_FEATURE_CAMERA_COMMON
 	mtk_cam_tuning_probe();
 #endif /* OPLUS_FEATURE_CAMERA_COMMON */

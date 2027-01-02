@@ -364,7 +364,6 @@ struct mt6375_chg_data {
 	u32 zcv;
 	u32 cv;
 	atomic_t eoc_cnt;
-	atomic_t tchg;
 	int vbat0_flag;
 
 #ifdef CONFIG_OPLUS_HVDCP_SUPPORT
@@ -2392,11 +2391,7 @@ static int mt6375_get_tchg(struct charger_device *chgdev,
 		dev_err(ddata->dev, "failed to get temp jc\n");
 		return ret;
 	}
-	/* use last result if temp_jc is abnormal */
-	if (temp_jc >= ABNORMAL_TEMP_JC)
-		temp_jc = atomic_read(&ddata->tchg);
-	else
-		atomic_set(&ddata->tchg, temp_jc);
+	/* A high reading that survives the retries is a real thermal input. */
 	*tchg_min = *tchg_max = temp_jc;
 	mt_dbg(ddata->dev, "tchg=%d\n", temp_jc);
 	return 0;

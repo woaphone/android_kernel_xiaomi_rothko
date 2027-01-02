@@ -186,7 +186,7 @@ static int mt6989_afe_gpio_adda_ch56_ul(struct mtk_base_afe *afe, bool enable)
 		}
 	} else {
 		if (afe_priv->audio_r_miso1_enable == 1) {
-			return mt6989_afe_gpio_select(afe, MT6989_AFE_GPIO_DAT_MISO0_ON);
+			return mt6989_afe_gpio_select(afe, MT6989_AFE_GPIO_DAT_MISO0_OFF);
 		} else {
 			return mt6989_afe_gpio_select(afe,
 						      MT6989_AFE_GPIO_DAT_MISO1_OFF);

@@ -388,10 +388,11 @@ static int mtk_hwv_pll_res_is_unprepared_done(struct mtk_clk_pll *pll)
 	return 0;
 }
 
-static int mtk_hwv_pll_res_prepare(struct mtk_clk_pll *pll)
+static int mtk_hwv_pll_res_prepare(struct mtk_clk_pll *pll, bool *added)
 {
 	u32 val = 0, val2 = 0;
-	int i = 0;
+	int i = 0, ret;
+	bool added_vote = false;
 
 	if (pll->data->hwv_done_ofs) {
 		/* wait for irq idle */
@@ -409,6 +410,10 @@ static int mtk_hwv_pll_res_prepare(struct mtk_clk_pll *pll)
 
 		i = 0;
 
+		ret = regmap_read(pll->hwv_regmap, pll->data->hwv_res_set_ofs, &val);
+		if (ret)
+			return ret;
+		added_vote = !(val & BIT(pll->data->hwv_shift));
 		regmap_write(pll->hwv_regmap, pll->data->hwv_res_set_ofs,
 				BIT(pll->data->hwv_shift));
 
@@ -437,6 +442,8 @@ static int mtk_hwv_pll_res_prepare(struct mtk_clk_pll *pll)
 		} while (1);
 	}
 
+	if (added)
+		*added = added_vote;
 	return 0;
 err_res_done:
 	regmap_read(pll->hwv_regmap, pll->data->hwv_done_ofs, &val);
@@ -444,6 +451,9 @@ err_res_done:
 	pr_err("%s res enable timeout(%dus)(%x %x)\n", pll->data->name,
 			i * MTK_WAIT_HWV_RES_DONE_US, val, val2);
 err_res_vote:
+	if (added_vote)
+		regmap_write(pll->hwv_regmap, pll->data->hwv_res_clr_ofs,
+			     BIT(pll->data->hwv_shift));
 	pr_err("%s res vote timeout(%dus)(0x%x)\n", pll->data->name,
 			i * MTK_WAIT_HWV_RES_VOTE_US, val);
 err_res_prepare:
@@ -528,7 +538,7 @@ static int mtk_pll_setclr_prepare(struct clk_hw *hw)
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
 	int ret = 0, rstb_retries = 0;
 
-	ret = mtk_hwv_pll_res_prepare(pll);
+	ret = mtk_hwv_pll_res_prepare(pll, NULL);
 	if (ret)
 		return ret;
 
@@ -615,14 +625,49 @@ static int mtk_hwv_pll_is_unprepared_done(struct mtk_clk_pll *pll)
 	return 0;
 }
 
+static int mtk_hwv_pll_power_get(struct mtk_clk_pll *pll)
+{
+	int ret;
+
+	if (!(pll->data->flags & CLK_EN_MM_INFRA_PWR))
+		return 0;
+
+	/* A quick switch may call the PLL directly under the mux spinlock. */
+	if (!irqs_disabled() && !in_atomic()) {
+		ret = mt6989_clk_hwv_prepare(&pll->hw);
+		if (ret)
+			return ret;
+	}
+	if (pll->data->pll_setclr && (pll->data->flags & CLK_NO_RES))
+		return mt6989_clk_mminfra_hwv_power_ctrl(true);
+	return mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT);
+}
+
+static void mtk_hwv_pll_power_put(struct mtk_clk_pll *pll)
+{
+	int ret;
+
+	if (!(pll->data->flags & CLK_EN_MM_INFRA_PWR))
+		return;
+	if (pll->data->pll_setclr && (pll->data->flags & CLK_NO_RES))
+		ret = mt6989_clk_mminfra_hwv_power_ctrl(false);
+	else
+		ret = mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
+	if (ret)
+		pr_warn_ratelimited("%s: MMINFRA release failed: %d\n", pll->data->name, ret);
+}
+
 static int mtk_hwv_pll_prepare(struct clk_hw *hw)
 {
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
 	u32 val = 0, val2 = 0;
-	int i = 0;
+	int i = 0, ret;
+	bool added_vote;
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT);
+	ret = mtk_hwv_pll_power_get(pll);
+	if (ret)
+		return ret;
+
 	/* wait for irq idle */
 	do {
 		regmap_read(pll->hwv_regmap, pll->data->hwv_done_ofs, &val);
@@ -640,6 +685,7 @@ static int mtk_hwv_pll_prepare(struct clk_hw *hw)
 
 	/* dummy read to clr idle signal of hw voter bus */
 	regmap_read(pll->hwv_regmap, pll->data->hwv_set_ofs, &val);
+	added_vote = !(val & BIT(pll->data->hwv_shift));
 	regmap_write(pll->hwv_regmap, pll->data->hwv_set_ofs, BIT(pll->data->hwv_shift));
 
 	do {
@@ -666,8 +712,7 @@ static int mtk_hwv_pll_prepare(struct clk_hw *hw)
 		i++;
 	} while (1);
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
+	mtk_hwv_pll_power_put(pll);
 
 	return 0;
 
@@ -677,6 +722,8 @@ err_hwv_done:
 	pr_err("%s pll enable timeout(%dus)(%x %x)\n", pll->data->name,
 			i * MTK_WAIT_HWV_PLL_DONE_US, val, val2);
 err_hwv_vote:
+	if (added_vote)
+		regmap_write(pll->hwv_regmap, pll->data->hwv_clr_ofs, BIT(pll->data->hwv_shift));
 	pr_err("%s pll vote timeout(%dus)(0x%x)\n", pll->data->name,
 			i * MTK_WAIT_HWV_PLL_VOTE_US, val);
 err_hwv_prepare:
@@ -685,8 +732,7 @@ err_hwv_prepare:
 	mt6989_clk_notify(NULL, pll->hwv_regmap, NULL,
 			pll->data->hwv_set_ofs, 0,
 			pll->data->hwv_shift, CLK_EVT_HWV_PLL_TIMEOUT);
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
+	mtk_hwv_pll_power_put(pll);
 
 	return -EBUSY;
 }
@@ -695,10 +741,12 @@ static void mtk_hwv_pll_unprepare(struct clk_hw *hw)
 {
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
 	u32 val = 0, val2 = 0;
-	int i = 0;
+	int i = 0, ret;
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT);
+	ret = mtk_hwv_pll_power_get(pll);
+	if (ret)
+		return;
+
 	/* wait for irq idle */
 	do {
 		regmap_read(pll->hwv_regmap, pll->data->hwv_done_ofs, &val);
@@ -744,8 +792,7 @@ static void mtk_hwv_pll_unprepare(struct clk_hw *hw)
 		i++;
 	} while (1);
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
+	mtk_hwv_pll_power_put(pll);
 
 	return;
 
@@ -763,8 +810,7 @@ err_hwv_prepare:
 	mt6989_clk_notify(NULL, pll->hwv_regmap, NULL,
 			pll->data->hwv_set_ofs, 0,
 			pll->data->hwv_shift, CLK_EVT_HWV_PLL_TIMEOUT);
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
+	mtk_hwv_pll_power_put(pll);
 }
 
 static int mtk_hwv_pll_setclr_is_prepared(struct mtk_clk_pll *pll,
@@ -810,15 +856,14 @@ static int mtk_hwv_pll_no_res_setclr_prepare(struct clk_hw *hw)
 {
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
 	u32 val = 0, val2 = 0;
-	int i = 0;
+	bool added_en, added_rstb = false;
+	int i = 0, ret;
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR) {
-		int ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
+	ret = mtk_hwv_pll_power_get(pll);
+	if (ret)
+		return ret;
 
-		if (ret)
-			return ret;
-	}
-
+	added_en = !mtk_hwv_pll_setclr_is_prepared(pll, pll->en_msk, PLL_EN_TYPE);
 	regmap_write(pll->hwv_regmap, pll->data->hwv_set_ofs, pll->en_msk);
 
 	while (!mtk_hwv_pll_setclr_is_prepared(pll, pll->en_msk, PLL_EN_TYPE)) {
@@ -842,6 +887,7 @@ static int mtk_hwv_pll_no_res_setclr_prepare(struct clk_hw *hw)
 	udelay(20);
 
 	if (pll->data->flags & HAVE_RST_BAR) {
+		added_rstb = !mtk_hwv_pll_setclr_is_prepared(pll, pll->rstb_msk, PLL_RSTB_TYPE);
 		regmap_write(pll->hwv_regmap, pll->data->hwv_set_ofs + (PLL_RSTB_TYPE * 0x8),
 				pll->rstb_msk);
 
@@ -866,8 +912,7 @@ static int mtk_hwv_pll_no_res_setclr_prepare(struct clk_hw *hw)
 		}
 	}
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl(false);
+	mtk_hwv_pll_power_put(pll);
 
 	return 0;
 hwv_rstb_done_fail:
@@ -888,24 +933,24 @@ hwv_prepare_fail:
 	mt6989_clk_notify(NULL, pll->hwv_regmap, NULL,
 			0, (pll->data->hwv_set_ofs / MTK_HWV_ID_OFS),
 			0, CLK_EVT_HWV_CG_TIMEOUT);
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl(false);
-
-	return -EBUSY;
+	if (added_rstb)
+		regmap_write(pll->hwv_regmap, pll->data->hwv_clr_ofs + PLL_RSTB_TYPE * 0x8,
+			     pll->rstb_msk);
+	if (added_en)
+		regmap_write(pll->hwv_regmap, pll->data->hwv_clr_ofs, pll->en_msk);
+	mtk_hwv_pll_power_put(pll);
+	return -ETIMEDOUT;
 }
 
 static void mtk_hwv_pll_no_res_setclr_unprepare(struct clk_hw *hw)
 {
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
 	u32 val = 0, val2 = 0;
-	int i = 0;
+	int i = 0, ret;
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR) {
-		int ret = mt6989_clk_mminfra_hwv_power_ctrl(true);
-
-		if (ret)
-			return;
-	}
+	ret = mtk_hwv_pll_power_get(pll);
+	if (ret)
+		return;
 
 	if (pll->data->flags & HAVE_RST_BAR) {
 		regmap_write(pll->hwv_regmap, pll->data->hwv_clr_ofs + (PLL_RSTB_TYPE * 0x8),
@@ -952,8 +997,7 @@ static void mtk_hwv_pll_no_res_setclr_unprepare(struct clk_hw *hw)
 		i++;
 	}
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl(false);
+	mtk_hwv_pll_power_put(pll);
 
 	return;
 
@@ -974,27 +1018,26 @@ hwv_prepare_fail:
 	mt6989_clk_notify(NULL, pll->hwv_regmap, NULL,
 			0, (pll->data->hwv_clr_ofs / MTK_HWV_ID_OFS),
 			0, CLK_EVT_HWV_CG_TIMEOUT);
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl(false);
+	mtk_hwv_pll_power_put(pll);
 }
 
 static int mtk_hwv_pll_setclr_prepare(struct clk_hw *hw)
 {
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
 	u32 val = 0, val2 = 0;
+	bool added_res, added_en, added_rstb = false;
 	int i = 0;
-	int ret = 0;
+	int ret;
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR) {
-		ret = mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT);
-		if (ret)
-			return ret;
-	}
+	ret = mtk_hwv_pll_power_get(pll);
+	if (ret)
+		return ret;
 
-	ret = mtk_hwv_pll_res_prepare(pll);
+	ret = mtk_hwv_pll_res_prepare(pll, &added_res);
 	if (ret)
 		goto out_power;
 
+	added_en = !mtk_hwv_pll_setclr_is_prepared(pll, pll->en_msk, PLL_EN_TYPE);
 	regmap_write(pll->hwv_regmap, pll->data->hwv_set_ofs, pll->en_msk);
 
 	while (!mtk_hwv_pll_setclr_is_prepared(pll, pll->en_msk, PLL_EN_TYPE)) {
@@ -1018,6 +1061,7 @@ static int mtk_hwv_pll_setclr_prepare(struct clk_hw *hw)
 	udelay(20);
 
 	if (pll->data->flags & HAVE_RST_BAR) {
+		added_rstb = !mtk_hwv_pll_setclr_is_prepared(pll, pll->rstb_msk, PLL_RSTB_TYPE);
 		regmap_write(pll->hwv_regmap, pll->data->hwv_set_ofs + (PLL_RSTB_TYPE * 0x8),
 				pll->rstb_msk);
 
@@ -1042,11 +1086,9 @@ static int mtk_hwv_pll_setclr_prepare(struct clk_hw *hw)
 		}
 	}
 
-out_power:
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
+	mtk_hwv_pll_power_put(pll);
 
-	return ret;
+	return 0;
 hwv_rstb_done_fail:
 	val = readl(pll->rstb_addr);
 	regmap_read(pll->hwv_regmap, pll->data->hwv_sta_ofs + (PLL_RSTB_TYPE * 0x4), &val2);
@@ -1065,25 +1107,28 @@ hwv_prepare_fail:
 	mt6989_clk_notify(NULL, pll->hwv_regmap, NULL,
 			0, (pll->data->hwv_set_ofs / MTK_HWV_ID_OFS),
 			0, CLK_EVT_HWV_CG_TIMEOUT);
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
-
-	return -EBUSY;
+	if (added_rstb)
+		regmap_write(pll->hwv_regmap, pll->data->hwv_clr_ofs + PLL_RSTB_TYPE * 0x8,
+			     pll->rstb_msk);
+	if (added_en)
+		regmap_write(pll->hwv_regmap, pll->data->hwv_clr_ofs, pll->en_msk);
+	if (added_res)
+		mtk_hwv_pll_res_unprepare(pll);
+	ret = -ETIMEDOUT;
+out_power:
+	mtk_hwv_pll_power_put(pll);
+	return ret;
 }
 
 static void mtk_hwv_pll_setclr_unprepare(struct clk_hw *hw)
 {
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
 	u32 val = 0, val2 = 0;
-	int i = 0;
+	int i = 0, ret;
 
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR) {
-		if (mt6989_clk_mminfra_hwv_power_ctrl_optional(true, PLL_MMINFRA_VOTE_BIT))
-			return;
-		/* A running PLL may be owned by the VCP alone. */
-		if (!mtk_hwv_pll_setclr_is_prepared(pll, pll->en_msk, PLL_EN_TYPE))
-			goto out_power;
-	}
+	ret = mtk_hwv_pll_power_get(pll);
+	if (ret)
+		return;
 
 	if (pll->data->flags & HAVE_RST_BAR) {
 		regmap_write(pll->hwv_regmap, pll->data->hwv_clr_ofs + (PLL_RSTB_TYPE * 0x8),
@@ -1131,9 +1176,7 @@ static void mtk_hwv_pll_setclr_unprepare(struct clk_hw *hw)
 	}
 
 	mtk_hwv_pll_res_unprepare(pll);
-out_power:
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
+	mtk_hwv_pll_power_put(pll);
 
 	return;
 
@@ -1154,8 +1197,7 @@ hwv_prepare_fail:
 	mt6989_clk_notify(NULL, pll->hwv_regmap, NULL,
 			0, (pll->data->hwv_clr_ofs / MTK_HWV_ID_OFS),
 			0, CLK_EVT_HWV_CG_TIMEOUT);
-	if (pll->data->flags & CLK_EN_MM_INFRA_PWR)
-		mt6989_clk_mminfra_hwv_power_ctrl_optional(false, PLL_MMINFRA_VOTE_BIT);
+	mtk_hwv_pll_power_put(pll);
 }
 
 int mt6989_hwv_pll_on(struct clk_hw *hw)
@@ -1277,6 +1319,7 @@ static struct clk *mtk_clk_register_pll(const struct mtk_pll_data *data,
 
 	init.name = data->name;
 	init.flags = (data->flags & PLL_AO) ? CLK_IS_CRITICAL : 0;
+	init.flags |= data->flags & CLK_EN_MM_INFRA_PWR;
 	if (hw_voter_regmap)
 		pll->hwv_regmap = hw_voter_regmap;
 	if (hw_voter_regmap && (data->flags & CLK_USE_HW_VOTER)) {

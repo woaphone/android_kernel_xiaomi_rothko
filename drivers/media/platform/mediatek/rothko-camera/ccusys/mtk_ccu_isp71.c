@@ -354,7 +354,7 @@ EXPORT_SYMBOL_GPL(mtk_ccu_get_pdev);
 static int mtk_ccu_run(struct mtk_ccu *ccu)
 {
 	int32_t timeout = 100;
-	uint32_t init_status_reg;
+	uint32_t init_status_reg, status;
 	uint8_t	*ccu_base = (uint8_t *)ccu->ccu_base;
 #if defined(SECURE_CCU)
 	struct arm_smccc_res res;
@@ -390,6 +390,10 @@ static int mtk_ccu_run(struct mtk_ccu *ccu)
 #ifdef CONFIG_ARM_PSCI
 	arm_smccc_smc(MTK_SIP_KERNEL_CCU_CONTROL, (u32) CCU_SMC_REQ_RUN, 0, 0, 0, 0, 0, 0, &res);
 #endif
+	if (res.a0) {
+		dev_err(ccu->dev, "run CCU failed (%lu)\n", res.a0);
+		return (int)res.a0 < 0 ? (int)res.a0 : -EIO;
+	}
 #else  /* !defined(SECURE_CCU) */
 	/*2. Set CCU_RESET. CCU_HW_RST=0*/
 	writel(0x0, ccu_base + MTK_CCU_REG_RESET);
@@ -397,13 +401,13 @@ static int mtk_ccu_run(struct mtk_ccu *ccu)
 
 	init_status_reg = (ccu->compact_ipc) ? MTK_CCU_SPARE_REG31 : MTK_CCU_SPARE_REG08;
 
-	/*3. Pulling CCU init done spare register*/
-	while ((readl(ccu_base + init_status_reg)
-		!= CCU_STATUS_INIT_DONE) && (timeout >= 0)) {
+	/* Check the register once more after the last delay. */
+	while ((status = readl(ccu_base + init_status_reg)) != CCU_STATUS_INIT_DONE &&
+	       timeout > 0) {
 		usleep_range(50, 100);
-		timeout = timeout - 1;
+		timeout--;
 	}
-	if (timeout <= 0) {
+	if (status != CCU_STATUS_INIT_DONE) {
 		dev_err(ccu->dev, "CCU init timeout\n");
 		dev_err(ccu->dev, "ccu initial debug info: %x\n",
 			(ccu->compact_ipc) ?
@@ -439,13 +443,13 @@ static int mtk_ccu_run(struct mtk_ccu *ccu)
 	writel(0, ccu_base + init_status_reg);
 
 	timeout = 10;
-	while ((readl(ccu_base + init_status_reg)
-		!= CCU_STATUS_INIT_DONE_2) && (timeout >= 0)) {
+	while ((status = readl(ccu_base + init_status_reg)) != CCU_STATUS_INIT_DONE_2 &&
+	       timeout > 0) {
 		udelay(100);
-		timeout = timeout - 1;
+		timeout--;
 	}
 
-	if (timeout <= 0) {
+	if (status != CCU_STATUS_INIT_DONE_2) {
 		dev_err(ccu->dev, "CCU init timeout 2\n");
 		dev_err(ccu->dev, "ccu initial debug info: %x\n",
 			readl(ccu_base + MTK_CCU_SPARE_REG17));
@@ -622,8 +626,7 @@ static bool mtk_ccu_mb_rx_empty(struct mtk_ccu *ccu)
 static int mtk_ccu_stopx(struct rproc *rproc, bool normal_stop)
 {
 	struct mtk_ccu *ccu = (struct mtk_ccu *)rproc->priv;
-	/* struct device *dev = &rproc->dev; */
-	int ret, i;
+	int ret = 0, i;
 #if defined(SECURE_CCU)
 	struct arm_smccc_res res;
 #else
@@ -635,7 +638,7 @@ static int mtk_ccu_stopx(struct rproc *rproc, bool normal_stop)
 	if (normal_stop) {
 		writel(SYSCTRL_IPC_MAGICNO ^ 3, ccu->ccu_base +
 			((ccu->compact_ipc) ? MTK_CCU_SPARE_REG31 : MTK_CCU_SPARE_REG24));
-		ret = mtk_ccu_rproc_ipc_send(ccu->pdev, MTK_CCU_FEATURE_SYSCTRL,
+		mtk_ccu_rproc_ipc_send(ccu->pdev, MTK_CCU_FEATURE_SYSCTRL,
 			3, NULL, 0);
 	}
 
@@ -645,7 +648,7 @@ static int mtk_ccu_stopx(struct rproc *rproc, bool normal_stop)
 	ccu->disirq = true;
 
 #if !defined(SECURE_CCU)
-	ret = mtk_ccu_deallocate_mem(ccu->dev,
+	mtk_ccu_deallocate_mem(ccu->dev,
 		&ccu->buffer_handle[MTK_CCU_DDR], ccu->smmu_enabled);
 #endif
 
@@ -662,10 +665,12 @@ static int mtk_ccu_stopx(struct rproc *rproc, bool normal_stop)
 	arm_smccc_smc(MTK_SIP_KERNEL_CCU_CONTROL, (u32) CCU_SMC_REQ_STOP,
 		0, 0, 0, 0, 0, 0, &res);
 #endif
-	if (res.a0 != 0)
+	if (res.a0) {
 		dev_err(ccu->dev, "stop CCU failed (%lu).\n", res.a0);
-	else
+		ret = (int)res.a0 < 0 ? (int)res.a0 : -EIO;
+	} else {
 		LOG_DBG("stop CCU OK\n");
+	}
 #else
 	ccu_reset = readl(ccu_base + MTK_CCU_REG_RESET);
 	writel(ccu_reset|MTK_CCU_HW_RESET_BIT, ccu_base + MTK_CCU_REG_RESET);
@@ -707,7 +712,7 @@ static int mtk_ccu_stopx(struct rproc *rproc, bool normal_stop)
 	spin_unlock(&ccu->ccu_poweron_lock);
 
 	mtk_ccu_clk_unprepare(ccu);
-	return 0;
+	return ret;
 }
 
 static int mtk_ccu_stop(struct rproc *rproc)

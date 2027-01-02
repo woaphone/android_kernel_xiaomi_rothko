@@ -783,10 +783,11 @@ static unsigned int mt6989_get_subsys_freq(unsigned int ID)
 	int output = 0;
 	unsigned long flags;
 
-	subsys_fmeter_lock(flags);
-
-	if (ID >= FM_SYS_NUM)
+	if (ID < FM_MFGPLL || ID >= FM_SYS_NUM ||
+	    !subsys_fm[ID].con0 || !subsys_fm[ID].con1)
 		return 0;
+
+	subsys_fmeter_lock(flags);
 
 	output = __mt_get_freq2(ID, FM_PLL_TST_CK);
 

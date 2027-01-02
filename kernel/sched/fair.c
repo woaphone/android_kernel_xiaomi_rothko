@@ -7992,7 +7992,8 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, bool 
 	struct sched_domain_shared *sd_share;
 
 	cpumask_and(cpus, sched_domain_span(sd), p->cpus_ptr);
-	cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
+	if (rothko_pause_active())
+		cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
 
 	if (sched_feat(SIS_UTIL)) {
 		sd_share = rcu_dereference(per_cpu(sd_llc_shared, target));
@@ -8065,7 +8066,8 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 
 	cpus = this_cpu_cpumask_var_ptr(select_rq_mask);
 	cpumask_and(cpus, sched_domain_span(sd), p->cpus_ptr);
-	cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
+	if (rothko_pause_active())
+		cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
 
 	task_util = task_util_est(p);
 	util_min = uclamp_eff_value(p, UCLAMP_MIN);
@@ -8144,9 +8146,6 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	 * per-cpu select_rq_mask usage
 	 */
 	lockdep_assert_irqs_disabled();
-
-	prev = rothko_sched_avoid_paused_cpu(p, prev);
-	target = rothko_sched_avoid_paused_cpu(p, target);
 
 	if ((available_idle_cpu(target) || sched_idle_cpu(target)) &&
 	    !rothko_cpu_paused(target) &&
@@ -8749,7 +8748,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		int fits, max_fits = -1;
 
 		cpumask_and(cpus, perf_domain_span(pd), cpu_online_mask);
-		cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
+		if (rothko_pause_active())
+			cpumask_andnot(cpus, cpus, &__cpu_pause_mask);
 
 		if (cpumask_empty(cpus))
 			continue;
@@ -8881,13 +8881,11 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	    ((best_fits < 0) && (best_actual_cap > prev_actual_cap)))
 		target = best_energy_cpu;
 
-	target = rothko_sched_avoid_paused_cpu(p, target);
 	return target;
 
 unlock:
 	rcu_read_unlock();
 
-	target = rothko_sched_avoid_paused_cpu(p, target);
 	return target;
 }
 
@@ -8935,7 +8933,7 @@ static int metis_select_cpu(struct task_struct *p, int prev_cpu)
 	if (!critical && !prefer && !game)
 		return -1;
 
-	/* Prefer idle fitting CPUs for critical/game/prefer work. For non-critical
+	/* Prefer spare capacity for critical work. For non-critical
 	 * tasks, prefer the smallest capacity cluster that comfortably fits the
 	 * task (energy-aware) instead of always picking prime CPU7 by max spare.
 	 */
@@ -8951,21 +8949,17 @@ static int metis_select_cpu(struct task_struct *p, int prev_cpu)
 				continue;
 			if (prefer && !(prefer & BIT(cpu)))
 				continue;
-			if (!critical && !task_fits_cpu(p, cpu))
+			if (!task_fits_cpu(p, cpu))
+				continue;
+			if (critical && (sched_rt_runnable(cpu_rq(cpu)) ||
+					 sched_dl_runnable(cpu_rq(cpu))))
 				continue;
 			load = cpu_util_without(cpu, p) + cpu_util_rt(cpu_rq(cpu));
 			if (load >= cap)
 				continue;
 			spare = cap - load;
-			if (spare < util && !critical)
+			if (spare < util)
 				continue;
-			is_idle = available_idle_cpu(cpu);
-			if (critical || (hints & METIS_VIP)) {
-				if (is_idle)
-					spare += SCHED_CAPACITY_SCALE;
-			} else if (!is_idle && !prefer) {
-				continue;
-			}
 			if (critical) {
 				if (spare > best_spare ||
 				    (spare == best_spare && cpu == prev_cpu)) {
@@ -8973,6 +8967,13 @@ static int metis_select_cpu(struct task_struct *p, int prev_cpu)
 					best = cpu;
 				}
 			} else {
+				is_idle = available_idle_cpu(cpu);
+				if (hints & METIS_VIP) {
+					if (is_idle)
+						spare += SCHED_CAPACITY_SCALE;
+				} else if (!is_idle && !prefer) {
+					continue;
+				}
 				if (cap < best_cap ||
 				    (cap == best_cap &&
 				     (spare > best_spare ||
@@ -9082,7 +9083,6 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 	}
 	rcu_read_unlock();
 
-	new_cpu = rothko_sched_avoid_paused_cpu(p, new_cpu);
 	return new_cpu;
 }
 

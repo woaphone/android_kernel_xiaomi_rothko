@@ -10,6 +10,7 @@
 #include <linux/soc/mediatek/mtk_tinysys_ipi.h>
 #include <linux/mtk_vcu_controls.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include "soc/mediatek/smi.h"
 #include <media/v4l2-mem2mem.h>
 #include <linux/sched.h>
@@ -133,7 +134,6 @@ static int venc_vcp_ipi_send(struct venc_inst *inst, void *msg, int len,
 	int ret, ipi_size;
 	unsigned long timeout = 0;
 	struct share_obj obj;
-	unsigned int suspend_block_cnt = 0;
 	int ipi_wait_type = IPI_SEND_WAIT;
 	struct venc_ap_ipi_msg_set_param *ap_out_msg;
 	struct venc_ap_ipi_msg_common *msg_ap = (struct venc_ap_ipi_msg_common *)msg;
@@ -153,16 +153,17 @@ static int venc_vcp_ipi_send(struct venc_inst *inst, void *msg, int len,
 	if (!is_ack) {
 		mutex_lock(&inst->ctx->dev->ipi_mutex);
 		if (need_wait_suspend) {
-			while (inst->ctx->dev->is_codec_suspending == 1) {
+			unsigned long deadline = jiffies + msecs_to_jiffies(IPI_TIMEOUT_MS);
+
+			while (READ_ONCE(inst->ctx->dev->is_codec_suspending)) {
 				mutex_unlock(&inst->ctx->dev->ipi_mutex);
+				if (time_after_eq(jiffies, deadline)) {
+					mtk_vcodec_err(inst, "VENC suspend wait timed out");
+					return -ETIMEDOUT;
+				}
 				if (has_lock_dvfs)
 					mutex_unlock(&inst->ctx->dev->enc_dvfs_mutex);
 
-				suspend_block_cnt++;
-				if (suspend_block_cnt > SUSPEND_TIMEOUT_CNT) {
-					mtk_v4l2_debug(0, "VENC blocked by suspend\n");
-					suspend_block_cnt = 0;
-				}
 				usleep_range(10000, 20000);
 
 				if (has_lock_dvfs)
@@ -886,7 +887,7 @@ static int vcp_venc_notify_callback(struct notifier_block *this,
 		mutex_unlock(&dev->ctx_mutex);
 	break;
 	case VCP_EVENT_SUSPEND:
-		dev->is_codec_suspending = 1;
+		WRITE_ONCE(dev->is_codec_suspending, 1);
 		// check no more ipi in progress
 		mutex_lock(&dev->ipi_mutex);
 		mutex_unlock(&dev->ipi_mutex);
@@ -912,7 +913,7 @@ static int vcp_venc_notify_callback(struct notifier_block *this,
 		ctx = get_valid_ctx(dev);
 		mutex_unlock(&dev->ctx_mutex);
 
-		dev->is_codec_suspending = 0;
+		WRITE_ONCE(dev->is_codec_suspending, 0);
 		break;
 	}
 	return NOTIFY_DONE;

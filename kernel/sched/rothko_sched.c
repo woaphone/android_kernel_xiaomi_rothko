@@ -12,9 +12,10 @@
 
 #include <linux/sched.h>
 #include <linux/sched/prio.h>
+#include <linux/sched/rt.h>
 #include <linux/sched/task.h>
 #include <linux/sched/topology.h>
-#include <linux/sched/isolation.h>
+#include <linux/sched/signal.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/types.h>
 #include <linux/cpumask.h>
@@ -24,204 +25,269 @@
 #include <linux/wait.h>
 #include <linux/spinlock.h>
 #include <linux/rcupdate.h>
-#include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/stop_machine.h>
-#include <linux/string.h>
 #include <linux/export.h>
 #include <trace/hooks/sched.h>
 
+#include <linux/rothko_metis.h>
 #include <linux/rothko_sched.h>
 #include "sched.h"
+#include "smp.h"
 
 #ifdef CONFIG_SMP
 
 cpumask_t __cpu_pause_mask = CPU_MASK_NONE;
 EXPORT_SYMBOL_GPL(__cpu_pause_mask);
 
+/* Serialize pause state, generation changes and queue ownership together. */
 static DEFINE_RAW_SPINLOCK(rothko_sched_pause_lock);
-static DEFINE_RAW_SPINLOCK(rothko_drain_lock);
+static DEFINE_PER_CPU(unsigned long, rothko_pause_generation);
+static unsigned long rothko_generation;
 static cpumask_t rothko_drain_cpus = CPU_MASK_NONE;
 static DECLARE_WAIT_QUEUE_HEAD(rothko_drain_wq);
 static struct task_struct *rothko_pause_drain_thread;
 static bool rothko_pause_inited;
 
-#define ROTHKO_DRAIN_MAX_TASKS	4096
-
-static bool rothko_drain_has_work(void)
+/* p->pi_lock stabilizes the effective affinity and the saved user mask. */
+static bool rothko_unpaused_mask(struct task_struct *p, struct cpumask *mask)
 {
-	unsigned long flags;
-	bool pending;
-
-	raw_spin_lock_irqsave(&rothko_drain_lock, flags);
-	pending = !cpumask_empty(&rothko_drain_cpus);
-	raw_spin_unlock_irqrestore(&rothko_drain_lock, flags);
-	return pending;
+	cpumask_and(mask, p->cpus_ptr, cpu_active_mask);
+	cpumask_andnot(mask, mask, &__cpu_pause_mask);
+	if (!(p->flags & PF_KTHREAD))
+		cpumask_and(mask, mask, task_cpu_possible_mask(p));
+#ifdef ROTHKO_TASK_POLICY
+	/* SCA_METIS keeps the user mask for restoration after the override. */
+	if (READ_ONCE(metis_cluster(p)))
+		return !cpumask_empty(mask);
+#endif
+	if (p->user_cpus_ptr)
+		cpumask_and(mask, mask, p->user_cpus_ptr);
+	return !cpumask_empty(mask);
 }
 
-static int rothko_pick_dest_cpu(struct task_struct *p, int src_cpu)
+static int rothko_pick_dest_cpu(struct task_struct *p)
 {
+	unsigned long util, best_spare = 0;
+	int cpu, start, best = -1, best_rank = -1;
 	cpumask_t mask;
-	int cpu, idle = -1;
 
-	cpumask_and(&mask, p->cpus_ptr, cpu_active_mask);
-	cpumask_andnot(&mask, &mask, &__cpu_pause_mask);
-	cpumask_clear_cpu(src_cpu, &mask);
-	if (!(p->flags & PF_KTHREAD))
-		cpumask_and(&mask, &mask, task_cpu_possible_mask(p));
-	if (cpumask_empty(&mask))
+	if (!rothko_unpaused_mask(p, &mask))
 		return -1;
 
-	for_each_cpu(cpu, &mask) {
-		if (available_idle_cpu(cpu)) {
-			idle = cpu;
-			break;
+	util = max_t(unsigned long, READ_ONCE(p->se.avg.util_avg),
+		     READ_ONCE(p->se.avg.util_est) & ~UTIL_AVG_UNCHANGED);
+	util = min(max(util, uclamp_eff_value(p, UCLAMP_MIN)),
+		   uclamp_eff_value(p, UCLAMP_MAX));
+
+	/* Prefer a CPU we can run on immediately, then fit and headroom. */
+	start = cpumask_any_distribute(&mask);
+	for_each_cpu_wrap(cpu, &mask, start) {
+		struct rq *rq = cpu_rq(cpu);
+		unsigned long cap = READ_ONCE(rq->cpu_capacity);
+		unsigned long load = cpu_util_cfs(cpu);
+		unsigned long spare = cap - min(cap, load);
+		int prio = READ_ONCE(rq->rt.highest_prio.curr);
+		int rank = 0;
+
+		if (!sched_dl_runnable(rq) && (prio >= MAX_RT_PRIO || p->prio < prio))
+			rank += 4;
+		if (rt_task(p) ? arch_scale_cpu_capacity(cpu) >= util : spare >= util)
+			rank += 2;
+		if (available_idle_cpu(cpu))
+			rank++;
+		if (rank > best_rank || (rank == best_rank && spare > best_spare)) {
+			best = cpu;
+			best_rank = rank;
+			best_spare = spare;
 		}
 	}
-	if (idle >= 0)
-		return idle;
-	return cpumask_first(&mask);
+	return best;
 }
+
+int rothko_sched_avoid_paused_cpu(struct task_struct *p, int cpu)
+{
+	int dest;
+
+	if (!p || !rothko_cpu_paused(cpu) || is_migration_disabled(p) ||
+	    p->nr_cpus_allowed == 1)
+		return cpu;
+	dest = rothko_pick_dest_cpu(p);
+	return dest < 0 ? cpu : dest;
+}
+EXPORT_SYMBOL_GPL(rothko_sched_avoid_paused_cpu);
+
+#define ROTHKO_DRAIN_BATCH	64
+#define ROTHKO_DRAIN_RETRIES	3
 
 struct rothko_drain_args {
 	int cpu;
-	struct task_struct **tasks;
+	unsigned long generation;
 	unsigned int nr;
-	unsigned int overflow;
+	bool overflow;
+	struct task_struct *tasks[ROTHKO_DRAIN_BATCH];
 };
+
+static bool rothko_drain_current(const struct rothko_drain_args *args)
+{
+	int cpu = args->cpu;
+
+	return smp_load_acquire(&per_cpu(rothko_pause_generation, cpu)) == args->generation &&
+	       rothko_cpu_paused(cpu) && cpu_active(cpu);
+}
+
+static bool rothko_drain_candidate(struct task_struct *p, int cpu)
+{
+	return task_cpu(p) == cpu && task_on_rq_queued(p) &&
+	       !(p->flags & PF_NO_SETAFFINITY) && !is_migration_disabled(p) &&
+	       p->nr_cpus_allowed > 1;
+}
+
+/* Walk the task list in process context. Pinned tasks must not fill a batch. */
+static void rothko_collect_tasks(struct rothko_drain_args *args)
+{
+	struct task_struct *g, *p;
+	cpumask_t mask;
+
+	args->nr = 0;
+	args->overflow = false;
+	guard(rcu)();
+	for_each_process_thread(g, p) {
+		if (task_cpu(p) != args->cpu || !task_on_rq_queued(p))
+			continue;
+		guard(raw_spinlock_irqsave)(&p->pi_lock);
+		if (!rothko_drain_candidate(p, args->cpu) || !rothko_unpaused_mask(p, &mask))
+			continue;
+		if (args->nr == ARRAY_SIZE(args->tasks)) {
+			args->overflow = true;
+			return;	/* Leave both loops. */
+		}
+		args->tasks[args->nr++] = get_task_struct(p);
+	}
+}
 
 static int rothko_drain_cpu_stop(void *data)
 {
 	struct rothko_drain_args *args = data;
-	struct task_struct *g, *p;
-	int cpu = args->cpu;
-	struct rq *target_rq = cpu_rq(cpu);
+	unsigned long flags;
 	unsigned int i;
 
-	/* A queued pause can be superseded while waiting for the stopper. */
-	if (!rothko_cpu_paused(cpu))
+	if (!rothko_drain_current(args))
 		return 0;
 
-	rcu_read_lock();
-	for_each_process_thread(g, p) {
-		if (args->nr >= ROTHKO_DRAIN_MAX_TASKS) {
-			args->overflow = 1;
-			break;
-		}
-		if (task_cpu(p) != cpu)
-			continue;
-		if (!task_on_rq_queued(p))
-			continue;
-		if (p == current)
-			continue;
-		if (is_per_cpu_kthread(p))
-			continue;
-		if (p->flags & PF_NO_SETAFFINITY)
-			continue;
-		if (is_migration_disabled(p))
-			continue;
-		get_task_struct(p);
-		args->tasks[args->nr++] = p;
-	}
-	rcu_read_unlock();
+	/* A remote wakeup may have been queued before the pause was visible. */
+	local_irq_save(flags);
+	flush_smp_call_function_queue();
+	local_irq_restore(flags);
 
 	for (i = 0; i < args->nr; i++) {
-		struct task_struct *t = args->tasks[i];
+		struct task_struct *p = args->tasks[i];
 		struct rq_flags rf;
-		struct rq *rq;
-		int dest;
+		struct rq *rq = task_rq_lock(p, &rf);
 
-		if (!rothko_cpu_paused(cpu))
+		if (!rothko_drain_current(args)) {
+			task_rq_unlock(rq, p, &rf);
 			break;
-		rq = task_rq_lock(t, &rf);
-		if (task_rq(t) == target_rq && task_on_rq_queued(t) &&
-		    t != target_rq->curr && !is_migration_disabled(t) &&
-		    !is_per_cpu_kthread(t) && !(t->flags & PF_NO_SETAFFINITY)) {
-			dest = rothko_pick_dest_cpu(t, cpu);
-			if (dest >= 0) {
-				/* move_queued_task() dequeues with DEQUEUE_NOCLOCK. */
+		}
+		if (rothko_drain_candidate(p, args->cpu) && !task_current(rq, p)) {
+			int dest = rothko_pick_dest_cpu(p);
+
+			if (dest >= 0 && dest != args->cpu && rothko_drain_current(args)) {
 				update_rq_clock(rq);
-				rq = __migrate_task(rq, &rf, t, dest);
+				rq = __migrate_task(rq, &rf, p, dest);
 			}
 		}
-		task_rq_unlock(rq, t, &rf);
+		task_rq_unlock(rq, p, &rf);
 	}
-
 	return 0;
 }
 
-static int rothko_drain_one_cpu(int cpu)
+static void rothko_drain_one_cpu(int cpu, unsigned long generation)
 {
-	struct rothko_drain_args args;
+	/* Reuse one bounded batch, also for concurrent synchronous callers. */
+	struct rothko_drain_args args = { .cpu = cpu, .generation = generation };
+	struct rq *rq = cpu_rq(cpu);
+	unsigned int batches = DIV_ROUND_UP(READ_ONCE(rq->nr_running), ROTHKO_DRAIN_BATCH);
+	unsigned int retries = ROTHKO_DRAIN_RETRIES;
 	unsigned int i;
 	int ret;
 
-	if (!cpu_online(cpu) || !cpu_active(cpu))
-		return 0;
-	/* Match MT6989 cpu_drain_rq(): do not wake an already idle CPU. */
-	if (!rothko_cpu_paused(cpu) || available_idle_cpu(cpu))
-		return 0;
-
-	memset(&args, 0, sizeof(args));
-	args.cpu = cpu;
-	args.tasks = kvmalloc_array(ROTHKO_DRAIN_MAX_TASKS,
-				    sizeof(*args.tasks), GFP_KERNEL);
-	if (!args.tasks)
-		return -ENOMEM;
-
-	/* Allocation can sleep past a resume or the last runnable task. */
-	ret = 0;
-	if (rothko_cpu_paused(cpu) && cpu_active(cpu) && !available_idle_cpu(cpu))
+	while (rothko_drain_current(&args) && !available_idle_cpu(cpu)) {
+		rothko_collect_tasks(&args);
+		if (!args.nr && !READ_ONCE(rq->ttwu_pending))
+			break;
 		ret = stop_one_cpu(cpu, rothko_drain_cpu_stop, &args);
-	for (i = 0; i < args.nr; i++)
-		put_task_struct(args.tasks[i]);
-	kvfree(args.tasks);
-	return ret;
+		for (i = 0; i < args.nr; i++)
+			put_task_struct(args.tasks[i]);
+		if (!ret && args.overflow && batches) {
+			batches--;
+			continue;
+		}
+		/* Recheck for late wakeups, failed migrations or a failed stopper. */
+		if (!retries)
+			break;
+		retries--;
+		cond_resched();
+	}
+}
+
+static bool rothko_drain_has_work(void)
+{
+	guard(raw_spinlock_irqsave)(&rothko_sched_pause_lock);
+	return !cpumask_empty(&rothko_drain_cpus);
 }
 
 static int rothko_pause_drain_fn(void *data)
 {
 	while (!kthread_should_stop()) {
-		cpumask_t local;
-		unsigned long flags;
+		unsigned long generation = 0;
 		int cpu;
 
 		wait_event_interruptible(rothko_drain_wq,
-					 kthread_should_stop() ||
-					 rothko_drain_has_work());
+					 kthread_should_stop() || rothko_drain_has_work());
 		if (kthread_should_stop())
 			break;
 
-		raw_spin_lock_irqsave(&rothko_drain_lock, flags);
-		cpumask_copy(&local, &rothko_drain_cpus);
-		cpumask_clear(&rothko_drain_cpus);
-		raw_spin_unlock_irqrestore(&rothko_drain_lock, flags);
-
-		for_each_cpu(cpu, &local)
-			if (cpumask_test_cpu(cpu, &__cpu_pause_mask))
-				rothko_drain_one_cpu(cpu);
+		scoped_guard (raw_spinlock_irqsave, &rothko_sched_pause_lock) {
+			cpu = cpumask_first(&rothko_drain_cpus);
+			if (cpu < nr_cpu_ids) {
+				cpumask_clear_cpu(cpu, &rothko_drain_cpus);
+				generation = per_cpu(rothko_pause_generation, cpu);
+			}
+		}
+		if (cpu < nr_cpu_ids)
+			rothko_drain_one_cpu(cpu, generation);
 	}
-
 	return 0;
+}
+
+void rothko_sched_drain_pending(int cpu)
+{
+	if (!READ_ONCE(rothko_pause_drain_thread))
+		return;
+	scoped_guard (raw_spinlock_irqsave, &rothko_sched_pause_lock) {
+		if (!rothko_cpu_paused(cpu) || cpumask_test_and_set_cpu(cpu, &rothko_drain_cpus))
+			return;
+	}
+	wake_up(&rothko_drain_wq);
 }
 
 int pause_cpus(struct cpumask *cpus)
 {
-	unsigned long flags;
+	unsigned long flags, generation;
 	cpumask_t newly;
 	cpumask_t remaining;
 	int err = 0;
 	int cpu;
-	bool async = false;
+	bool async = READ_ONCE(rothko_pause_drain_thread) != NULL;
 
 	if (!cpus)
 		return -EINVAL;
 
-	/* The synchronous fallback allocates and waits for a CPU stopper. */
-	if (IS_ERR_OR_NULL(rothko_pause_drain_thread) && (in_atomic() || irqs_disabled()))
+	/* The synchronous fallback waits for a CPU stopper. */
+	if (!async && (in_atomic() || irqs_disabled()))
 		return -EAGAIN;
 
-	cpumask_clear(&newly);
 	raw_spin_lock_irqsave(&rothko_sched_pause_lock, flags);
 	cpumask_andnot(&newly, cpus, &__cpu_pause_mask);
 	cpumask_and(&newly, &newly, cpu_active_mask);
@@ -238,54 +304,67 @@ int pause_cpus(struct cpumask *cpus)
 		goto unlock;
 	}
 
+	generation = ++rothko_generation;
 	cpumask_or(&__cpu_pause_mask, &__cpu_pause_mask, &newly);
+	for_each_cpu(cpu, &newly)
+		smp_store_release(&per_cpu(rothko_pause_generation, cpu), generation);
 	cpumask_copy(cpus, &newly);
 
-	if (rothko_pause_drain_thread &&
-	    !IS_ERR(rothko_pause_drain_thread)) {
-		/* IRQs are already disabled; preserve the outer saved state. */
-		raw_spin_lock(&rothko_drain_lock);
+	if (async)
 		cpumask_or(&rothko_drain_cpus, &rothko_drain_cpus, &newly);
-		raw_spin_unlock(&rothko_drain_lock);
-		wake_up(&rothko_drain_wq);
-		async = true;
-	}
 unlock:
 	raw_spin_unlock_irqrestore(&rothko_sched_pause_lock, flags);
 
-	if (!err && !async) {
+	if (err)
+		return err;
+	if (async) {
+		wake_up(&rothko_drain_wq);
+	} else {
 		/* drain thread was unavailable: migrate synchronously */
 		for_each_cpu(cpu, &newly)
-			rothko_drain_one_cpu(cpu);
+			rothko_drain_one_cpu(cpu, generation);
 	}
-	return err;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(pause_cpus);
 
+static void rothko_resume_locked(int cpu)
+{
+	lockdep_assert_held(&rothko_sched_pause_lock);
+	cpumask_clear_cpu(cpu, &__cpu_pause_mask);
+	cpumask_clear_cpu(cpu, &rothko_drain_cpus);
+	rothko_generation++;
+	smp_store_release(&per_cpu(rothko_pause_generation, cpu), rothko_generation);
+}
+
+/* Called after clearing cpu_active, serialized against new pause requests. */
+void rothko_sched_cpu_deactivate(int cpu)
+{
+	guard(raw_spinlock_irqsave)(&rothko_sched_pause_lock);
+	rothko_resume_locked(cpu);
+	if (cpumask_subset(cpu_active_mask, &__cpu_pause_mask)) {
+		int remaining = cpumask_first(cpu_active_mask);
+
+		if (remaining < nr_cpu_ids)
+			rothko_resume_locked(remaining);
+	}
+}
+
 int resume_cpus(struct cpumask *cpus)
 {
-	unsigned long flags;
 	cpumask_t resumed;
-	int err = 0;
+	int cpu;
 
 	if (!cpus)
 		return -EINVAL;
 
-	raw_spin_lock_irqsave(&rothko_sched_pause_lock, flags);
-	cpumask_and(&resumed, cpus, &__cpu_pause_mask);
-	if (cpumask_empty(&resumed)) {
-		err = 1;
-	} else {
-		cpumask_copy(cpus, &resumed);
-		cpumask_andnot(&__cpu_pause_mask, &__cpu_pause_mask,
-			       &resumed);
-		/* Cancel requests not yet claimed by the drain thread. */
-		raw_spin_lock(&rothko_drain_lock);
-		cpumask_andnot(&rothko_drain_cpus, &rothko_drain_cpus, &resumed);
-		raw_spin_unlock(&rothko_drain_lock);
-	}
-	raw_spin_unlock_irqrestore(&rothko_sched_pause_lock, flags);
-	return err;
+	guard(raw_spinlock_irqsave)(&rothko_sched_pause_lock);
+	if (!cpumask_and(&resumed, cpus, &__cpu_pause_mask))
+		return 1;
+	for_each_cpu(cpu, &resumed)
+		rothko_resume_locked(cpu);
+	cpumask_copy(cpus, &resumed);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(resume_cpus);
 
@@ -317,31 +396,6 @@ int sched_pause_cpu(int cpu)
 }
 EXPORT_SYMBOL_GPL(sched_pause_cpu);
 
-int rothko_sched_avoid_paused_cpu(struct task_struct *p, int cpu)
-{
-	cpumask_t mask;
-	int alt, idle = -1;
-
-	if (!p || !rothko_cpu_paused(cpu))
-		return cpu;
-	cpumask_and(&mask, p->cpus_ptr, cpu_active_mask);
-	cpumask_andnot(&mask, &mask, &__cpu_pause_mask);
-	if (!(p->flags & PF_KTHREAD))
-		cpumask_and(&mask, &mask, task_cpu_possible_mask(p));
-	if (cpumask_empty(&mask))
-		return cpu;
-	for_each_cpu(alt, &mask) {
-		if (available_idle_cpu(alt)) {
-			idle = alt;
-			break;
-		}
-	}
-	if (idle >= 0)
-		return idle;
-	return cpumask_first(&mask);
-}
-EXPORT_SYMBOL_GPL(rothko_sched_avoid_paused_cpu);
-
 int sched_resume_cpu(int cpu)
 {
 	cpumask_t req;
@@ -359,40 +413,6 @@ EXPORT_SYMBOL_GPL(sched_resume_cpu);
 
 /* ---- vendor hooks ---- */
 
-static void rothko_hook_is_cpu_allowed(void *unused, struct task_struct *p,
-				       int cpu, bool *allowed)
-{
-	if (rothko_cpu_paused(cpu) && !is_per_cpu_kthread(p))
-		*allowed = false;
-}
-
-static void rothko_hook_set_cpus_allowed_by_task(void *unused,
-						 const struct cpumask *cpu_valid_mask,
-						 const struct cpumask *new_mask,
-						 struct task_struct *p,
-						 unsigned int *dest_cpu)
-{
-	cpumask_t avail;
-	int best_cpu;
-
-	if (!rothko_cpu_paused(*dest_cpu))
-		return;
-
-	cpumask_andnot(&avail, cpu_valid_mask, &__cpu_pause_mask);
-	best_cpu = cpumask_any_and_distribute(&avail, new_mask);
-	if ((unsigned int)best_cpu >= nr_cpu_ids) {
-		if (p->flags & PF_KTHREAD)
-			cpumask_and(&avail, cpu_valid_mask, new_mask);
-		else
-			cpumask_andnot(&avail, cpu_valid_mask,
-				       &__cpu_pause_mask);
-		*dest_cpu = cpumask_any_and_distribute(&avail,
-						       cpu_valid_mask);
-	} else {
-		*dest_cpu = best_cpu;
-	}
-}
-
 static void rothko_hook_rto_next_cpu(void *unused, int rto_cpu,
 				     struct cpumask *rto_mask, int *cpu)
 {
@@ -402,52 +422,6 @@ static void rothko_hook_rto_next_cpu(void *unused, int rto_cpu,
 		cpumask_andnot(&avail, rto_mask, &__cpu_pause_mask);
 		*cpu = cpumask_next(rto_cpu, &avail);
 	}
-}
-
-static void rothko_hook_get_nohz_timer_target(void *unused, int *cpu_p,
-					      bool *done)
-{
-	const struct cpumask *hk_mask;
-	int cpu = *cpu_p;
-	int default_cpu = -1;
-	int i, target = -1;
-
-	*done = true;
-
-	hk_mask = housekeeping_cpumask(HK_TYPE_KERNEL_NOISE);
-	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE) &&
-	    !rothko_cpu_paused(cpu)) {
-		if (!idle_cpu(cpu))
-			return;
-		default_cpu = cpu;
-	}
-
-	for_each_cpu_and(i, cpu_online_mask, hk_mask) {
-		if (i == cpu || rothko_cpu_paused(i))
-			continue;
-		if (!idle_cpu(i)) {
-			target = i;
-			break;
-		}
-	}
-	if (target < 0 && default_cpu >= 0)
-		target = default_cpu;
-	if (target < 0) {
-		for_each_cpu_and(i, cpu_online_mask, hk_mask) {
-			if (!rothko_cpu_paused(i)) {
-				target = i;
-				break;
-			}
-		}
-	}
-	if (target < 0) {
-		for_each_cpu(i, cpu_online_mask) {
-			target = i;
-			break;
-		}
-	}
-	if (target >= 0)
-		*cpu_p = target;
 }
 
 static void rothko_hook_can_migrate_task(void *unused, struct task_struct *p,
@@ -464,27 +438,6 @@ static void rothko_hook_find_busiest_queue(void *unused, int dst_cpu,
 {
 	if (rothko_cpu_paused(dst_cpu))
 		*done = 1;
-}
-
-static void rothko_hook_find_new_ilb(void *unused,
-				     struct cpumask *nohz_idle_cpus_mask,
-				     int *ilb)
-{
-	const struct cpumask *hk_mask;
-	int cpu;
-
-	hk_mask = housekeeping_cpumask(HK_TYPE_MISC);
-	for_each_cpu_and(cpu, nohz_idle_cpus_mask, hk_mask) {
-		if (cpu == smp_processor_id())
-			continue;
-		if (rothko_cpu_paused(cpu))
-			continue;
-		if (available_idle_cpu(cpu)) {
-			*ilb = cpu;
-			return;
-		}
-	}
-	*ilb = nr_cpu_ids;
 }
 
 int rothko_sched_pause_init(void)
@@ -504,27 +457,18 @@ int rothko_sched_pause_init(void)
 		if (IS_ERR(t)) {
 			pr_warn("rothko_sched: failed to create pause drain thread: %ld\n",
 				PTR_ERR(t));
-			rothko_pause_drain_thread = NULL;
 		} else {
-			rothko_pause_drain_thread = t;
+			WRITE_ONCE(rothko_pause_drain_thread, t);
 			sched_setscheduler_nocheck(t, SCHED_FIFO, &param);
 		}
 	}
 
-	ret |= register_trace_android_rvh_is_cpu_allowed(
-		rothko_hook_is_cpu_allowed, NULL);
-	ret |= register_trace_android_rvh_set_cpus_allowed_by_task(
-		rothko_hook_set_cpus_allowed_by_task, NULL);
 	ret |= register_trace_android_rvh_rto_next_cpu(
 		rothko_hook_rto_next_cpu, NULL);
-	ret |= register_trace_android_rvh_get_nohz_timer_target(
-		rothko_hook_get_nohz_timer_target, NULL);
 	ret |= register_trace_android_rvh_can_migrate_task(
 		rothko_hook_can_migrate_task, NULL);
 	ret |= register_trace_android_rvh_find_busiest_queue(
 		rothko_hook_find_busiest_queue, NULL);
-	ret |= register_trace_android_rvh_find_new_ilb(
-		rothko_hook_find_new_ilb, NULL);
 	if (ret)
 		pr_warn("rothko_sched: some pause hook registrations failed\n");
 
@@ -573,7 +517,8 @@ EXPORT_SYMBOL_GPL(rothko_sched_cpu_capacity_orig);
 
 void rothko_sched_set_fair_nice_fork(struct task_struct *p, int nice)
 {
-	if (!p)
+	if (!p || nice < MIN_NICE || nice > MAX_NICE ||
+	    p->sched_class != &fair_sched_class)
 		return;
 	p->static_prio = NICE_TO_PRIO(nice);
 	p->prio = p->normal_prio = p->static_prio;
@@ -586,19 +531,25 @@ void rothko_sched_reweight_fair_nice(struct task_struct *p, int nice)
 	struct rq_flags rf;
 	struct rq *rq;
 	struct sched_change_ctx *ctx;
+	int old_prio;
 
-	if (!p)
+	if (!p || nice < MIN_NICE || nice > MAX_NICE)
 		return;
-	if (p->sched_class != &fair_sched_class)
+	/* rtmutex_prepare_setprio holds pi_lock with IRQs off, before rq_lock. */
+	lockdep_assert_held(&p->pi_lock);
+	lockdep_assert_irqs_disabled();
+	if (p->sched_class != &fair_sched_class || task_nice(p) == nice)
 		return;
 
 	rq = __task_rq_lock(p, &rf);
 	update_rq_clock(rq);
+	old_prio = p->prio;
 	ctx = sched_change_begin(p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
 	p->static_prio = NICE_TO_PRIO(nice);
+	set_load_weight(p, true);
 	p->prio = p->normal_prio = p->static_prio;
-	set_load_weight(p, false);
 	sched_change_end(ctx);
+	p->sched_class->prio_changed(rq, p, old_prio);
 	__task_rq_unlock(rq, &rf);
 }
 EXPORT_SYMBOL_GPL(rothko_sched_reweight_fair_nice);

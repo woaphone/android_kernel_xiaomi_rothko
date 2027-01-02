@@ -123,14 +123,24 @@ void kbase_pm_runtime_term(struct kbase_device *kbdev)
 		kbdev->pm.callback_power_runtime_term(kbdev);
 }
 
-void kbase_pm_register_access_enable(struct kbase_device *kbdev)
+int kbase_pm_register_access_enable_checked(struct kbase_device *kbdev);
+int kbase_pm_clock_on_checked(struct kbase_device *kbdev, bool is_resume);
+
+int kbase_pm_register_access_enable_checked(struct kbase_device *kbdev)
 {
 	struct kbase_pm_callback_conf *callbacks;
 
+	if (kbdev->pm.backend.gpu_powered)
+		return 0;
+
 	callbacks = (struct kbase_pm_callback_conf *)POWER_MANAGEMENT_CALLBACKS;
 
-	if (callbacks)
-		callbacks->power_on_callback(kbdev);
+	if (callbacks && callbacks->power_on_callback) {
+		int ret = callbacks->power_on_callback(kbdev);
+
+		if (ret < 0)
+			return ret;
+	}
 
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	if (WARN_ON(kbase_pm_is_gpu_lost(kbdev)))
@@ -138,6 +148,15 @@ void kbase_pm_register_access_enable(struct kbase_device *kbdev)
 #endif
 
 	kbdev->pm.backend.gpu_powered = true;
+	return 0;
+}
+
+void kbase_pm_register_access_enable(struct kbase_device *kbdev)
+{
+	int ret = kbase_pm_register_access_enable_checked(kbdev);
+
+	if (ret)
+		dev_err(kbdev->dev, "GPU register access failed: %d\n", ret);
 }
 
 void kbase_pm_register_access_disable(struct kbase_device *kbdev)
@@ -146,9 +165,11 @@ void kbase_pm_register_access_disable(struct kbase_device *kbdev)
 
 	callbacks = (struct kbase_pm_callback_conf *)POWER_MANAGEMENT_CALLBACKS;
 
+	if (!kbdev->pm.backend.gpu_powered)
+		return;
 	kbdev->pm.backend.gpu_powered = false;
 
-	if (callbacks)
+	if (callbacks && callbacks->power_off_callback)
 		callbacks->power_off_callback(kbdev);
 }
 
@@ -285,14 +306,18 @@ workq_fail:
 	return -EINVAL;
 }
 
-void kbase_pm_do_poweron(struct kbase_device *kbdev, bool is_resume)
+static int kbase_pm_do_poweron_checked(struct kbase_device *kbdev, bool is_resume)
 {
+	int ret;
+
 	lockdep_assert_held(&kbdev->pm.lock);
 
 	/* Turn clocks and interrupts on - no-op if we haven't done a previous
 	 * kbase_pm_clock_off()
 	 */
-	kbase_pm_clock_on(kbdev, is_resume);
+	ret = kbase_pm_clock_on_checked(kbdev, is_resume);
+	if (ret)
+		return ret;
 
 	if (!is_resume) {
 		unsigned long flags;
@@ -311,6 +336,15 @@ void kbase_pm_do_poweron(struct kbase_device *kbdev, bool is_resume)
 	/* NOTE: We don't wait to reach the desired state, since running atoms
 	 * will wait for that state to be reached anyway
 	 */
+	return 0;
+}
+
+void kbase_pm_do_poweron(struct kbase_device *kbdev, bool is_resume)
+{
+	int ret = kbase_pm_do_poweron_checked(kbdev, is_resume);
+
+	if (ret)
+		dev_err(kbdev->dev, "GPU power on failed: %d\n", ret);
 }
 
 static void pm_handle_power_off(struct kbase_device *kbdev)
@@ -352,7 +386,7 @@ static void pm_handle_power_off(struct kbase_device *kbdev)
 #endif
 
 	/* Disable interrupts and turn the clock off */
-	if (!kbase_pm_clock_off(kbdev)) {
+	if (!kbase_pm_clock_off(kbdev) && kbdev->poweroff_pending) {
 		/*
 		 * Page/bus faults are pending, must drop locks to
 		 * process.  Interrupts are disabled so no more faults
@@ -654,7 +688,7 @@ static int kbase_pm_do_poweroff_sync(struct kbase_device *kbdev)
 		if (!kbase_pm_clock_off(kbdev)) {
 			dev_warn(
 				kbdev->dev,
-				"Failed to turn off GPU clocks on synchronous power off, MMU faults pending");
+				"Failed to turn off GPU clocks on synchronous power off");
 			ret = -EBUSY;
 		}
 	} else {
@@ -821,12 +855,12 @@ int kbase_hwaccess_pm_powerup(struct kbase_device *kbdev,
 #endif
 	if (IS_ENABLED(CONFIG_SECURITY_SELINUX_ROTHKO_DIAGNOSTIC))
 		dev_info(kbdev->dev, "GPU probe: requesting initial L2 power\n");
-	kbase_pm_do_poweron(kbdev, false);
+	ret = kbase_pm_do_poweron_checked(kbdev, false);
 	if (IS_ENABLED(CONFIG_SECURITY_SELINUX_ROTHKO_DIAGNOSTIC))
 		dev_info(kbdev->dev, "GPU probe: initial L2 power request returned\n");
 	kbase_pm_unlock(kbdev);
 
-	return 0;
+	return ret;
 }
 
 void kbase_hwaccess_pm_halt(struct kbase_device *kbdev)
@@ -1002,7 +1036,10 @@ void kbase_hwaccess_pm_resume(struct kbase_device *kbdev)
 		return;
 	}
 #endif
-	kbase_pm_do_poweron(kbdev, true);
+	if (kbase_pm_do_poweron_checked(kbdev, true)) {
+		kbase_pm_unlock(kbdev);
+		return;
+	}
 
 #if !MALI_USE_CSF
 	kbase_backend_timer_resume(kbdev);
@@ -1271,9 +1308,13 @@ int kbase_pm_handle_runtime_suspend(struct kbase_device *kbdev)
 
 	/* Disable interrupts and turn off the GPU clocks */
 	if (!kbase_pm_clock_off(kbdev)) {
+		if (!kbdev->poweroff_pending) {
+			/* Platform power-off failed and the backend was restored. */
+			ret = -EBUSY;
+			goto unlock;
+		}
 		dev_warn(kbdev->dev, "Failed to turn off GPU clocks on runtime suspend, MMU faults pending");
 
-		WARN_ON(!kbdev->poweroff_pending);
 		/* Previous call to kbase_pm_clock_off() would have disabled
 		 * the interrupts and also synchronized with the interrupt
 		 * handlers, so more fault work items can't be enqueued.

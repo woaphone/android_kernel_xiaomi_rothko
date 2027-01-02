@@ -363,7 +363,10 @@ static s32 hdr_hist_ctrl(struct mml_comp *comp, struct mml_task *task,
 
 	if (result->is_hdr_need_readback &&
 		task->pq_task->read_status.hdr_comp == MML_PQ_HIST_IDLE) {
-		if (hdr->hist_pkts[ccfg->pipe]) {
+		if (IS_ERR_OR_NULL(hdr->hist_pkts[ccfg->pipe])) {
+			mml_pq_hdr_flag_check(cfg->dual, ccfg->node->out_idx);
+			return -ENOMEM;
+		} else {
 
 			hdr->pq_task = task->pq_task;
 			mml_pq_get_pq_task(hdr->pq_task);
@@ -518,16 +521,19 @@ static s32 hdr_config_frame(struct mml_comp *comp, struct mml_task *task,
 				mml_pq_err("%s cmdq client get failed", __func__);
 		}
 
-		if ((!hdr->hist_pkts[ccfg->pipe] && hdr->clts))
+		if (!hdr->hist_pkts[ccfg->pipe] && hdr->clts)
 			hdr->hist_pkts[ccfg->pipe] = cmdq_pkt_create(hdr->clts);
 
-		if (!hdr->hist_pkts[ccfg->pipe] || !hdr->clts) {
+		if (IS_ERR_OR_NULL(hdr->hist_pkts[ccfg->pipe])) {
+			hdr->hist_pkts[ccfg->pipe] = NULL;
 			mml_pq_err("%s pkt or clits get failed", __func__);
 			complete_all(&hdr->curve_pq_task->hdr_curve_ready[hdr->pipe]);
 			goto jump_cmd;
 		}
 
-		if (!hdr->hist_pkts[ccfg->pipe]->dev) {
+		if (!hdr->clts || !hdr->hist_pkts[ccfg->pipe]->dev) {
+			cmdq_pkt_destroy(hdr->hist_pkts[ccfg->pipe]);
+			hdr->hist_pkts[ccfg->pipe] = NULL;
 			mml_pq_err("%s pkt dev get failed", __func__);
 			complete_all(&hdr->curve_pq_task->hdr_curve_ready[hdr->pipe]);
 			goto jump_cmd;
@@ -1349,6 +1355,10 @@ static void hdr_curve_work(struct work_struct *work_item)
 	base = comp->base;
 	curve = hdr->gain_curve;
 	pkt = cmdq_pkt_create(hdr->clts);
+	if (IS_ERR_OR_NULL(pkt)) {
+		complete_all(&hdr->curve_pq_task->hdr_curve_ready[hdr->pipe]);
+		return;
+	}
 	base_pa = comp->base_pa;
 	gpr = hdr->data->gpr[hdr->pipe];
 
@@ -1456,16 +1466,41 @@ static void hdr_ir_histogram_check(struct mml_comp_hdr *hdr)
 }
 
 
+static void hdr_hist_cleanup(struct mml_comp_hdr *hdr)
+{
+	struct mml_comp *comp = &hdr->comp;
+
+	if (hdr->data->rb_mode == RB_EOF_MODE) {
+		mml_clock_lock(hdr->mml);
+		call_hw_op(comp, clk_disable, hdr->dpc);
+		/* dpc exception flow off */
+		mml_msg_dpc("%s dpc exception flow off", __func__);
+		mml_dpc_exc_release(hdr->mml);
+		/* ccf power off */
+		call_hw_op(hdr->mmlsys_comp, pw_disable);
+		call_hw_op(hdr->mmlsys_comp, mminfra_pw_disable);
+		mml_clock_unlock(hdr->mml);
+		mml_lock_wake_lock(hdr->mml, false);
+	}
+
+	mml_pq_put_pq_task(hdr->pq_task);
+
+	mml_pq_hdr_flag_check(hdr->dual, hdr->out_idx);
+}
+
 static void hdr_histdone_cb(struct cmdq_cb_data data)
 {
 	struct cmdq_pkt *pkt = (struct cmdq_pkt *)data.data;
 	struct mml_comp_hdr *hdr = (struct mml_comp_hdr *)pkt->user_data;
-	struct mml_comp *comp = &hdr->comp;
 	u32 pipe;
 	u32 offset = 0;
 	u32 sum = 0;
 	u32 i = 0;
 
+	if (data.err) {
+		hdr_hist_cleanup(hdr);
+		return;
+	}
 
 	mml_pq_ir_log("%s jobid[%d] hdr->hist_pkts[0] = [%p] hdr->hist_pkts[1] = [%p]",
 		__func__, hdr->jobid, hdr->hist_pkts[0], hdr->hist_pkts[1]);
@@ -1534,22 +1569,7 @@ static void hdr_histdone_cb(struct cmdq_cb_data data)
 				hdr->hdr_hist[pipe]->va[57]);
 	}
 
-	if (hdr->data->rb_mode == RB_EOF_MODE) {
-		mml_clock_lock(hdr->mml);
-		call_hw_op(comp, clk_disable, hdr->dpc);
-		/* dpc exception flow off */
-		mml_msg_dpc("%s dpc exception flow off", __func__);
-		mml_dpc_exc_release(hdr->mml);
-		/* ccf power off */
-		call_hw_op(hdr->mmlsys_comp, pw_disable);
-		call_hw_op(hdr->mmlsys_comp, mminfra_pw_disable);
-		mml_clock_unlock(hdr->mml);
-		mml_lock_wake_lock(hdr->mml, false);
-	}
-
-	mml_pq_put_pq_task(hdr->pq_task);
-
-	mml_pq_hdr_flag_check(hdr->dual, hdr->out_idx);
+	hdr_hist_cleanup(hdr);
 
 
 	mml_pq_ir_log("%s end jobid[%d] pkt[%p] hdr[%p] pipe[%d] pa[%llx] va[%p]",
@@ -1567,6 +1587,7 @@ static void hdr_hist_work(struct work_struct *work_item)
 	struct mml_comp *comp = NULL;
 	struct cmdq_pkt *pkt = NULL;
 	struct cmdq_operand lop, rop;
+	int ret;
 
 	const u16 idx_counter = CMDQ_THR_SPR_IDX1;
 	const u16 idx_val = CMDQ_THR_SPR_IDX2;
@@ -1594,6 +1615,13 @@ static void hdr_hist_work(struct work_struct *work_item)
 	pkt = hdr->hist_pkts[pipe];
 	idx_out = hdr->data->cpr[hdr->pipe];
 
+	if (IS_ERR_OR_NULL(pkt) || !hdr->hdr_hist[pipe] || !hdr->hdr_hist[pipe]->va) {
+		mml_pq_err("%s job_id[%d] eng_id[%d] pipe[%d] pkt[%p] hdr_hist is null",
+			__func__, hdr->jobid, comp->id, pipe, pkt);
+		hdr_hist_cleanup(hdr);
+		return;
+	}
+
 	mml_pq_ir_log("%s jobid[%d] pkt[%p] hdr[%p] pipe[%d] pa[%llx] va[%p]",
 		__func__, hdr->jobid, pkt, hdr, pipe, hdr->hdr_hist[pipe]->pa,
 		hdr->hdr_hist[pipe]->va);
@@ -1604,13 +1632,6 @@ static void hdr_hist_work(struct work_struct *work_item)
 		pipe);
 
 	idx_out64 = CMDQ_CPR_TO_CPR64(idx_out);
-
-	if (unlikely(!hdr->hdr_hist[pipe])) {
-		mml_pq_err("%s job_id[%d] eng_id[%d] pipe[%d] pkt[%p] hdr_hist is null",
-			__func__, hdr->jobid, comp->id, pipe,
-			hdr->hist_pkts[pipe]);
-		return;
-	}
 
 	mutex_lock(&hdr->hist_cmd_lock);
 	if (hdr->hist_cmd_done) {
@@ -1713,7 +1734,12 @@ hdr_hist_cmd_done:
 	wait_for_completion(&hdr->pq_task->hdr_curve_ready[hdr->pipe]);
 
 	cmdq_pkt_refinalize(pkt);
-	cmdq_pkt_flush_threaded(pkt, hdr_histdone_cb, (void *)hdr->hist_pkts[pipe]);
+	ret = cmdq_pkt_flush_threaded(pkt, hdr_histdone_cb, pkt);
+	if (ret < 0) {
+		mml_pq_err("%s job %u flush failed %d", __func__, hdr->jobid, ret);
+		hdr_hist_cleanup(hdr);
+		return;
+	}
 
 	mml_pq_ir_log("%s job_id[%d] hist_pkts[%p %p] id[%d] buf_size[%zu] hist_cmd_done[%d]",
 		__func__, hdr->jobid,

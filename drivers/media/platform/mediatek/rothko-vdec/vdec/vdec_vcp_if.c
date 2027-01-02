@@ -9,6 +9,7 @@
 #include <linux/soc/mediatek/mtk_tinysys_ipi.h>
 #include <linux/mtk_vcu_controls.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <soc/mediatek/smi.h>
 #include <linux/sched.h>
 #include <linux/kthread.h>
@@ -118,7 +119,6 @@ static int vdec_vcp_ipi_send(struct vdec_inst *inst, void *msg, int len,
 	int ret, ipi_size;
 	unsigned long timeout = 0;
 	struct share_obj obj;
-	unsigned int suspend_block_cnt = 0;
 	struct mutex *msg_mutex;
 	unsigned int *msg_signaled;
 	wait_queue_head_t *msg_wq;
@@ -151,16 +151,17 @@ static int vdec_vcp_ipi_send(struct vdec_inst *inst, void *msg, int len,
 		vcodec_trace_end();
 
 		if (need_wait_suspend) {
-			while (inst->ctx->dev->is_codec_suspending == 1) {
+			unsigned long deadline = jiffies + msecs_to_jiffies(IPI_TIMEOUT_MS);
+
+			while (READ_ONCE(inst->ctx->dev->is_codec_suspending)) {
 				mutex_unlock(msg_mutex);
+				if (time_after_eq(jiffies, deadline)) {
+					mtk_vcodec_err(inst, "VDEC suspend wait timed out");
+					return -ETIMEDOUT;
+				}
 				if (has_lock_dvfs)
 					mutex_unlock(&inst->ctx->dev->dec_dvfs_mutex);
 
-				suspend_block_cnt++;
-				if (suspend_block_cnt > SUSPEND_TIMEOUT_CNT) {
-					mtk_v4l2_debug(0, "VDEC blocked by suspend\n");
-					suspend_block_cnt = 0;
-				}
 				usleep_range(10000, 20000);
 
 				if (has_lock_dvfs)
@@ -710,15 +711,32 @@ static int vcp_dec_ipi_handler(void *arg)
 			vdec_vcp_free_mq_node(dev, mq_node);
 			continue;
 		}
-		mutex_unlock(&dev->ctx_mutex);
 
 		if (vcu->abort || vcu->daemon_pid != get_vcp_generation()) {
+			mutex_unlock(&dev->ctx_mutex);
 			mtk_vcodec_err(vcu, " msg msg_id %X vcu abort %d %d\n",
 				msg->msg_id, vcu->daemon_pid, get_vcp_generation());
 			mutex_unlock(&ctx->ipi_use_lock);
 			vdec_vcp_free_mq_node(dev, mq_node);
 			continue;
 		}
+
+		/* Serialize AO power votes with STOP before dropping ctx_mutex. */
+		if (msg->status == VDEC_IPI_MSG_STATUS_OK && msg->payload) {
+			if (msg->msg_id == VCU_IPIMSG_DEC_LOCK_CORE) {
+				mtk_vcodec_dec_pw_on(&dev->pm);
+				dev->dec_ao_pw_cnt++;
+			} else if (msg->msg_id == VCU_IPIMSG_DEC_UNLOCK_CORE) {
+				if (dev->dec_ao_pw_cnt) {
+					dev->dec_ao_pw_cnt--;
+					mtk_vcodec_dec_pw_off(&dev->pm);
+				} else {
+					mtk_vcodec_err(vcu, "unmatched AO power unlock");
+				}
+			}
+		}
+		mutex_unlock(&dev->ctx_mutex);
+
 		mtk_v4l2_debug(2, "[%d] pop msg_id %X ml_cnt %d, vcu %lx, status %d", vcu->ctx->id,
 			msg->msg_id, atomic_read(&dev->mq.cnt), (unsigned long)vcu, msg->status);
 
@@ -803,10 +821,7 @@ return_vdec_ipi_ack:
 				vdec_vcp_ipi_send(inst, msg, sizeof(*msg), true, false, false);
 				break;
 			case VCU_IPIMSG_DEC_LOCK_CORE:
-				if (msg->payload) {
-					mtk_vcodec_dec_pw_on(&vcu->ctx->dev->pm);
-					dev->dec_ao_pw_cnt++;
-				} else {
+				if (!msg->payload) {
 					get_dvfs_data(vcu->ctx->dev, msg->no_need_put);
 					vdec_decode_prepare(vcu->ctx, MTK_VDEC_CORE);
 					atomic_set(&dev->dec_hw_active[MTK_VDEC_CORE], 1);
@@ -815,10 +830,7 @@ return_vdec_ipi_ack:
 				vdec_vcp_ipi_send(inst, msg, sizeof(*msg), true, false, false);
 				break;
 			case VCU_IPIMSG_DEC_UNLOCK_CORE:
-				if (msg->payload) {
-					dev->dec_ao_pw_cnt--;
-					mtk_vcodec_dec_pw_off(&vcu->ctx->dev->pm);
-				} else {
+				if (!msg->payload) {
 					get_dvfs_data(vcu->ctx->dev, msg->no_need_put);
 					atomic_set(&dev->dec_hw_active[MTK_VDEC_CORE], 0);
 					vdec_decode_unprepare(vcu->ctx, MTK_VDEC_CORE);
@@ -980,6 +992,25 @@ static struct mtk_vcodec_ctx *get_valid_ctx(struct mtk_vcodec_dev *dev)
 	return NULL;
 }
 
+static void vdec_vcp_set_suspending(struct mtk_vcodec_dev *dev, bool suspending)
+{
+	struct vcodec_inst *inst;
+
+	mutex_lock(&dev->dec_dvfs_mutex);
+	WRITE_ONCE(dev->is_codec_suspending, suspending);
+	inst = list_first_entry_or_null(&dev->vdec_dvfs_inst, struct vcodec_inst, list);
+	if (inst) {
+		if (suspending)
+			mtk_vcodec_alive_checker_deinit(inst->ctx, true);
+		else
+			mtk_vcodec_alive_checker_init(inst->ctx, true);
+	}
+	mutex_unlock(&dev->dec_dvfs_mutex);
+
+	if (suspending && dev->check_alive_workqueue)
+		flush_workqueue(dev->check_alive_workqueue);
+}
+
 static int vcp_vdec_notify_callback(struct notifier_block *this,
 	unsigned long event, void *ptr)
 {
@@ -1007,6 +1038,7 @@ static int vcp_vdec_notify_callback(struct notifier_block *this,
 			}
 		}
 
+		mutex_lock(&dev->ctx_mutex);
 		lat_ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_LAT);
 		core_ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_CORE);
 		mtk_v4l2_debug(0, "dec power before VCP_EVENT_STOP: LAT %d (ctx %d)(clk ref %d), CORE %d (ctx %d)(clk red %d), ao %d, ref %d\n",
@@ -1016,7 +1048,6 @@ static int vcp_vdec_notify_callback(struct notifier_block *this,
 			atomic_read(&dev->dec_clk_ref_cnt[MTK_VDEC_CORE]),
 			dev->dec_ao_pw_cnt, atomic_read(&dev->dec_larb_ref_cnt));
 
-		mutex_lock(&dev->ctx_mutex);
 		// release all ctx ipi
 		list_for_each_safe(p, q, &dev->ctx_list) {
 			ctx = list_entry(p, struct mtk_vcodec_ctx, list);
@@ -1040,7 +1071,6 @@ static int vcp_vdec_notify_callback(struct notifier_block *this,
 			if (ctx != NULL && !mtk_vcodec_is_state(ctx, MTK_STATE_ABORT))
 				mtk_vdec_error_handle(ctx, "STOP");
 		}
-		mutex_unlock(&dev->ctx_mutex);
 		while (dev->dec_ao_pw_cnt > 0) {
 			dev->dec_ao_pw_cnt--;
 			mtk_vcodec_dec_pw_off(&dev->pm);
@@ -1055,12 +1085,11 @@ static int vcp_vdec_notify_callback(struct notifier_block *this,
 				atomic_read(&dev->dec_clk_ref_cnt[MTK_VDEC_CORE]),
 				dev->dec_ao_pw_cnt, atomic_read(&dev->dec_larb_ref_cnt));
 		}
+		mutex_unlock(&dev->ctx_mutex);
 		dev->codec_stop_done = true;
 		break;
 	case VCP_EVENT_SUSPEND:
-		mutex_lock(&dev->dec_dvfs_mutex);
-		dev->is_codec_suspending = 1;
-		mutex_unlock(&dev->dec_dvfs_mutex);
+		vdec_vcp_set_suspending(dev, true);
 
 		// check no more ipi in progress
 		mutex_lock(&dev->ipi_mutex);
@@ -1070,7 +1099,6 @@ static int vcp_vdec_notify_callback(struct notifier_block *this,
 
 		// send backup ipi to vcp by one of any instances
 		mutex_lock(&dev->ctx_mutex);
-		mtk_vcodec_alive_checker_suspend(dev);
 		ctx = get_valid_ctx(dev);
 		mutex_unlock(&dev->ctx_mutex);
 
@@ -1114,7 +1142,6 @@ static int vcp_vdec_notify_callback(struct notifier_block *this,
 	case VCP_EVENT_RESUME:
 		mutex_lock(&dev->ctx_mutex);
 		ctx = get_valid_ctx(dev);
-		mtk_vcodec_alive_checker_resume(dev);
 		mutex_unlock(&dev->ctx_mutex);
 
 		if (ctx) {
@@ -1133,7 +1160,7 @@ static int vcp_vdec_notify_callback(struct notifier_block *this,
 		}
 		dev->backup_ctx_id = -1;
 
-		dev->is_codec_suspending = 0;
+		vdec_vcp_set_suspending(dev, false);
 	break;
 	}
 	return NOTIFY_DONE;

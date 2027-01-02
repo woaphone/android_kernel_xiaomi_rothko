@@ -357,8 +357,8 @@ static inline int check_vds(struct tipc_virtio_dev *vds)
 	return -ENODEV;
 }
 
-static struct tipc_msg_buf *vds_get_txbuf(struct tipc_virtio_dev *vds,
-					  long timeout)
+static struct tipc_msg_buf *vds_get_txbuf_until(struct tipc_virtio_dev *vds,
+					       unsigned long deadline, bool nonblock)
 {
 	struct tipc_msg_buf *mb;
 	int ret;
@@ -372,15 +372,14 @@ static struct tipc_msg_buf *vds_get_txbuf(struct tipc_virtio_dev *vds,
 
 	mb = _vds_get_txbuf(vds);
 
-	if ((PTR_ERR(mb) == -EAGAIN) && timeout) {
+	if (PTR_ERR(mb) == -EAGAIN && !nonblock) {
 		DEFINE_WAIT_FUNC(wait, woken_wake_function);
 
-		timeout = msecs_to_jiffies(timeout);
 		add_wait_queue(&vds->sendq, &wait);
 		for (;;) {
-			timeout = wait_woken(&wait, TASK_INTERRUPTIBLE,
-					     timeout);
-			if (!timeout) {
+			long left = deadline - jiffies;
+
+			if (left <= 0 || !wait_woken(&wait, TASK_INTERRUPTIBLE, left)) {
 				mb = ERR_PTR(-ETIMEDOUT);
 				break;
 			}
@@ -407,6 +406,11 @@ static struct tipc_msg_buf *vds_get_txbuf(struct tipc_virtio_dev *vds,
 	mb_put_data(mb, sizeof(struct tipc_msg_hdr));
 
 	return mb;
+}
+
+static struct tipc_msg_buf *vds_get_txbuf(struct tipc_virtio_dev *vds, long timeout)
+{
+	return vds_get_txbuf_until(vds, jiffies + msecs_to_jiffies(timeout), !timeout);
 }
 
 /* always return a valid cpu number */
@@ -1461,9 +1465,10 @@ int tipc_k_disconnect(struct tipc_k_handle *h)
 }
 EXPORT_SYMBOL(tipc_k_disconnect);
 
-ssize_t tipc_k_read(struct tipc_k_handle *h, void *buf, size_t buf_len,
-		    unsigned int flags)
+static ssize_t tipc_k_read_until(struct tipc_k_handle *h, void *buf, size_t buf_len,
+				 unsigned int flags, unsigned long deadline)
 {
+	long timeout;
 	ssize_t ret;
 	size_t data_len;
 	struct tipc_msg_buf *mb;
@@ -1489,12 +1494,22 @@ ssize_t tipc_k_read(struct tipc_k_handle *h, void *buf, size_t buf_len,
 		if (flags & O_NONBLOCK)
 			return -EAGAIN;
 
-		if (wait_event_interruptible(dn->readq, _got_rx(dn)))
-			return -ERESTARTSYS;
+		timeout = deadline - jiffies;
+		if (timeout <= 0)
+			return -ETIMEDOUT;
+		timeout = wait_event_interruptible_timeout(dn->readq, _got_rx(dn), timeout);
+		if (timeout < 0)
+			return timeout;
+		if (!timeout)
+			return -ETIMEDOUT;
 
 		mutex_lock(&dn->lock);
 	}
 
+	if (time_after_eq(jiffies, deadline)) {
+		ret = -ETIMEDOUT;
+		goto out;
+	}
 	mb = list_first_entry(&dn->rx_msg_queue, struct tipc_msg_buf, node);
 
 	data_len = mb_avail_data(mb);
@@ -1513,18 +1528,20 @@ out:
 	mutex_unlock(&dn->lock);
 	return ret;
 }
+
+ssize_t tipc_k_read(struct tipc_k_handle *h, void *buf, size_t buf_len,
+		    unsigned int flags)
+{
+	return tipc_k_read_until(h, buf, buf_len, flags, jiffies + msecs_to_jiffies(REPLY_TIMEOUT));
+}
 EXPORT_SYMBOL(tipc_k_read);
 
-ssize_t tipc_k_write(struct tipc_k_handle *h, void *buf, size_t len,
-		     unsigned int flags)
+static ssize_t tipc_k_write_until(struct tipc_k_handle *h, void *buf, size_t len,
+				  unsigned int flags, unsigned long deadline)
 {
 	ssize_t ret;
-	long timeout = TXBUF_TIMEOUT;
 	struct tipc_msg_buf *txbuf = NULL;
 	struct tipc_dn_chan *dn = (struct tipc_dn_chan *)h->dn;
-
-	if (flags & O_NONBLOCK)
-		timeout = 0;
 
 	/* sanity check */
 	if (unlikely(!virt_addr_valid(dn))) {
@@ -1537,10 +1554,14 @@ ssize_t tipc_k_write(struct tipc_k_handle *h, void *buf, size_t len,
 		return -EFAULT;
 	}
 
-	txbuf = tipc_chan_get_txbuf_timeout(dn->chan, timeout);
+	txbuf = vds_get_txbuf_until(dn->chan->vds, deadline, flags & O_NONBLOCK);
 	if (IS_ERR(txbuf))
 		return PTR_ERR(txbuf);
 
+	if (time_after_eq(jiffies, deadline)) {
+		ret = -ETIMEDOUT;
+		goto err_out;
+	}
 	/* check available space */
 	if (len > mb_avail_space(txbuf)) {
 		ret = -EMSGSIZE;
@@ -1563,7 +1584,32 @@ err_out:
 	tipc_chan_put_txbuf(dn->chan, txbuf);
 	return ret;
 }
+
+ssize_t tipc_k_write(struct tipc_k_handle *h, void *buf, size_t len,
+		     unsigned int flags)
+{
+	return tipc_k_write_until(h, buf, len, flags, jiffies + msecs_to_jiffies(TXBUF_TIMEOUT));
+}
 EXPORT_SYMBOL(tipc_k_write);
+
+ssize_t tipc_k_xfer_until(struct tipc_k_handle *h, void *buf, size_t len,
+			 bool write, unsigned long *deadline);
+
+/* Tighten the caller's per-operation deadline once, including signal retries. */
+ssize_t tipc_k_xfer_until(struct tipc_k_handle *h, void *buf, size_t len,
+			 bool write, unsigned long *deadline)
+{
+	unsigned long limit = jiffies + msecs_to_jiffies(write ? TXBUF_TIMEOUT : REPLY_TIMEOUT);
+
+	if (time_before(limit, *deadline))
+		*deadline = limit;
+	if (time_after_eq(jiffies, *deadline))
+		return -ETIMEDOUT;
+	if (write)
+		return tipc_k_write_until(h, buf, len, O_RDWR, *deadline);
+	return tipc_k_read_until(h, buf, len, O_RDWR, *deadline);
+}
+EXPORT_SYMBOL(tipc_k_xfer_until);
 
 static void chan_trigger_event(struct tipc_chan *chan, int event)
 {
@@ -1697,6 +1743,7 @@ static void _go_online(struct tipc_virtio_dev *vds)
 static void _go_offline(struct tipc_virtio_dev *vds)
 {
 	struct tipc_chan *chan;
+	int id = 0;
 
 	/* change state to OFFLINE */
 	mutex_lock(&vds->lock);
@@ -1710,15 +1757,23 @@ static void _go_offline(struct tipc_virtio_dev *vds)
 	/* wakeup all waiters */
 	wake_up_interruptible_all(&vds->sendq);
 
-	/* shutdown all channels */
-	while ((chan = vds_lookup_channel(vds, TIPC_ANY_ADDR))) {
+	/* Keep the IDR's reference until the shutdown callback returns. */
+	mutex_lock(&vds->lock);
+	while ((chan = idr_get_next(&vds->addr_idr, &id))) {
+		idr_remove(&vds->addr_idr, id);
+		chan->local = 0;
+		mutex_unlock(&vds->lock);
+
 		mutex_lock(&chan->lock);
 		chan->state = TIPC_STALE;
 		chan->remote = 0;
 		chan_trigger_event(chan, TIPC_CHANNEL_SHUTDOWN);
 		mutex_unlock(&chan->lock);
 		kref_put(&chan->refcount, _free_chan);
+
+		mutex_lock(&vds->lock);
 	}
+	mutex_unlock(&vds->lock);
 
 	/* shutdown device node */
 	destroy_cdev_node(vds, &vds->cdev_node);

@@ -8,7 +8,9 @@
 #include <linux/kobject.h>
 #include <linux/limits.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_opp.h>
 #include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
@@ -24,8 +26,11 @@
 
 struct mtk_dvfsrc_devfreq {
 	struct devfreq_dev_profile profile;
+	struct devfreq *df;
 	unsigned long rates[DVFSRC_DDR_MAX_GEARS];
 	unsigned int num_gears;
+	unsigned int requested_gear;
+	bool suspended;
 };
 
 static int mtk_ddr_get_cur_freq(struct device *dev, unsigned long *freq)
@@ -40,6 +45,11 @@ static int mtk_ddr_target(struct device *dev, unsigned long *freq, u32 flags)
 	struct mtk_dvfsrc_devfreq *ddr = dev_get_drvdata(dev);
 	struct dev_pm_opp *opp;
 	unsigned int gear;
+	int ret;
+
+	/* devfreq holds df->lock across target and the resulting state update. */
+	if (ddr->suspended)
+		return -EBUSY;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
@@ -47,9 +57,12 @@ static int mtk_ddr_target(struct device *dev, unsigned long *freq, u32 flags)
 	dev_pm_opp_put(opp);
 
 	for (gear = 0; gear < ddr->num_gears; gear++) {
-		if (ddr->rates[gear] == *freq)
-			return mtk_dvfsrc_send_request(dev->parent,
-						      MTK_DVFSRC_CMD_DRAM_GEAR, gear);
+		if (ddr->rates[gear] != *freq)
+			continue;
+		ret = mtk_dvfsrc_send_request(dev->parent, MTK_DVFSRC_CMD_DRAM_GEAR, gear);
+		if (!ret)
+			ddr->requested_gear = gear;
+		return ret;
 	}
 	return -EINVAL;
 }
@@ -129,7 +142,6 @@ static int mtk_ddr_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_dvfsrc_devfreq *ddr;
-	struct devfreq *df;
 	int ret;
 
 	{
@@ -161,9 +173,9 @@ static int mtk_ddr_probe(struct platform_device *pdev)
 	ddr->profile.target = mtk_ddr_target;
 	ddr->profile.get_cur_freq = mtk_ddr_get_cur_freq;
 	ddr->profile.initial_freq = ddr->rates[0];
-	df = devm_devfreq_add_device(dev, &ddr->profile, DEVFREQ_GOV_USERSPACE, NULL);
-	if (IS_ERR(df))
-		return dev_err_probe(dev, PTR_ERR(df), "cannot register DDR devfreq\n");
+	ddr->df = devm_devfreq_add_device(dev, &ddr->profile, DEVFREQ_GOV_USERSPACE, NULL);
+	if (IS_ERR(ddr->df))
+		return dev_err_probe(dev, PTR_ERR(ddr->df), "cannot register DDR devfreq\n");
 
 	ret = mtk_ddr_register_monitor(dev);
 	if (ret)
@@ -175,10 +187,36 @@ static int mtk_ddr_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int mtk_ddr_suspend(struct device *dev)
+{
+	struct mtk_dvfsrc_devfreq *ddr = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&ddr->df->lock);
+	ret = mtk_dvfsrc_send_request(dev->parent, MTK_DVFSRC_CMD_DRAM_GEAR, 0);
+	if (!ret)
+		ddr->suspended = true;
+	return ret;
+}
+
+static int mtk_ddr_resume(struct device *dev)
+{
+	struct mtk_dvfsrc_devfreq *ddr = dev_get_drvdata(dev);
+
+	guard(mutex)(&ddr->df->lock);
+	ddr->suspended = false;
+	/* Restore our minimum vote, independent of other users' DRAM rates. */
+	return mtk_dvfsrc_send_request(dev->parent, MTK_DVFSRC_CMD_DRAM_GEAR,
+				      ddr->requested_gear);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_ddr_pm_ops, mtk_ddr_suspend, mtk_ddr_resume);
+
 static struct platform_driver mtk_ddr_driver = {
 	.probe = mtk_ddr_probe,
 	.driver = {
 		.name = "mtk-dvfsrc-devfreq",
+		.pm = pm_sleep_ptr(&mtk_ddr_pm_ops),
 	},
 };
 module_platform_driver(mtk_ddr_driver);

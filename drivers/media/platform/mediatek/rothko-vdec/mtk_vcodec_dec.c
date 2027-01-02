@@ -1305,24 +1305,30 @@ static struct dma_gen_buf *create_general_buffer_info(struct mtk_vcodec_ctx *ctx
 		return NULL;
 	}
 
-	dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+	if (ret) {
+		mtk_v4l2_err("begin CPU access fail ret %d", ret);
+		goto put_buf;
+	}
 	ret = dma_buf_vmap_unlocked(dmabuf, &map);
-	va = ret ? NULL : map.vaddr;
+	if (ret || iosys_map_is_null(&map)) {
+		mtk_v4l2_err("vmap fail ret %d", ret);
+		goto end_cpu_access;
+	}
+	/* The general buffer stores a normal CPU address for later use. */
+	if (map.is_iomem)
+		goto vunmap;
+	va = map.vaddr;
 
 	buf_att = dma_buf_attach(dmabuf, ctx->general_dev);
 	if (IS_ERR_OR_NULL(buf_att)) {
 		mtk_v4l2_err("attach fail ret %ld", PTR_ERR(buf_att));
-		dma_buf_vunmap_unlocked(dmabuf, &map);
-		dma_buf_put(dmabuf);
-		return NULL;
+		goto vunmap;
 	}
 	sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_BIDIRECTIONAL);
 	if (IS_ERR_OR_NULL(sgt)) {
 		mtk_v4l2_err("map attachment fail ret %ld", PTR_ERR(sgt));
-		dma_buf_detach(dmabuf, buf_att);
-		dma_buf_vunmap_unlocked(dmabuf, &map);
-		dma_buf_put(dmabuf);
-		return NULL;
+		goto detach;
 	}
 	dma_general_addr  = sg_dma_address(sgt->sgl);
 
@@ -1337,18 +1343,21 @@ static struct dma_gen_buf *create_general_buffer_info(struct mtk_vcodec_ctx *ctx
 			gen_buf_info->sgt = sgt;
 			mtk_v4l2_debug(4, "save general buf va %p dmabuf %p addr:%llx at %d",
 				va, dmabuf, (u64)dma_general_addr, i);
-			break;
+			return gen_buf_info;
 		}
 	}
-	if (gen_buf_info == NULL) {
-		mtk_v4l2_err("dma_buf_list is overflow!");
-		dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_BIDIRECTIONAL);
-		dma_buf_detach(dmabuf, buf_att);
-		dma_buf_vunmap_unlocked(dmabuf, &map);
-		dma_buf_put(dmabuf);
-	}
 
-	return gen_buf_info;
+	mtk_v4l2_err("dma_buf_list is overflow!");
+	dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_BIDIRECTIONAL);
+detach:
+	dma_buf_detach(dmabuf, buf_att);
+vunmap:
+	dma_buf_vunmap_unlocked(dmabuf, &map);
+end_cpu_access:
+	dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+put_buf:
+	dma_buf_put(dmabuf);
+	return NULL;
 }
 
 static struct dma_gen_buf *get_general_buffer_info(struct mtk_vcodec_ctx *ctx,
@@ -1381,12 +1390,14 @@ static void release_general_buffer_info(struct dma_gen_buf *gen_buf_info)
 	mtk_v4l2_debug(8, "dma_buf_put general_buf %p, dmabuf:%p, dma_addr:%llx",
 		gen_buf_info->va, gen_buf_info->dmabuf, (u64)gen_buf_info->dma_general_addr);
 
-	iosys_map_set_vaddr(&map, gen_buf_info->va);
 	dmabuf = gen_buf_info->dmabuf;
 
 	dma_buf_unmap_attachment_unlocked(gen_buf_info->buf_att, gen_buf_info->sgt, DMA_BIDIRECTIONAL);
 	dma_buf_detach(dmabuf, gen_buf_info->buf_att);
-	dma_buf_vunmap_unlocked(dmabuf, &map);
+	if (gen_buf_info->va) {
+		iosys_map_set_vaddr(&map, gen_buf_info->va);
+		dma_buf_vunmap_unlocked(dmabuf, &map);
+	}
 	dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 	dma_buf_put(dmabuf);
 
@@ -2520,6 +2531,16 @@ void mtk_vdec_check_alive_work(struct work_struct *ws)
 		kfree(caws);
 		mtk_v4l2_debug(0, "[VDVFS] %s [%d] is active/update_params now", __func__, ctx->id);
 	} else { // timer trigger case
+		struct dvfs_params *params = &dev->vdec_dvfs_params;
+
+		/* A stop and restart can overtake an already queued check. */
+		if (!params->has_timer || timer_pending(&params->vdec_active_checker)) {
+			mutex_unlock(&dev->dec_dvfs_mutex);
+			return;
+		}
+		mod_timer(&params->vdec_active_checker,
+			  jiffies + msecs_to_jiffies(MTK_VDEC_CHECK_ACTIVE_INTERVAL));
+
 		list_for_each(item, &dev->vdec_dvfs_inst) {
 			inst = list_entry(item, struct vcodec_inst, list);
 			ctx = inst->ctx;
@@ -4223,6 +4244,7 @@ static int vb2ops_vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 			mtk_vdec_dvfs_begin_inst(ctx);
 		}
 		mtk_vdec_pmqos_begin_inst(ctx);
+		mtk_vcodec_alive_checker_init(ctx, list_is_singular(&ctx->dev->vdec_dvfs_inst));
 		mutex_unlock(&ctx->dev->dec_dvfs_mutex);
 		vcodec_trace_end();
 
@@ -4388,6 +4410,7 @@ static void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 		mtk_vdec_dvfs_end_inst(ctx);
 	}
 	mtk_vdec_pmqos_end_inst(ctx);
+	mtk_vcodec_alive_checker_deinit(ctx, list_empty(&ctx->dev->vdec_dvfs_inst));
 	mutex_unlock(&ctx->dev->dec_dvfs_mutex);
 	vcodec_trace_end();
 

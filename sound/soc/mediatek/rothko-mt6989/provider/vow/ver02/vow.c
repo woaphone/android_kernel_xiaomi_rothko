@@ -85,6 +85,7 @@ static bool dual_ch_transfer;
  ****************************************************************************/
 static void vow_service_getVoiceData(void);
 static void vow_service_getDumpData(void);
+static void vow_stop_recording_and_dump(void);
 static void vow_ipi_reg_ok(short uuid,
 			   int confidence_lv,
 			   unsigned int extradata_len,
@@ -102,6 +103,8 @@ static DEFINE_MUTEX(vow_payloaddump_mutex);
 static DEFINE_MUTEX(vow_vmalloc_lock);
 static DEFINE_MUTEX(vow_extradata_mutex);
 static DEFINE_MUTEX(vow_sendspkmdl_mutex);
+static DEFINE_MUTEX(vow_session_lock);
+static unsigned int vow_open_count;
 
 /*****************************************************************************
  * VOW SERVICES
@@ -658,7 +661,6 @@ static void vow_service_Init(void)
 		vowserv.bypass_enter_phase3 = false;
 		vowserv.enter_phase3_cnt = 0;
 		vowserv.scp_recovering = false;
-		vowserv.vow_recovering = false;
 		vowserv.mcps_flag = false;
 		vowserv.virtual_input = false;
 		spin_lock(&vowdrv_lock);
@@ -1787,6 +1789,8 @@ static void vow_service_ReadDumpData(void)
 						 msecs_to_jiffies(100));
 
 	if (DumpData_Wait_Queue_flag == 1) {
+		guard(mutex)(&vow_session_lock);
+
 		DumpData_Wait_Queue_flag = 0;
 		if ((VowDrv_GetHWStatus() == VOW_PWR_OFF) ||
 		    (vowserv.dump_pcm_flag == false)) {
@@ -1893,7 +1897,9 @@ static void vow_service_reset(void)
 	bool need_disable_vow = false;
 	bool ret = false;
 
+	guard(mutex)(&vow_session_lock);
 	VOWDRV_DEBUG("+%s()\n", __func__);
+	vow_stop_recording_and_dump();
 	vowserv.scp_command_flag = false;
 	vowserv.tx_keyword_start = false;
 	vowserv.provider_type = 0;
@@ -2008,6 +2014,18 @@ static int vow_pcm_dump_set(bool enable)
 	VOWDRV_DEBUG("%s = %d, %d\n", __func__,
 		     vowserv.dump_pcm_flag,
 		     (unsigned int)enable);
+	if (vowserv.dump_pcm_flag == enable)
+		return 0;
+
+	if (!enable) {
+		vowserv.dump_pcm_flag = false;
+		vow_pcm_dump_notify(false);
+		vow_service_getDumpData();
+		vow_service_FreeKernelDumpBuffer();
+		__pm_relax(vow_dump_suspend_lock);
+		return 0;
+	}
+
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
 	vow_dump_info[DUMP_BARGEIN].vir_addr =
 	    (char *)(scp_get_reserve_mem_virt(VOW_BARGEIN_MEM_ID))
@@ -2052,23 +2070,40 @@ static int vow_pcm_dump_set(bool enable)
 #endif
 	VOWDRV_DEBUG("%s(), pcm set finish\n", __func__);
 
-	if ((vowserv.dump_pcm_flag == false) && (enable == true)) {
-		vowserv.dump_pcm_flag = true;
-		vow_service_AllocKernelDumpBuffer();
-		vow_pcm_dump_notify(true);
-		/* Let AP will not suspend */
-		__pm_stay_awake(vow_dump_suspend_lock);
-	} else if ((vowserv.dump_pcm_flag == true) && (enable == false)) {
-		vowserv.dump_pcm_flag = false;
-		vow_pcm_dump_notify(false);
-		vow_service_FreeKernelDumpBuffer();
-		/* Let AP will suspend */
-		__pm_relax(vow_dump_suspend_lock);
-	}
+	vowserv.dump_pcm_flag = true;
+	vow_service_AllocKernelDumpBuffer();
+	vow_pcm_dump_notify(true);
+	__pm_stay_awake(vow_dump_suspend_lock);
 #else
 	VOWDRV_DEBUG("%s(), vow: SCP no support\n\r", __func__);
 #endif  /* #if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT) */
 	return 0;
+}
+
+static void vow_stop_recording(bool wake_screen)
+{
+	lockdep_assert_held(&vow_session_lock);
+	if (vowserv.recording_flag) {
+		vowserv.recording_flag = false;
+		vowserv.firstRead = false;
+		VowDrv_SetFlag(VOW_FLAG_DEBUG, false);
+		vow_service_getVoiceData();
+#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+		vow_deregister_feature(VOW_DUMP_FEATURE_ID);
+#endif
+	}
+	if (vowserv.suspend_lock) {
+		vowserv.suspend_lock = false;
+		__pm_relax(vow_suspend_lock);
+		if (wake_screen)
+			__pm_wakeup_event(vow_suspend_lock, jiffies_to_msecs(HZ));
+	}
+}
+
+static void vow_stop_recording_and_dump(void)
+{
+	vow_stop_recording(false);
+	vow_pcm_dump_set(false);
 }
 
 /*****************************************************************************
@@ -2485,8 +2520,8 @@ DEVICE_ATTR(vow_SetBargeIn,
 
 static bool VowDrv_SetBargeIn(unsigned int set, unsigned int irq_id)
 {
-	int ipi_ret;
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+	int ipi_ret;
 	unsigned int vow_ipi_buf[1];
 
 	if (irq_id >= VOW_BARGEIN_IRQ_MAX_NUM) {
@@ -2503,20 +2538,19 @@ static bool VowDrv_SetBargeIn(unsigned int set, unsigned int irq_id)
 				   1,
 				   &vow_ipi_buf[0],
 				   VOW_IPI_NEED_ACK);
-		if ((ipi_ret == IPI_SCP_DIE) ||
-		    (ipi_ret == IPI_SCP_SEND_PASS) ||
-		    (ipi_ret == IPI_SCP_RECOVERING))
-			vowserv.bargein_enable = true;
+		if (ipi_ret != IPI_SCP_SEND_PASS) {
+			vow_deregister_feature(VOW_BARGEIN_FEATURE_ID);
+			return false;
+		}
+		vowserv.bargein_enable = true;
 	} else if (set == 0) {
 		ipi_ret = vow_ipi_send(IPIMSG_VOW_SET_BARGEIN_OFF,
 				   1,
 				   &vow_ipi_buf[0],
 				   VOW_IPI_NEED_ACK);
 		vow_deregister_feature(VOW_BARGEIN_FEATURE_ID);
-		if ((ipi_ret == IPI_SCP_DIE) ||
-		    (ipi_ret == IPI_SCP_SEND_PASS) ||
-		    (ipi_ret == IPI_SCP_RECOVERING))
-			vowserv.bargein_enable = false;
+		vowserv.bargein_enable = false;
+		return ipi_ret == IPI_SCP_SEND_PASS;
 	} else {
 		VOWDRV_DEBUG("Adb comment error\n\r");
 	}
@@ -2759,21 +2793,17 @@ static int VowDrv_QueryVowEINTStatus(void)
 
 static int VowDrv_open(struct inode *inode, struct file *fp)
 {
-	VOWDRV_DEBUG("%s() do nothing\n", __func__);
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
-	// no print in user load
-	VOWDRV_DEBUG("%s() do nothing inode:%p, file:%p\n",
-		    __func__, inode, fp);
-#endif
+	guard(mutex)(&vow_session_lock);
+	vow_open_count++;
 	return 0;
 }
 
 static int VowDrv_release(struct inode *inode, struct file *fp)
 {
-	VOWDRV_DEBUG("%s(), enter\n", __func__);
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
-	VOWDRV_DEBUG("%s() inode:%p, file:%p\n", __func__, inode, fp);
-#endif
+	/* .release runs once per open file, even when descriptors are shared. */
+	guard(mutex)(&vow_session_lock);
+	if (--vow_open_count == 0)
+		vow_stop_recording_and_dump();
 
 	if (!(fp->f_mode & FMODE_WRITE || fp->f_mode & FMODE_READ))
 		return -ENODEV;
@@ -2783,17 +2813,16 @@ static int VowDrv_release(struct inode *inode, struct file *fp)
 static long VowDrv_ioctl(struct file *fp, unsigned int cmd, unsigned long arg_data)
 {
 	int ret = 0;
-	int timeout = 0;
+	long timeout;
 	char ioctl_type[50] = {0};
 	unsigned long arg = 0;
 	struct vow_ioctl_arg_info_t arg_info;
 
-	timeout = 0;
-	while (vowserv.vow_recovering) {
-		msleep(VOW_WAITCHECK_INTERVAL_MS);
-		timeout++;
-		VOW_ASSERT(timeout != VOW_RECOVERY_WAIT);
-	}
+	timeout = wait_event_interruptible_timeout(ScpRecover_Wait_Queue,
+			!READ_ONCE(vowserv.vow_recovering),
+			msecs_to_jiffies(VOW_WAITCHECK_INTERVAL_MS * VOW_RECOVERY_WAIT));
+	if (timeout <= 0)
+		return timeout ?: -ETIMEDOUT;
 
 	if (copy_from_user((void *)(&arg_info), (const void __user *)(arg_data),
 			   sizeof(struct vow_ioctl_arg_info_t))) {
@@ -2817,19 +2846,19 @@ static long VowDrv_ioctl(struct file *fp, unsigned int cmd, unsigned long arg_da
 			VOWDRV_DEBUG("VOW_SET_CONTROL Reset");
 			vow_service_reset();
 			break;
-		case VOWControlCmd_EnableHotword:
+		case VOWControlCmd_EnableHotword: {
+			guard(mutex)(&vow_session_lock);
+
 			VOWDRV_DEBUG("VOW_SET_CONTROL EnableDebug");
 			mutex_lock(&vow_vmalloc_lock);
 			vowserv.kernel_voicedata_idx = 0;
 			mutex_unlock(&vow_vmalloc_lock);
+#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+			if (!vowserv.recording_flag)
+				vow_register_feature(VOW_DUMP_FEATURE_ID);
+#endif
 			vowserv.recording_flag = true;
 			vowserv.firstRead = true;
-			/*VowDrv_SetFlag(VOW_FLAG_DEBUG, true);*/
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
-			vow_register_feature(VOW_DUMP_FEATURE_ID);
-#else
-			VOWDRV_DEBUG("%s(), vow: SCP no support\n\r", __func__);
-#endif
 			if (vowserv.suspend_lock == 0) {
 				vowserv.suspend_lock = 1;
 				/* Let AP will not suspend */
@@ -2837,36 +2866,20 @@ static long VowDrv_ioctl(struct file *fp, unsigned int cmd, unsigned long arg_da
 				VOWDRV_DEBUG("==VOW DEBUG MODE START==\n");
 			}
 			break;
+		}
 		case VOWControlCmd_DisableHotword:
 			VOWDRV_DEBUG("VOW_SET_CONTROL DisableDebug");
-			VowDrv_SetFlag(VOW_FLAG_DEBUG, false);
-			vowserv.recording_flag = false;
-			/* force stop vow_service_ReadVoiceData() 20180906 */
-			vow_service_getVoiceData();
-			if (vowserv.suspend_lock == 1) {
-				vowserv.suspend_lock = 0;
-				/* Let AP will suspend */
-				__pm_relax(vow_suspend_lock);
-				/* lock 1sec for screen on */
-				VOWDRV_DEBUG("==VOW DEBUG MODE STOP==\n");
-				__pm_wakeup_event(vow_suspend_lock,
-						  jiffies_to_msecs(HZ));
-			}
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
-			vow_deregister_feature(VOW_DUMP_FEATURE_ID);
-#else
-			VOWDRV_DEBUG("%s(), vow: SCP no support\n\r", __func__);
-#endif
+			scoped_guard(mutex, &vow_session_lock)
+				vow_stop_recording(true);
 			break;
 		case VOWControlCmd_EnableSeamlessRecord:
 			VOWDRV_DEBUG("VOW_SET_CONTROL EnableSeamlessRecord");
 			VowDrv_SetFlag(VOW_FLAG_SEAMLESS, true);
 			break;
 		case VOWControlCmd_EnableDump:
-			vow_pcm_dump_set(true);
-			break;
 		case VOWControlCmd_DisableDump:
-			vow_pcm_dump_set(false);
+			scoped_guard(mutex, &vow_session_lock)
+				vow_pcm_dump_set(arg == VOWControlCmd_EnableDump);
 			break;
 		case VOWControlCmd_Mic_Single:
 			vowserv.vow_mic_number = 1;
@@ -2905,10 +2918,11 @@ static long VowDrv_ioctl(struct file *fp, unsigned int cmd, unsigned long arg_da
 			ret = -EFAULT;
 			break;
 		}
-		if ((vowserv.recording_flag == true)
-		    && (vowserv.firstRead == true)) {
-			vowserv.firstRead = false;
-			VowDrv_SetFlag(VOW_FLAG_DEBUG, true);
+		scoped_guard(mutex, &vow_session_lock) {
+			if (vowserv.recording_flag && vowserv.firstRead) {
+				vowserv.firstRead = false;
+				VowDrv_SetFlag(VOW_FLAG_DEBUG, true);
+			}
 		}
 		vow_service_ReadVoiceData();
 		break;
@@ -2992,7 +3006,8 @@ static long VowDrv_ioctl(struct file *fp, unsigned int cmd, unsigned long arg_da
 		}
 		VowDrv_EnableHW(0);
 		VowDrv_ChangeStatus();
-		vow_service_Disable();
+		scoped_guard(mutex, &vow_session_lock)
+			vow_service_Disable();
 		VowDrv_SetProviderType((unsigned int)arg);
 		vow_service_getScpRecover();
 		pr_debug("-VOW_RECOG_DISABLE(0x%lx)-", arg);
@@ -3326,10 +3341,10 @@ static ssize_t VowDrv_read(struct file *fp,
 				VOWDRV_DEBUG("SCP->IPI:%d(ns),IPI->AP:%d(ns)\n",
 					     time_diff_scp_ipi,
 					     time_diff_ipi_read);
-				if (vowserv.suspend_lock == 0) {
-					/* lock 1sec for screen on */
-					__pm_wakeup_event(vow_suspend_lock,
-							  jiffies_to_msecs(HZ));
+				scoped_guard(mutex, &vow_session_lock) {
+					if (!vowserv.suspend_lock)
+						__pm_wakeup_event(vow_suspend_lock,
+								  jiffies_to_msecs(HZ));
 				}
 				vowserv.scp_command_flag = false;
 				if (vowserv.extradata_bytelen > 0)
@@ -3503,7 +3518,7 @@ bool vow_service_GetScpRecoverStatus(void)
 
 bool vow_service_GetVowRecoverStatus(void)
 {
-	return vowserv.vow_recovering;
+	return READ_ONCE(vowserv.vow_recovering);
 }
 
 /*****************************************************************************
@@ -3520,7 +3535,7 @@ static int vow_scp_recover_event(struct notifier_block *this,
 		int ipi_ret;
 		unsigned int vow_ipi_buf[2];
 
-		vowserv.vow_recovering = true;
+		WRITE_ONCE(vowserv.vow_recovering, true);
 		vowserv.scp_recovering = false;
 		VOWDRV_DEBUG("%s(), SCP_EVENT_READY\n", __func__);
 
@@ -3529,18 +3544,16 @@ static int vow_scp_recover_event(struct notifier_block *this,
 
 		if (!vow_check_scp_status()) {
 			VOWDRV_DEBUG("SCP is Off, don't recover VOW\n");
-			return NOTIFY_DONE;
+			goto recover_done;
 		}
 		if (vowserv.scp_recovering) {
-			vowserv.vow_recovering = false;
 			VOWDRV_DEBUG("fail: vow recover1\n");
-			break;
+			goto recover_done;
 		}
 		vow_service_Init();
 		if (vowserv.scp_recovering) {
-			vowserv.vow_recovering = false;
 			VOWDRV_DEBUG("fail: vow recover2\n");
-			break;
+			goto recover_done;
 		}
 		for (I = 0; I < MAX_VOW_SPEAKER_MODEL; I++) {
 			if (!vow_service_SendSpeakerModel(I, VOW_SET_MODEL))
@@ -3562,29 +3575,25 @@ static int vow_scp_recover_event(struct notifier_block *this,
 
 		/* if vow is not enable, then return */
 		if (VowDrv_GetHWStatus() != VOW_PWR_ON) {
-			vowserv.vow_recovering = false;
 			VOWDRV_DEBUG("fail: vow not enable\n");
-			break;
+			goto recover_done;
 		}
 		if (vowserv.scp_recovering) {
-			vowserv.vow_recovering = false;
 			VOWDRV_DEBUG("fail: vow recover3\n");
-			break;
+			goto recover_done;
 		}
 
-		/* pcm dump recover */
-		VOWDRV_DEBUG("recording_flag = %d, dump_pcm_flag = %d\n",
-				vowserv.recording_flag, vowserv.dump_pcm_flag);
-		if (vowserv.recording_flag == true)
-			VowDrv_SetFlag(VOW_FLAG_DEBUG, true);
-
-		if (vowserv.dump_pcm_flag == true)
-			vow_pcm_dump_notify(true);
+		/* Serialize recovery with reset and last close. */
+		scoped_guard(mutex, &vow_session_lock) {
+			if (vowserv.recording_flag)
+				VowDrv_SetFlag(VOW_FLAG_DEBUG, true);
+			if (vowserv.dump_pcm_flag)
+				vow_pcm_dump_notify(true);
+		}
 
 		if (vowserv.scp_recovering) {
-			vowserv.vow_recovering = false;
 			VOWDRV_DEBUG("fail: vow recover4\n");
-			break;
+			goto recover_done;
 		}
 
 		if (!VowDrv_SetProviderType(vowserv.provider_type))
@@ -3596,7 +3605,9 @@ static int vow_scp_recover_event(struct notifier_block *this,
 		if (!vow_service_Enable())
 			VOWDRV_DEBUG("fail: vow_service_Enable\n");
 
-		vowserv.vow_recovering = false;
+	recover_done:
+		WRITE_ONCE(vowserv.vow_recovering, false);
+		wake_up_interruptible_all(&ScpRecover_Wait_Queue);
 		break;
 	}
 	case SCP_EVENT_STOP:

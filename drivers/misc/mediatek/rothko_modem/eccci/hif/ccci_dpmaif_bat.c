@@ -990,7 +990,8 @@ void ccci_dpmaif_bat_stop(void)
 {
 	CCCI_NORMAL_LOG(0, TAG, "[%s] stop.\n", __func__);
 
-	ccci_dpmaif_bat_paused_thread();
+	if (atomic_read(&dpmaif_ctl->bat_paused_alloc) == BAT_ALLOC_NO_PAUSED)
+		ccci_dpmaif_bat_paused_thread();
 
 	ccci_dpmaif_bat_free();
 
@@ -1000,12 +1001,9 @@ void ccci_dpmaif_bat_stop(void)
 	atomic_set(&g_bat_alloc_thread_wakeup_cnt, 0);
 }
 
-static void dpmaif_bat_hw_init(void)
+static int dpmaif_bat_hw_init(void)
 {
-	//if ((!dpmaif_ctl->bat_skb) || (!dpmaif_ctl->bat_frg)) {
-	//	CCCI_ERROR_LOG(0, TAG, "[%s] bat_req or bat_frag is NULL.\n", __func__);
-	//	return;
-	//}
+	int ret;
 
 	if (g_dpmf_ver >= 3) {
 		ccci_drv3_dl_set_bat_bufsz(DPMAIF_HW_BAT_PKTBUF);
@@ -1025,7 +1023,9 @@ static void dpmaif_bat_hw_init(void)
 	ccci_drv_dl_set_bat_base_addr(dpmaif_ctl->bat_skb->bat_phy_addr);
 	ccci_drv_dl_set_bat_size(dpmaif_ctl->bat_skb->bat_cnt);
 	ccci_drv_dl_bat_en(false);
-	ccci_drv_dl_bat_init_done(false);
+	ret = ccci_drv_dl_bat_init_done(false);
+	if (ret)
+		return ret;
 
 	if (g_dpmf_ver >= 3) {
 		ccci_drv3_dl_set_ao_frg_bat_feature(true);
@@ -1045,17 +1045,21 @@ static void dpmaif_bat_hw_init(void)
 	ccci_drv_dl_set_bat_base_addr(dpmaif_ctl->bat_frg->bat_phy_addr);
 	ccci_drv_dl_set_bat_size(dpmaif_ctl->bat_frg->bat_cnt);
 	ccci_drv_dl_bat_en(false);
-	ccci_drv_dl_bat_init_done(true);
+	ret = ccci_drv_dl_bat_init_done(true);
+	if (ret)
+		return ret;
 
 	if (g_dpmf_ver >= 3)
 		ccci_drv3_dl_set_ao_chksum_en(true);
 	else  //version 1, 2
 		ccci_drv2_dl_set_ao_chksum_en(true);
+
+	return 0;
 }
 
 int ccci_dpmaif_bat_start(void)
 {
-	int ret = 0, skb_cnt, frg_cnt;
+	int ret, skb_cnt, frg_cnt;
 
 	CCCI_NORMAL_LOG(0, TAG, "[%s] start.\n", __func__);
 
@@ -1069,14 +1073,16 @@ int ccci_dpmaif_bat_start(void)
 		return -1;
 	}
 
-	dpmaif_bat_hw_init();
+	ret = dpmaif_bat_hw_init();
+	if (ret)
+		goto start_err;
 
 	skb_cnt = dpmaif_alloc_bat_req(0, NULL, 20);
 	if (skb_cnt <= MIN_SKB_ALLOC_CNT) {
 		CCCI_ERROR_LOG(-1, TAG,
 			"[%s] dpmaif_alloc_bat_req fail: %d\n",
 			__func__, skb_cnt);
-		ret = skb_cnt;
+		ret = skb_cnt < 0 ? skb_cnt : -ENOMEM;
 		goto start_err;
 	}
 
@@ -1085,23 +1091,26 @@ int ccci_dpmaif_bat_start(void)
 		CCCI_ERROR_LOG(-1, TAG,
 			"[%s] dpmaif_alloc_bat_frg fail: %d\n",
 			__func__, frg_cnt);
-		ret = frg_cnt;
+		ret = frg_cnt < 0 ? frg_cnt : -ENOMEM;
 		goto start_err;
 	}
 
-	if (ccci_drv_dl_add_frg_bat_cnt(frg_cnt))
+	ret = ccci_drv_dl_add_frg_bat_cnt(frg_cnt);
+	if (ret)
 		goto start_err;
 
-	if (ccci_drv_dl_add_bat_cnt(skb_cnt))
+	ret = ccci_drv_dl_add_bat_cnt(skb_cnt);
+	if (ret)
 		goto start_err;
 
-	if (ccci_drv_dl_all_frg_queue_en(true))
+	ret = ccci_drv_dl_all_frg_queue_en(true);
+	if (ret)
 		goto start_err;
 
-	if (ccci_drv_dl_all_queue_en(true))
+	ret = ccci_drv_dl_all_queue_en(true);
+	if (ret)
 		goto start_err;
 
-	atomic_set(&dpmaif_ctl->bat_paused_alloc, BAT_ALLOC_NO_PAUSED);
 	dpmaif_bat_start_thread();
 
 	return 0;

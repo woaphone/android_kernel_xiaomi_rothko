@@ -432,16 +432,16 @@ static void md_ccif_traffic_work_func(struct work_struct *work)
 err_exit1:
 	kfree(string);
 	kfree(string_temp);
-
-	mod_timer(&ccif_ctrl->traffic_monitor,
-		jiffies + CCIF_TRAFFIC_MONITOR_INTERVAL * HZ);
 }
 
 static void md_ccif_traffic_monitor_func(struct timer_list *t)
 {
 	struct md_ccif_ctrl *ccif_ctrl = timer_container_of(ccif_ctrl, t, traffic_monitor);
 
+	if (READ_ONCE(ccif_ctrl->ccif_state) != HIFCCIF_STATE_PWRON)
+		return;
 	schedule_work(&ccif_ctrl->traffic_info.traffic_work_struct);
+	mod_timer(t, jiffies + CCIF_TRAFFIC_MONITOR_INTERVAL * HZ);
 }
 
 static inline void ccci_md_check_rx_seq_num(
@@ -1538,7 +1538,7 @@ static int ccif_start(unsigned char hif_id)
 	ccci_reset_ccif_hw(AP_MD1_CCIF, ccif_ctrl->ccif_ap_base,
 		ccif_ctrl->ccif_md_base, ccif_ctrl);
 	ccif_enable_irq1(CCIF_HIF_ID);
-	ccif_ctrl->ccif_state = HIFCCIF_STATE_PWRON;
+	WRITE_ONCE(ccif_ctrl->ccif_state, HIFCCIF_STATE_PWRON);
 	CCCI_NORMAL_LOG(0, TAG, "%s\n", __func__);
 	return 0;
 }
@@ -1553,7 +1553,9 @@ static int ccif_stop(unsigned char hif_id)
 	/* ACK CCIF for MD. while entering flight mode,
 	 * we may send something after MD slept
 	 */
-	ccif_ctrl->ccif_state = HIFCCIF_STATE_PWROFF;
+	WRITE_ONCE(ccif_ctrl->ccif_state, HIFCCIF_STATE_PWROFF);
+	timer_delete_sync(&ccif_ctrl->traffic_monitor);
+	cancel_work_sync(&ccif_ctrl->traffic_info.traffic_work_struct);
 	ccci_reset_ccif_hw(AP_MD1_CCIF,
 		ccif_ctrl->ccif_ap_base, ccif_ctrl->ccif_md_base, ccif_ctrl);
 

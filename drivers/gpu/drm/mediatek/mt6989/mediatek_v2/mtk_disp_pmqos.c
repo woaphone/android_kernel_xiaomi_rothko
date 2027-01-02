@@ -978,8 +978,7 @@ void mtk_drm_set_mmclk(struct drm_crtc *crtc, int level, bool lp_mode,
 		__func__, __LINE__, final_level, freq, final_lp_mode);
 
 	if ((vdisp_opp != U8_MAX) && (mm_freq_request == NULL)) {
-		if (final_level >= 0)
-			vdisp_opp = final_level;
+		vdisp_opp = max(final_level, 0);
 		mtk_vidle_dvfs_set(vdisp_opp);
 		return;
 	}

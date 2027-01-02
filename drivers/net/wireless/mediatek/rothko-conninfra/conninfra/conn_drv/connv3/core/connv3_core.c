@@ -41,6 +41,8 @@
 
 #define CONNV3_EVENT_TIMEOUT				3000
 #define CONNV3_RESET_TIMEOUT				500
+/* Allow WLAN's reset-end and reset-off waits within one shared budget. */
+#define CONNV3_RESET_DEADLINE_MS			30000
 #define CONNV3_PRE_CAL_TIMEOUT				500
 #define CONNV3_MAX_PRE_CAL_BLOCKING_TIME		60000
 #define CONNV3_PRE_CAL_OP_TIMEOUT			60000 /* 60 sec */
@@ -50,6 +52,7 @@
 ********************************************************************************
 */
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/ratelimit.h>
 #include <linux/rwsem.h>
 #include <linux/suspend.h>
@@ -594,108 +597,123 @@ static int opfunc_power_off(struct msg_op_data *op)
 	return opfunc_power_off_internal(drv_type);
 }
 
+/* A timed-out callback must not satisfy a later phase or reset. */
+static unsigned int connv3_reset_seq;
+
+static void connv3_reset_cb_done(struct msg_op_data *op)
+{
+	struct connv3_ctx *ctx = &g_connv3_ctx;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->rst_lock, flags);
+	if (op->op_data[1] == connv3_reset_seq) {
+		atomic_or(BIT(op->op_data[0]), &ctx->rst_state);
+		up(&ctx->rst_sema);
+	}
+	spin_unlock_irqrestore(&ctx->rst_lock, flags);
+}
+
+static int connv3_reset_callbacks(connv3_subdrv_op opid,
+		unsigned int *participants, unsigned long deadline)
+{
+	struct connv3_ctx *ctx = &g_connv3_ctx;
+	unsigned int delivered = 0, pending, seq;
+	unsigned long flags, now;
+	int i, ret, err = 0;
+
+	spin_lock_irqsave(&ctx->rst_lock, flags);
+	seq = ++connv3_reset_seq;
+	atomic_set(&ctx->rst_state, 0);
+	sema_init(&ctx->rst_sema, 0);
+	spin_unlock_irqrestore(&ctx->rst_lock, flags);
+
+	for (i = 0; i < CONNV3_DRV_TYPE_MAX; i++) {
+		if (!(*participants & BIT(i)))
+			continue;
+		ret = msg_thread_send_2(&ctx->drv_inst[i].msg_ctx, opid, i, seq);
+		if (ret) {
+			pr_err("[chip_rst] op=%d send to %s failed: %d\n",
+				opid, connv3_drv_thread_name[i], ret);
+			err = ret;
+			continue;
+		}
+		delivered |= BIT(i);
+	}
+	*participants = delivered;
+
+	for (;;) {
+		pending = delivered & ~atomic_read(&ctx->rst_state);
+		if (!pending)
+			return err;
+		now = jiffies;
+		if (time_after_eq(now, deadline))
+			break;
+		if (down_timeout(&ctx->rst_sema, deadline - now))
+			break;
+	}
+
+	pending = delivered & ~atomic_read(&ctx->rst_state);
+	if (!pending)
+		return err;
+	pr_err("[chip_rst] op=%d timeout delivered=%#x pending=%#x\n",
+		opid, delivered, pending);
+	for (i = 0; i < CONNV3_DRV_TYPE_MAX; i++) {
+		if (pending & BIT(i))
+			osal_thread_show_stack(&ctx->drv_inst[i].msg_ctx.thread);
+	}
+	return -ETIMEDOUT;
+}
+
 static int opfunc_chip_rst(struct msg_op_data *op)
 {
-	int i, ret, cur_rst_state;
-	struct subsys_drv_inst *drv_inst;
-	unsigned int drv_pwr_state[CONNV3_DRV_TYPE_MAX];
-	const unsigned int subdrv_all_done = (0x1 << CONNV3_DRV_TYPE_MAX) - 1;
+	unsigned int participants = GENMASK(CONNV3_DRV_TYPE_MAX - 1, 0);
 	struct timespec64 pre_begin, pre_end, reset_end, done_end;
+	unsigned long deadline, flags;
+	int ret = 0, post_ret;
 
 	connv3_reset_begin();
 
 	if (g_connv3_ctx.core_status == DRV_STS_POWER_OFF) {
 		pr_info("No subsys on, just return");
-		_connv3_core_update_rst_status(CHIP_RST_NONE);
 		goto out;
 	}
 
 	osal_gettimeofday(&pre_begin);
-
-	atomic_set(&g_connv3_ctx.rst_state, 0);
-	sema_init(&g_connv3_ctx.rst_sema, 1);
-
+	deadline = jiffies + msecs_to_jiffies(CONNV3_RESET_DEADLINE_MS);
 	_connv3_core_update_rst_status(CHIP_RST_PRE_CB);
-
-	/* pre */
-	for (i = 0; i < CONNV3_DRV_TYPE_MAX; i++) {
-		drv_inst = &g_connv3_ctx.drv_inst[i];
-		drv_pwr_state[i] = drv_inst->drv_status;
-		pr_info("subsys %d is %d", i, drv_inst->drv_status);
-		ret = msg_thread_send_1(&drv_inst->msg_ctx,
-				CONNV3_SUBDRV_OPID_PRE_RESET, i);
-	}
-
-	pr_info("[chip_rst] pre vvvvvvvvvvvvv");
-	while (atomic_read(&g_connv3_ctx.rst_state) != subdrv_all_done) {
-		ret = down_timeout(&g_connv3_ctx.rst_sema, msecs_to_jiffies(CONNV3_RESET_TIMEOUT));
-		if (ret == 0)
-			continue;
-		cur_rst_state = atomic_read(&g_connv3_ctx.rst_state);
-		pr_info("cur_rst state =[%d]", cur_rst_state);
-		for (i = 0; i < CONNV3_DRV_TYPE_MAX; i++) {
-			if ((cur_rst_state & (0x1 << i)) == 0) {
-				pr_info("[chip_rst] [%s] pre-callback is not back", connv3_drv_thread_name[i]);
-				drv_inst = &g_connv3_ctx.drv_inst[i];
-				osal_thread_show_stack(&drv_inst->msg_ctx.thread);
-			}
-		}
-	}
-
-	_connv3_core_update_rst_status(CHIP_RST_RESET);
-
+	ret = connv3_reset_callbacks(CONNV3_SUBDRV_OPID_PRE_RESET,
+				     &participants, deadline);
 	osal_gettimeofday(&pre_end);
+	if (!ret) {
+		_connv3_core_update_rst_status(CHIP_RST_RESET);
+		ret = opfunc_power_off_internal(CONNV3_DRV_TYPE_MAX);
+		pr_info("Force connv3 power off, ret=%d. Status=%d\n",
+			ret, g_connv3_ctx.core_status);
+	}
 
-	pr_info("[chip_rst] reset ++++++++++++");
-	/*******************************************************/
-	/* reset */
-	/* call consys_hw */
-	/*******************************************************/
-	/* Special power-off function, turn off connsys directly */
-	ret = opfunc_power_off_internal(CONNV3_DRV_TYPE_MAX);
-	pr_info("Force connv3 power off, ret=%d. Status should be off. Status=%d\n",
-		ret, g_connv3_ctx.core_status);
-
+	/* Pair even a partial PRE dispatch with POST on the same driver FIFOs. */
 	_connv3_core_update_rst_status(CHIP_RST_POST_CB);
-
 	osal_gettimeofday(&reset_end);
-
-	/* post */
-	atomic_set(&g_connv3_ctx.rst_state, 0);
-	sema_init(&g_connv3_ctx.rst_sema, 1);
-	for (i = 0; i < CONNV3_DRV_TYPE_MAX; i++) {
-		drv_inst = &g_connv3_ctx.drv_inst[i];
-		ret = msg_thread_send_1(&drv_inst->msg_ctx,
-				CONNV3_SUBDRV_OPID_POST_RESET, i);
-	}
-
-	while (atomic_read(&g_connv3_ctx.rst_state) != subdrv_all_done) {
-		ret = down_timeout(&g_connv3_ctx.rst_sema, msecs_to_jiffies(CONNV3_RESET_TIMEOUT));
-		if (ret == 0)
-			continue;
-		cur_rst_state = atomic_read(&g_connv3_ctx.rst_state);
-		for (i = 0; i < CONNV3_DRV_TYPE_MAX; i++) {
-			if ((cur_rst_state & (0x1 << i)) == 0) {
-				pr_info("[chip_rst] [%s] post-callback is not back", connv3_drv_thread_name[i]);
-				drv_inst = &g_connv3_ctx.drv_inst[i];
-				osal_thread_show_stack(&drv_inst->msg_ctx.thread);
-			}
-		}
-	}
-	pr_info("[chip_rst] post ^^^^^^^^^^^^^^");
-
-	reset_chip_rst_trg_data();
-	_connv3_core_update_rst_status(CHIP_RST_NONE);
+	post_ret = connv3_reset_callbacks(CONNV3_SUBDRV_OPID_POST_RESET,
+					  &participants, deadline);
+	if (!ret)
+		ret = post_ret;
 	osal_gettimeofday(&done_end);
 
-	pr_info("[chip_rst] summary pre=[%lu] reset=[%lu] post=[%lu]",
-				timespec64_to_ms(&pre_begin, &pre_end),
-				timespec64_to_ms(&pre_end, &reset_end),
-				timespec64_to_ms(&reset_end, &done_end));
+	pr_info("[chip_rst] summary pre=[%lu] reset=[%lu] post=[%lu] ret=%d",
+		timespec64_to_ms(&pre_begin, &pre_end),
+		timespec64_to_ms(&pre_end, &reset_end),
+		timespec64_to_ms(&reset_end, &done_end), ret);
 
 out:
+	spin_lock_irqsave(&g_connv3_ctx.rst_lock, flags);
+	connv3_reset_seq++;
+	atomic_set(&g_connv3_ctx.rst_state, 0);
+	reset_chip_rst_trg_data();
+	g_connv3_ctx.rst_status = CHIP_RST_NONE;
+	spin_unlock_irqrestore(&g_connv3_ctx.rst_lock, flags);
 	connv3_reset_end();
-	return 0;
+	return ret;
 }
 
 static int pre_cal_drv_onoff_internal(
@@ -845,6 +863,9 @@ static int opfunc_pre_cal(struct msg_op_data *op)
 	int pre_cal_done_state = (0x1 << CONNV3_DRV_TYPE_BT) | (0x1 << CONNV3_DRV_TYPE_WIFI);
 	struct timespec64 efuse_on_start, begin, pwr_on_begin, bt_cal_begin, wf_cal_begin, end;
 	int pmic_state;
+	/* Firmware loading can span many polls. Diagnose once per operation. */
+	unsigned long deadline = jiffies + msecs_to_jiffies(CONNV3_PRE_CAL_OP_TIMEOUT);
+	bool timeout_reported = false;
 
 	/* Check BT/WIFI status again */
 	ret = osal_lock_sleepable_lock(&g_connv3_ctx.core_lock);
@@ -883,10 +904,13 @@ static int opfunc_pre_cal(struct msg_op_data *op)
 	}
 	while (atomic_read(&g_connv3_ctx.pre_cal_state) != pre_cal_done_state) {
 		ret = down_timeout(&g_connv3_ctx.pre_cal_sema, msecs_to_jiffies(CONNV3_PRE_CAL_TIMEOUT));
-		if (ret == 0)
+		if (!ret || timeout_reported || time_before(jiffies, deadline))
 			continue;
 		cur_state = atomic_read(&g_connv3_ctx.pre_cal_state);
-		pr_info("[pre_cal][pre_on] cur state =[%d]", cur_state);
+		if (cur_state == pre_cal_done_state)
+			break;
+		timeout_reported = true;
+		pr_err("[pre_cal][pre_on] timeout, cur state =[%d]\n", cur_state);
 		if ((cur_state & (0x1 << CONNV3_DRV_TYPE_BT)) == 0) {
 			pr_info("[pre_cal][pre_on] BT pre_on_cb is not back");
 			drv_inst = &g_connv3_ctx.drv_inst[CONNV3_DRV_TYPE_BT];
@@ -938,10 +962,13 @@ static int opfunc_pre_cal(struct msg_op_data *op)
 
 	while (atomic_read(&g_connv3_ctx.pre_cal_state) != pre_cal_done_state) {
 		ret = down_timeout(&g_connv3_ctx.pre_cal_sema, msecs_to_jiffies(CONNV3_PRE_CAL_TIMEOUT));
-		if (ret == 0)
+		if (!ret || timeout_reported || time_before(jiffies, deadline))
 			continue;
 		cur_state = atomic_read(&g_connv3_ctx.pre_cal_state);
-		pr_info("[pre_cal] cur state =[%d]", cur_state);
+		if (cur_state == pre_cal_done_state)
+			break;
+		timeout_reported = true;
+		pr_err("[pre_cal][pwr_on] timeout, cur state =[%d]\n", cur_state);
 		if ((cur_state & (0x1 << CONNV3_DRV_TYPE_BT)) == 0) {
 			pr_info("[pre_cal] BT pwr_on callback is not back");
 			drv_inst = &g_connv3_ctx.drv_inst[CONNV3_DRV_TYPE_BT];
@@ -1106,7 +1133,7 @@ static int opfunc_pre_cal_check(struct msg_op_data *op)
 
 static int opfunc_subdrv_pre_reset(struct msg_op_data *op)
 {
-	int ret, cur_rst_state;
+	int ret;
 	unsigned int drv_type = op->op_data[0];
 	struct subsys_drv_inst *drv_inst;
 
@@ -1122,12 +1149,7 @@ static int opfunc_subdrv_pre_reset(struct msg_op_data *op)
 			pr_notice("[%s] fail [%d]", __func__, ret);
 	}
 
-	atomic_add(0x1 << drv_type, &g_connv3_ctx.rst_state);
-	cur_rst_state = atomic_read(&g_connv3_ctx.rst_state);
-
-	pr_info("[%s] rst_state=[%d]", connv3_drv_thread_name[drv_type], cur_rst_state);
-
-	up(&g_connv3_ctx.rst_sema);
+	connv3_reset_cb_done(op);
 	return 0;
 }
 
@@ -1244,8 +1266,7 @@ static int opfunc_subdrv_post_reset(struct msg_op_data *op)
 			pr_warn("[%s] fail [%d]", __func__, ret);
 	}
 
-	atomic_add(0x1 << drv_type, &g_connv3_ctx.rst_state);
-	up(&g_connv3_ctx.rst_sema);
+	connv3_reset_cb_done(op);
 	return 0;
 }
 
